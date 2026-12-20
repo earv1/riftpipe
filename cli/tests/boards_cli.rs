@@ -596,6 +596,8 @@ fn a_plaintext_join_link_still_works_and_gets_sealed(cfg: &Path, root: &Path) {
         request_name: Some("me".into()),
         link: Some(ticket.clone()),
         name: None,
+        telemetry: false,
+        telemetry_cap_bytes: None,
     })
     .unwrap();
     old.save(&list_path).unwrap();
@@ -1289,6 +1291,122 @@ fn malformed_t2_and_inv1_reject_without_signaling() {
         let err = listener.accept().expect_err("must never dial --signal on malformed prefixed ticket");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn boards_telemetry_configure_enable_status_disable_unconfigure() {
+    use riftpipe::sync::mesh::{encode_ticket, load_or_create_device, load_or_create_host};
+    use riftpipe::sync::tree::TreePeer;
+    use riftpipe_core::security::crypto::BoardSecret;
+    use riftpipe_core::security::identity::BoardBinding;
+
+    let base = temp_dir("telemetry-cli");
+    let cfg = base.join("cfg");
+    let root = base.join("boards");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let board_dir = root.join("alpha");
+    std::fs::create_dir_all(&board_dir).unwrap();
+
+    // Create an unsealed host + device so in-process seeding and CLI subprocesses share the dir.
+    let host = load_or_create_host(&board_dir, false).unwrap();
+    let dev = load_or_create_device(&board_dir).unwrap();
+    let mut list = riftpipe::boards::list::BoardList::default();
+    list.boards.push(riftpipe::boards::list::BoardEntry {
+        slug: "alpha".to_string(),
+        dir: board_dir.clone(),
+        role: riftpipe::boards::list::Role::Host,
+        name: None,
+        link: None,
+        restricted: true,
+        access: None,
+        request_name: None,
+        telemetry: false,
+        telemetry_cap_bytes: None,
+    });
+    list.save(&cfg.join("boards.toml")).unwrap();
+    let mut peer = TreePeer::new();
+    peer.lock_mesh_tree(&board_dir).unwrap();
+    peer.set_board(BoardBinding::from_secret(&host.board));
+    peer.set_identity(dev, true);
+    let genesis = peer.make_genesis(None).unwrap();
+    let _ = peer.add_trust(genesis);
+    peer.save_auth(&board_dir);
+
+    // 1. Status before configure: absent, telemetry=false.
+    let (out, err, code) = boards(&cfg, &root, &["telemetry", "status", "--json", "alpha"]);
+    assert_eq!(code, Some(0), "status stderr: {err}");
+    let b: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(b["slug"], "alpha");
+    assert_eq!(b["telemetry"], false);
+    assert_eq!(b["manifest"], "absent");
+    assert_eq!(b["ticketPresent"], false);
+
+    // 2. Configure with a valid t2. collector ticket.
+    let collector_ticket = encode_ticket(
+        &BoardSecret::generate_bound(host.board.creator().unwrap_or([1u8; 32])),
+        &iroh::EndpointAddr::new(iroh::SecretKey::generate().public()),
+        &[],
+    );
+    let (_, err, code) = boards(
+        &cfg,
+        &root,
+        &[
+            "telemetry",
+            "configure",
+            "alpha",
+            "--invite",
+            &collector_ticket,
+            "--label",
+            "homelab",
+            "--interval-ms",
+            "20000",
+        ],
+    );
+    assert_eq!(code, Some(0), "configure stderr: {err}");
+
+    let (out, err, code) = boards(&cfg, &root, &["telemetry", "status", "--json", "alpha"]);
+    assert_eq!(code, Some(0), "status after configure stderr: {err}");
+    let b: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(b["manifest"], "active");
+    assert_eq!(b["collectorLabel"], "homelab");
+    assert_eq!(b["intervalMs"], 20_000);
+    assert_eq!(b["telemetry"], false);
+
+    // 3. Enable telemetry with custom cap-bytes (t2. ticket requires no network).
+    let (_, err, code) = boards(
+        &cfg,
+        &root,
+        &["telemetry", "enable", "alpha", "--cap-bytes", "67108864"],
+    );
+    assert_eq!(code, Some(0), "enable stderr: {err}");
+
+    let (out, err, code) = boards(&cfg, &root, &["telemetry", "status", "--json", "alpha"]);
+    assert_eq!(code, Some(0), "status after enable stderr: {err}");
+    let b: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(b["telemetry"], true);
+    assert_eq!(b["capBytes"], 67_108_864);
+    assert_eq!(b["ticketPresent"], true);
+
+    // 4. Disable telemetry.
+    let (_, err, code) = boards(&cfg, &root, &["telemetry", "disable", "alpha"]);
+    assert_eq!(code, Some(0), "disable stderr: {err}");
+
+    let (out, err, code) = boards(&cfg, &root, &["telemetry", "status", "--json", "alpha"]);
+    assert_eq!(code, Some(0), "status after disable stderr: {err}");
+    let b: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(b["telemetry"], false);
+    assert_eq!(b["ticketPresent"], true);
+
+    // 5. Unconfigure manifest.
+    let (_, err, code) = boards(&cfg, &root, &["telemetry", "unconfigure", "alpha"]);
+    assert_eq!(code, Some(0), "unconfigure stderr: {err}");
+
+    let (out, err, code) = boards(&cfg, &root, &["telemetry", "status", "--json", "alpha"]);
+    assert_eq!(code, Some(0), "status after unconfigure stderr: {err}");
+    let b: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(b["manifest"], "unconfigured");
 
     let _ = std::fs::remove_dir_all(&base);
 }

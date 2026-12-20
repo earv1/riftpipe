@@ -26,6 +26,7 @@ pub mod resync;
 pub mod session;
 pub mod status;
 pub mod telemetry;
+pub mod telemetry_manifest;
 
 mod paths;
 mod syncer;
@@ -48,6 +49,13 @@ pub use paths::{
     DurableKind, DurablePath, Restored,
 };
 pub use syncer::{Applied, Change, HeadStateInput, HeadWalEntry, LocalImage, Syncer, WalObserved};
+pub use telemetry_manifest::{
+    clamp_telemetry_interval_ms, device_id_short, is_valid_board_fp, parse_collector_invite,
+    telemetry_wal_prefix, CollectorInvite, TelemetryManifest, TelemetryManifestError,
+    TelemetrySampler, TELEMETRY_ANOMALY_DEBOUNCE_MS, TELEMETRY_DEFAULT_INTERVAL_MS,
+    TELEMETRY_HEARTBEAT_MS, TELEMETRY_MANIFEST_DOMAIN_TAG, TELEMETRY_MANIFEST_FILENAME,
+    TELEMETRY_MANIFEST_VERSION, TELEMETRY_MAX_INTERVAL_MS, TELEMETRY_MIN_INTERVAL_MS,
+};
 pub use tombstone::{
     tree_deletion_id, PastTomb, TreeTombstone, TREE_DELETION_IDS_CAP, TREE_PAST_CAP,
     TREE_SEEN_CAP, TREE_SUPERSEDED_CAP, TREE_VV_CAP,

@@ -33,6 +33,20 @@ pub struct BoardEntry {
     pub link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>, // last synced name seen (display cache only)
+    /// Opt-in per-board telemetry (`docs/telemetry.md` §2.3). Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub telemetry: bool,
+    /// Local telemetry WAL retention cap in bytes (default: `DEFAULT_LOCAL_WAL_CAP_BYTES` = 1 GiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_cap_bytes: Option<u64>,
+}
+
+impl BoardEntry {
+    /// Effective local telemetry WAL retention cap in bytes.
+    pub fn effective_telemetry_cap_bytes(&self) -> u64 {
+        self.telemetry_cap_bytes
+            .unwrap_or(riftpipe_core::file_types::wal::segments::DEFAULT_LOCAL_WAL_CAP_BYTES)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +218,10 @@ impl BoardList {
         self.boards.iter().find(|b| b.slug == slug)
     }
 
+    pub fn get_mut(&mut self, slug: &str) -> Option<&mut BoardEntry> {
+        self.boards.iter_mut().find(|b| b.slug == slug)
+    }
+
     /// Checks in this order: InvalidSlug, Taken (same slug), DirInUse (same dir), SameLink (same Some(link)).
     pub fn add(&mut self, e: BoardEntry) -> Result<(), AddError> {
         if !is_valid_slug(&e.slug) {
@@ -364,6 +382,8 @@ mod tests {
             request_name: None,
             link: None,
             name: None,
+            telemetry: false,
+            telemetry_cap_bytes: None,
         }
     }
 
@@ -377,6 +397,8 @@ mod tests {
             request_name: Some("alice".to_string()),
             link: Some(link.to_string()),
             name: Some("Alpha".to_string()),
+            telemetry: false,
+            telemetry_cap_bytes: None,
         }
     }
 

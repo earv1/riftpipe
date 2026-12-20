@@ -127,6 +127,8 @@ fn print_usage() {
     eprintln!("  delegate-claim <slug> <device-id> [--force]         issue a claim delegation token (d1.…) for a peer");
     eprintln!("  claim <slug> [--force]                                claim a creator-bound board as its creator");
     eprintln!("  resync <slug>                                         queue a manual resync for a running board");
+    eprintln!("  telemetry <configure|unconfigure|enable|disable|status> ...");
+    eprintln!("                                                        manage opt-in board telemetry");
 }
 
 fn strip_trailing_slashes(p: PathBuf) -> PathBuf {
@@ -255,6 +257,8 @@ fn cmd_host(flags: Flags, pos: Vec<String>) -> i32 {
         request_name: None,
         link: None,
         name: Some(name.clone()),
+        telemetry: false,
+        telemetry_cap_bytes: None,
     };
     if let Err(e) = list.add(entry) {
         eprintln!("{e}");
@@ -427,6 +431,8 @@ fn cmd_join(flags: Flags, pos: Vec<String>) -> i32 {
         request_name: flags.request_name,
         link: None,
         name: None,
+        telemetry: false,
+        telemetry_cap_bytes: None,
     };
     if let Err(e) = list.add(entry) {
         eprintln!("{e}");
@@ -904,6 +910,701 @@ pub fn run(args: &[String]) -> i32 {
         "claim" => cmd_claim(flags, pos),
         "resync" => cmd_resync(pos),
         _ => unreachable!(),
+    }
+}
+
+fn print_telemetry_usage() {
+    eprintln!("usage: riftpipe boards telemetry <subcommand> [options]");
+    eprintln!("  configure <board> --invite <inv1-or-t2> [--label <label>] [--interval-ms <ms>]");
+    eprintln!("                                                        sign & write riftpipe-telemetry.json (Admin only)");
+    eprintln!("  unconfigure <board>                                   clear collector_invite (null) in riftpipe-telemetry.json (Admin only)");
+    eprintln!("  enable <board> [--cap-bytes <n>] [--name <device-name>] [--relay <url>] [--pkarr-relay <url>]...");
+    eprintln!("                                                        opt in this device, approve/store sealed telemetry ticket");
+    eprintln!("  disable <board>                                       opt out this device in boards.toml");
+    eprintln!("  status [<board>] [--json]                             show telemetry manifest, opt-in, ticket, and local WAL stats");
+}
+
+fn telemetry_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn resolve_board_binding(
+    entry: &BoardEntry,
+) -> Result<riftpipe_core::security::identity::BoardBinding, String> {
+    use riftpipe_core::security::identity::BoardBinding;
+    match entry.role {
+        Role::Host => {
+            let host = load_or_create_host(&entry.dir, false)
+                .map_err(|e| format!("could not load host board key in {}: {e}", entry.dir.display()))?;
+            Ok(BoardBinding::from_secret(&host.board))
+        }
+        Role::Join => {
+            let stored = entry
+                .link
+                .as_deref()
+                .ok_or_else(|| format!("board “{}” has no stored link", entry.slug))?;
+            let plain = if stored.starts_with(riftpipe::security::secrets::SEALED_PREFIX) {
+                let bytes = unseal(stored)
+                    .map_err(|e| format!("could not unseal link for “{}”: {e}", entry.slug))?;
+                String::from_utf8(bytes)
+                    .map_err(|_| format!("unsealed link for “{}” is not UTF-8", entry.slug))?
+            } else {
+                stored.to_string()
+            };
+            let raw = plain.rsplit('#').next().unwrap_or(&plain);
+            let decoded = decode_ticket(raw)
+                .ok_or_else(|| format!("could not decode board ticket for “{}”", entry.slug))?;
+            Ok(BoardBinding::from_secret(&decoded.board))
+        }
+    }
+}
+
+fn telemetry_parse_http_url(flag: &str, raw: &str) -> Result<url::Url, String> {
+    let u = url::Url::parse(raw).map_err(|e| format!("invalid {flag} URL {raw:?}: {e}"))?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(format!("{flag} URL must be http:// or https://, got {raw:?}"));
+    }
+    Ok(u)
+}
+
+fn telemetry_build_net_config(
+    relay: Option<&str>,
+    pkarr_relays: &[String],
+) -> Result<
+    (
+        riftpipe::net::rendezvous::DiscoveryConfig,
+        Option<riftpipe::net::transport::IrohNet>,
+    ),
+    String,
+> {
+    use riftpipe::net::rendezvous::DiscoveryConfig;
+    use riftpipe::net::transport::IrohNet;
+
+    let mut discovery = DiscoveryConfig::default();
+    if !pkarr_relays.is_empty() {
+        if pkarr_relays.iter().any(|r| r == "none") {
+            discovery.pkarr_relays = Some(Vec::new());
+        } else {
+            let mut parsed = Vec::with_capacity(pkarr_relays.len());
+            for raw in pkarr_relays {
+                let u = telemetry_parse_http_url("--pkarr-relay", raw)?;
+                parsed.push(u.to_string());
+            }
+            discovery.pkarr_relays = Some(parsed);
+        }
+    }
+
+    let mut iroh_net = IrohNet::from_env();
+    let mut customized = false;
+    if let Some(raw) = relay {
+        iroh_net = iroh_net.with_relay(telemetry_parse_http_url("--relay", raw)?);
+        customized = true;
+    }
+    if iroh_net.pkarr.is_none() {
+        if let Some(first) = pkarr_relays.iter().find(|r| r.as_str() != "none") {
+            iroh_net = iroh_net.with_pkarr(telemetry_parse_http_url("--pkarr-relay", first)?);
+            customized = true;
+        }
+    }
+    let has_env = iroh_net.relay.is_some() || iroh_net.pkarr.is_some();
+    Ok((
+        discovery,
+        if customized || has_env {
+            Some(iroh_net)
+        } else {
+            None
+        },
+    ))
+}
+
+fn cmd_telemetry_configure(args: &[String]) -> i32 {
+    let mut board: Option<String> = None;
+    let mut invite: Option<String> = None;
+    let mut label: Option<String> = None;
+    let mut interval_ms: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--invite" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] boards telemetry configure: --invite requires a value");
+                    return 2;
+                };
+                invite = Some(v.clone());
+                i += 2;
+            }
+            "--label" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] boards telemetry configure: --label requires a value");
+                    return 2;
+                };
+                label = Some(v.clone());
+                i += 2;
+            }
+            "--interval-ms" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] boards telemetry configure: --interval-ms requires a value");
+                    return 2;
+                };
+                match v.parse::<u64>() {
+                    Ok(ms) => interval_ms = Some(ms),
+                    Err(_) => {
+                        eprintln!("[riftpipe] boards telemetry configure: invalid --interval-ms {v:?}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "-h" | "--help" => {
+                print_telemetry_usage();
+                return 0;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("[riftpipe] boards telemetry configure: unknown flag {s:?}");
+                return 2;
+            }
+            s if board.is_none() => {
+                board = Some(s.to_string());
+                i += 1;
+            }
+            s => {
+                eprintln!("[riftpipe] boards telemetry configure: unexpected argument {s:?}");
+                return 2;
+            }
+        }
+    }
+
+    let (Some(slug), Some(invite)) = (board, invite) else {
+        eprintln!("[riftpipe] boards telemetry configure: <board> and --invite <inv1-or-t2> are required");
+        print_telemetry_usage();
+        return 2;
+    };
+
+    let Ok(entry) = lookup_board_entry(&slug) else {
+        return 1;
+    };
+    let binding = match resolve_board_binding(&entry) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry configure: {e}");
+            return 1;
+        }
+    };
+    let device_key = match riftpipe::sync::mesh::load_or_create_device(&entry.dir) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry configure: could not load device key: {e}");
+            return 1;
+        }
+    };
+
+    match riftpipe::sync::telemetry_producer::configure_board_manifest(
+        &entry.dir,
+        binding,
+        &device_key,
+        Some(invite),
+        label,
+        interval_ms,
+        telemetry_now_ms(),
+    ) {
+        Ok(manifest) => {
+            println!(
+                "configured telemetry manifest for “{slug}” (board {}, interval {} ms) in {}",
+                manifest.board_fp,
+                manifest.clamped_interval_ms(),
+                riftpipe::sync::telemetry_producer::manifest_path(&entry.dir).display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry configure: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_telemetry_unconfigure(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_telemetry_usage();
+        return 0;
+    }
+    let [slug] = args else {
+        eprintln!("[riftpipe] boards telemetry unconfigure: <board> is required");
+        print_telemetry_usage();
+        return 2;
+    };
+
+    let Ok(entry) = lookup_board_entry(slug) else {
+        return 1;
+    };
+    let binding = match resolve_board_binding(&entry) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry unconfigure: {e}");
+            return 1;
+        }
+    };
+    let device_key = match riftpipe::sync::mesh::load_or_create_device(&entry.dir) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry unconfigure: could not load device key: {e}");
+            return 1;
+        }
+    };
+
+    match riftpipe::sync::telemetry_producer::configure_board_manifest(
+        &entry.dir,
+        binding,
+        &device_key,
+        None,
+        None,
+        None,
+        telemetry_now_ms(),
+    ) {
+        Ok(manifest) => {
+            println!(
+                "unconfigured telemetry manifest for “{slug}” (board {}, collector_invite = null) in {}",
+                manifest.board_fp,
+                riftpipe::sync::telemetry_producer::manifest_path(&entry.dir).display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry unconfigure: {e}");
+            1
+        }
+    }
+}
+
+async fn cmd_telemetry_enable(args: &[String]) -> i32 {
+    use riftpipe::security::invite::{InviteJoinConfig, InviteJoiner};
+    use riftpipe_core::security::invite::InviteOutcome;
+    use riftpipe::sync::telemetry_producer::{
+        save_telemetry_ticket, verify_board_manifest, VerifiedManifest,
+    };
+    use riftpipe_core::sync::telemetry_manifest::{parse_collector_invite, CollectorInvite};
+
+    let mut board: Option<String> = None;
+    let mut cap_bytes: Option<u64> = None;
+    let mut name = String::new();
+    let mut relay: Option<String> = None;
+    let mut pkarr_relays: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cap-bytes" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] boards telemetry enable: --cap-bytes requires a value");
+                    return 2;
+                };
+                match v.parse::<u64>() {
+                    Ok(n) if n > 0 => cap_bytes = Some(n),
+                    _ => {
+                        eprintln!("[riftpipe] boards telemetry enable: invalid --cap-bytes {v:?} (must be > 0)");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--name" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] boards telemetry enable: --name requires a value");
+                    return 2;
+                };
+                name = v.clone();
+                i += 2;
+            }
+            "--relay" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] boards telemetry enable: --relay requires a value");
+                    return 2;
+                };
+                relay = Some(v.clone());
+                i += 2;
+            }
+            "--pkarr-relay" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] boards telemetry enable: --pkarr-relay requires a value");
+                    return 2;
+                };
+                pkarr_relays.push(v.clone());
+                i += 2;
+            }
+            "-h" | "--help" => {
+                print_telemetry_usage();
+                return 0;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("[riftpipe] boards telemetry enable: unknown flag {s:?}");
+                return 2;
+            }
+            s if board.is_none() => {
+                board = Some(s.to_string());
+                i += 1;
+            }
+            s => {
+                eprintln!("[riftpipe] boards telemetry enable: unexpected argument {s:?}");
+                return 2;
+            }
+        }
+    }
+
+    let Some(slug) = board else {
+        eprintln!("[riftpipe] boards telemetry enable: <board> is required");
+        print_telemetry_usage();
+        return 2;
+    };
+
+    let Ok(entry) = lookup_board_entry(&slug) else {
+        return 1;
+    };
+    let binding = match resolve_board_binding(&entry) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry enable: {e}");
+            return 1;
+        }
+    };
+    let device_key = match riftpipe::sync::mesh::load_or_create_device(&entry.dir) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry enable: could not load device key: {e}");
+            return 1;
+        }
+    };
+
+    let manifest = match verify_board_manifest(&entry.dir, binding, &device_key) {
+        Ok(VerifiedManifest::Active(m)) => m,
+        Ok(VerifiedManifest::Absent) => {
+            eprintln!(
+                "[riftpipe] boards telemetry enable: no riftpipe-telemetry.json in {} (an Admin must run `riftpipe boards telemetry configure` first)",
+                entry.dir.display()
+            );
+            return 1;
+        }
+        Ok(VerifiedManifest::Unconfigured(_)) => {
+            eprintln!(
+                "[riftpipe] boards telemetry enable: riftpipe-telemetry.json has collector_invite = null"
+            );
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry enable: manifest verification failed: {e}");
+            return 1;
+        }
+    };
+
+    let invite_raw = manifest
+        .collector_invite
+        .as_deref()
+        .expect("Active manifest always carries collector_invite");
+
+    let ticket = match parse_collector_invite(invite_raw) {
+        Ok(CollectorInvite::Ticket(_)) => invite_raw.trim().to_string(),
+        Ok(CollectorInvite::Invite(_)) => {
+            let (discovery, iroh_net) = match telemetry_build_net_config(relay.as_deref(), &pkarr_relays) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("[riftpipe] boards telemetry enable: {e}");
+                    return 2;
+                }
+            };
+            let device_hex = hex_encode_bytes(&device_key.id());
+            let joiner = match InviteJoiner::start(InviteJoinConfig {
+                link: invite_raw.trim().to_string(),
+                name,
+                device_key,
+                discovery,
+                iroh_net,
+            })
+            .await
+            {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("[riftpipe] boards telemetry enable: invite join failed: {e}");
+                    return 1;
+                }
+            };
+
+            eprintln!("device_id:   {device_hex}");
+            eprintln!("safety_code: {}", joiner.safety_code());
+
+            let outcome = tokio::select! {
+                out = joiner.wait() => Some(out),
+                _ = tokio::signal::ctrl_c() => None,
+            };
+
+            match outcome {
+                Some(InviteOutcome::Approved { link, by_name }) => {
+                    if !by_name.is_empty() {
+                        eprintln!("[telemetry] approved by {by_name}");
+                    }
+                    let raw = link.rsplit('#').next().unwrap_or(&link).trim();
+                    if decode_ticket(raw).is_none() {
+                        eprintln!("[riftpipe] boards telemetry enable: approved link does not contain a valid ticket");
+                        return 1;
+                    }
+                    raw.to_string()
+                }
+                Some(InviteOutcome::Denied { by_name }) => {
+                    if by_name.is_empty() {
+                        eprintln!("[riftpipe] boards telemetry enable: collector denied request");
+                    } else {
+                        eprintln!("[riftpipe] boards telemetry enable: collector denied request (by {by_name})");
+                    }
+                    return 1;
+                }
+                Some(InviteOutcome::Revoked) => {
+                    eprintln!("[riftpipe] boards telemetry enable: collector invite revoked");
+                    return 1;
+                }
+                Some(InviteOutcome::Expired) => {
+                    eprintln!("[riftpipe] boards telemetry enable: collector invite expired");
+                    return 1;
+                }
+                None => {
+                    eprintln!("[riftpipe] boards telemetry enable: cancelled");
+                    return 130;
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry enable: invalid collector_invite: {e}");
+            return 1;
+        }
+    };
+
+    if let Err(e) = save_telemetry_ticket(&entry.dir, &ticket) {
+        eprintln!("[riftpipe] boards telemetry enable: could not seal telemetry ticket: {e}");
+        return 1;
+    }
+
+    let _lock = match BoardListLock::acquire(&config_dir()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry enable: {e}");
+            return 1;
+        }
+    };
+    let lp = list_path();
+    let mut list = match BoardList::load(&lp) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry enable: {e}");
+            return 1;
+        }
+    };
+    let Some(item) = list.get_mut(&slug) else {
+        eprintln!("no board “{slug}” on this device");
+        return 1;
+    };
+    item.telemetry = true;
+    if let Some(cap) = cap_bytes {
+        item.telemetry_cap_bytes = Some(cap);
+    }
+    let effective_cap = item.effective_telemetry_cap_bytes();
+    if let Err(e) = list.save(&lp) {
+        eprintln!("[riftpipe] boards telemetry enable: {e}");
+        return 1;
+    }
+
+    println!(
+        "enabled telemetry for “{slug}” (cap {effective_cap} bytes; sealed ticket stored in {})",
+        riftpipe::sync::telemetry_producer::telemetry_ticket_path(&entry.dir).display()
+    );
+    0
+}
+
+fn cmd_telemetry_disable(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_telemetry_usage();
+        return 0;
+    }
+    let [slug] = args else {
+        eprintln!("[riftpipe] boards telemetry disable: <board> is required");
+        print_telemetry_usage();
+        return 2;
+    };
+
+    let _lock = match BoardListLock::acquire(&config_dir()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry disable: {e}");
+            return 1;
+        }
+    };
+    let lp = list_path();
+    let mut list = match BoardList::load(&lp) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry disable: {e}");
+            return 1;
+        }
+    };
+    let Some(item) = list.get_mut(slug) else {
+        eprintln!("no board “{slug}” on this device");
+        return 1;
+    };
+    item.telemetry = false;
+    if let Err(e) = list.save(&lp) {
+        eprintln!("[riftpipe] boards telemetry disable: {e}");
+        return 1;
+    }
+    println!("disabled telemetry for “{slug}” in boards.toml");
+    0
+}
+
+fn cmd_telemetry_status(args: &[String]) -> i32 {
+    use riftpipe::sync::telemetry_producer::{
+        inspect_local_telemetry_wal, telemetry_ticket_path, verify_board_manifest, VerifiedManifest,
+    };
+
+    let mut json = false;
+    let mut board: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            "-h" | "--help" => {
+                print_telemetry_usage();
+                return 0;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("[riftpipe] boards telemetry status: unknown flag {s:?}");
+                return 2;
+            }
+            s if board.is_none() => board = Some(s.to_string()),
+            s => {
+                eprintln!("[riftpipe] boards telemetry status: unexpected argument {s:?}");
+                return 2;
+            }
+        }
+    }
+
+    let list = match BoardList::load(&list_path()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[riftpipe] boards telemetry status: {e}");
+            return 1;
+        }
+    };
+
+    let mut entries: Vec<&BoardEntry> = match board.as_deref() {
+        Some(slug) => match list.get(slug) {
+            Some(e) => vec![e],
+            None => {
+                eprintln!("no board “{slug}” on this device");
+                return 1;
+            }
+        },
+        None => list.boards.iter().collect(),
+    };
+    entries.sort_by(|a, b| a.slug.cmp(&b.slug));
+
+    let mut reports = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let ticket_present = telemetry_ticket_path(&entry.dir).exists();
+        let wal = inspect_local_telemetry_wal(&entry.dir).unwrap_or_default();
+
+        let (manifest_state, manifest_error, collector_label, interval_ms) =
+            match resolve_board_binding(entry)
+                .and_then(|binding| {
+                    riftpipe::sync::mesh::load_or_create_device(&entry.dir)
+                        .map_err(|e| e.to_string())
+                        .map(|key| (binding, key))
+                })
+                .and_then(|(binding, key)| verify_board_manifest(&entry.dir, binding, &key))
+            {
+                Ok(VerifiedManifest::Absent) => ("absent", None, None, None),
+                Ok(VerifiedManifest::Unconfigured(m)) => {
+                    let interval = m.clamped_interval_ms();
+                    ("unconfigured", None, m.collector_label, Some(interval))
+                }
+                Ok(VerifiedManifest::Active(m)) => {
+                    let interval = m.clamped_interval_ms();
+                    ("active", None, m.collector_label, Some(interval))
+                }
+                Err(why) => ("invalid", Some(why), None, None),
+            };
+
+        let report = serde_json::json!({
+            "slug": entry.slug,
+            "telemetry": entry.telemetry,
+            "capBytes": entry.effective_telemetry_cap_bytes(),
+            "ticketPresent": ticket_present,
+            "manifest": manifest_state,
+            "manifestError": manifest_error,
+            "collectorLabel": collector_label,
+            "intervalMs": interval_ms,
+            "wal": wal,
+        });
+        reports.push(report);
+    }
+
+    if json {
+        if board.is_some() {
+            println!("{}", reports[0]);
+        } else {
+            println!("{}", serde_json::Value::Array(reports));
+        }
+    } else if reports.is_empty() {
+        eprintln!("no boards on this device yet");
+    } else {
+        for r in &reports {
+            let slug = r["slug"].as_str().unwrap_or("");
+            let enabled = r["telemetry"].as_bool().unwrap_or(false);
+            let manifest = r["manifest"].as_str().unwrap_or("unknown");
+            let ticket = r["ticketPresent"].as_bool().unwrap_or(false);
+            let segs = r["wal"]["segments"].as_u64().unwrap_or(0);
+            let bytes = r["wal"]["bytes"].as_u64().unwrap_or(0);
+            let cap = r["capBytes"].as_u64().unwrap_or(0);
+            println!(
+                "{:<20} enabled={:<5} manifest={:<12} ticket={:<5} wal={} segs ({} / {} B)",
+                slug, enabled, manifest, ticket, segs, bytes, cap
+            );
+            if let Some(err) = r["manifestError"].as_str() {
+                println!("  manifest error: {err}");
+            }
+        }
+    }
+    0
+}
+
+/// Async dispatch for `riftpipe boards telemetry <configure|unconfigure|enable|disable|status>`.
+pub async fn run_telemetry(args: &[String]) -> i32 {
+    let Some(sub) = args.get(3).map(String::as_str) else {
+        print_telemetry_usage();
+        return 2;
+    };
+    let rest = &args[4..];
+    match sub {
+        "configure" => cmd_telemetry_configure(rest),
+        "unconfigure" => cmd_telemetry_unconfigure(rest),
+        "enable" => cmd_telemetry_enable(rest).await,
+        "disable" => cmd_telemetry_disable(rest),
+        "status" => cmd_telemetry_status(rest),
+        "-h" | "--help" => {
+            print_telemetry_usage();
+            0
+        }
+        other => {
+            eprintln!("[riftpipe] boards telemetry: unknown subcommand {other:?}");
+            print_telemetry_usage();
+            2
+        }
     }
 }
 
