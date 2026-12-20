@@ -72,11 +72,35 @@ fn effective_deps(f: &Frame) -> Vec<FrameId> {
     deps
 }
 
+/// Result of applying a batch of remote frames to a [`Replica`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalApplyDelta {
+    /// Every incoming frame was already present or only added pending (unlinearizable)
+    /// frames; the canonical linearized output did not change.
+    NoOp,
+    /// All newly accepted frames causally follow the previous linearized tail
+    /// (with zero pending frames prior and no slot equivocation).
+    /// `bytes` contains only the newly encoded canonical lines (each ending in `\n`).
+    Append { bytes: Vec<u8> },
+    /// Replica was previously empty, cache was cold, pending frames existed, or at least
+    /// one frame could not be appended purely after the previous tail (out-of-order,
+    /// concurrent, or equivocation). `bytes` is the full canonical `encode_lines()` output.
+    FullRewrite { bytes: Vec<u8> },
+}
+
+#[derive(Clone)]
+struct LinearizeCache {
+    tail: Option<FrameId>,
+    len: usize,
+    hasher: blake3::Hasher,
+}
+
 /// The union of frames from every writer — a causal DAG that linearizes
 /// deterministically.
 #[derive(Default)]
 pub struct Replica {
     frames: BTreeMap<FrameId, Frame>,
+    lin_cache: Option<LinearizeCache>,
 }
 
 impl Replica {
@@ -92,6 +116,7 @@ impl Replica {
         match self.frames.get(&frame.id()) {
             None => {
                 self.frames.insert(frame.id(), frame);
+                self.lin_cache = None;
                 true
             }
             Some(held) if *held == frame => false,
@@ -100,6 +125,7 @@ impl Replica {
                 let new_enc = postcard::to_allocvec(&frame).unwrap_or_default();
                 if new_enc < held_enc {
                     self.frames.insert(frame.id(), frame);
+                    self.lin_cache = None;
                     true
                 } else {
                     false
@@ -264,6 +290,158 @@ impl Replica {
             }
         }
         out
+    }
+
+    /// Linearize, encode canonical lines, and warm the internal linearization cache.
+    pub(crate) fn encode_lines_and_cache(&mut self) -> String {
+        let ordered = self.linearize();
+        let encoded = encode_lines(&ordered);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(encoded.as_bytes());
+        self.lin_cache = Some(LinearizeCache {
+            tail: ordered.last().map(|f| f.id()),
+            len: ordered.len(),
+            hasher,
+        });
+        encoded
+    }
+
+    /// Apply a batch of remote frames, returning whether the canonical linearized
+    /// representation was unchanged (`NoOp`), extended purely at the tail (`Append`),
+    /// or requires a full rewrite (`FullRewrite`).
+    pub fn apply_remote_frames(&mut self, frames: Vec<Frame>) -> WalApplyDelta {
+        self.apply_remote_frames_tracked(frames).1
+    }
+
+    /// Same as [`Self::apply_remote_frames`], also returning whether `self.frames`
+    /// mutated (including pending-only insertions).
+    pub(crate) fn apply_remote_frames_tracked(&mut self, frames: Vec<Frame>) -> (bool, WalApplyDelta) {
+        let prior_len = self.frames.len();
+        let mut new_set: BTreeSet<FrameId> = BTreeSet::new();
+        let mut equivocated = false;
+        let mut any_changed = false;
+
+        for frame in frames {
+            let id = frame.id();
+            match self.frames.get(&id) {
+                None => {
+                    self.frames.insert(id.clone(), frame);
+                    new_set.insert(id);
+                    any_changed = true;
+                }
+                Some(held) if *held == frame => {}
+                Some(held) => {
+                    let held_enc = postcard::to_allocvec(held).unwrap_or_default();
+                    let new_enc = postcard::to_allocvec(&frame).unwrap_or_default();
+                    if new_enc < held_enc {
+                        self.frames.insert(id, frame);
+                        equivocated = true;
+                        any_changed = true;
+                    }
+                }
+            }
+        }
+
+        if !any_changed {
+            return (false, WalApplyDelta::NoOp);
+        }
+
+        // Fast path: O(k log k) local Kahn when zero prior pending frames existed,
+        // no existing slot equivocated, and every newly inserted frame causally
+        // follows `last_id` directly or transitively through `new_set`.
+        let fast_last_id = if !equivocated && !new_set.is_empty() {
+            self.lin_cache
+                .as_ref()
+                .filter(|c| c.len == prior_len)
+                .and_then(|c| c.tail.clone())
+        } else {
+            None
+        };
+        if let Some(last_id) = fast_last_id {
+            let mut local_indegree: BTreeMap<FrameId, usize> = BTreeMap::new();
+            let mut local_dependents: BTreeMap<FrameId, Vec<FrameId>> = BTreeMap::new();
+            let mut can_fast = true;
+
+            for id in &new_set {
+                let deps = effective_deps(&self.frames[id]);
+                let mut deg = 0usize;
+                for d in deps {
+                    if !self.frames.contains_key(&d) {
+                        can_fast = false;
+                        break;
+                    }
+                    if d == last_id || new_set.contains(&d) {
+                        deg += 1;
+                        local_dependents.entry(d).or_default().push(id.clone());
+                    }
+                }
+                if !can_fast || deg == 0 {
+                    can_fast = false;
+                    break;
+                }
+                local_indegree.insert(id.clone(), deg);
+            }
+
+            if can_fast {
+                let mut ready: BTreeSet<FrameId> = BTreeSet::new();
+                if let Some(deps) = local_dependents.get(&last_id) {
+                    for dep in deps {
+                        let e = local_indegree.get_mut(dep).unwrap();
+                        *e -= 1;
+                        if *e == 0 {
+                            ready.insert(dep.clone());
+                        }
+                    }
+                }
+                let mut appended_ids = Vec::with_capacity(new_set.len());
+                while let Some(id) = ready.pop_first() {
+                    appended_ids.push(id.clone());
+                    if let Some(deps) = local_dependents.get(&id) {
+                        for dep in deps {
+                            let e = local_indegree.get_mut(dep).unwrap();
+                            *e -= 1;
+                            if *e == 0 {
+                                ready.insert(dep.clone());
+                            }
+                        }
+                    }
+                }
+                if appended_ids.len() == new_set.len() {
+                    let appended_refs: Vec<&Frame> = appended_ids.iter().map(|id| &self.frames[id]).collect();
+                    let bytes = encode_lines(&appended_refs).into_bytes();
+                    if let Some(cache) = self.lin_cache.as_mut() {
+                        cache.hasher.update(&bytes);
+                        cache.len += appended_ids.len();
+                        cache.tail = appended_ids.last().cloned();
+                    }
+                    return (true, WalApplyDelta::Append { bytes });
+                }
+            }
+        }
+
+        // Fallback: single full linearize().
+        let prev_hash: Option<[u8; 32]> = self.lin_cache.as_ref().map(|c| *c.hasher.finalize().as_bytes());
+        let ordered = self.linearize();
+        if !equivocated && !ordered.iter().any(|f| new_set.contains(&f.id())) {
+            // None of the newly inserted frames became linearizable, so the output
+            // is guaranteed identical to before (even if `lin_cache` was cold).
+            return (true, WalApplyDelta::NoOp);
+        }
+        let encoded = encode_lines(&ordered);
+        let bytes = encoded.into_bytes();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&bytes);
+        let new_hash = *hasher.finalize().as_bytes();
+        self.lin_cache = Some(LinearizeCache {
+            tail: ordered.last().map(|f| f.id()),
+            len: ordered.len(),
+            hasher,
+        });
+        if bytes.is_empty() || prev_hash == Some(new_hash) {
+            (true, WalApplyDelta::NoOp)
+        } else {
+            (true, WalApplyDelta::FullRewrite { bytes })
+        }
     }
 }
 
@@ -796,5 +974,173 @@ mod tests {
         let push = a.push_delta().expect("new frame to push");
         b.merge(&push).expect("push lands on B");
         assert_eq!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn apply_remote_frames_empty_and_duplicate_returns_noop() {
+        let mut r = Replica::new();
+        assert_eq!(r.apply_remote_frames(vec![]), WalApplyDelta::NoOp);
+
+        let f0 = frame("a", 0, &[], b"hello");
+        assert!(matches!(r.apply_remote_frames(vec![f0.clone()]), WalApplyDelta::FullRewrite { .. }));
+        assert_eq!(r.apply_remote_frames(vec![f0]), WalApplyDelta::NoOp);
+    }
+
+    #[test]
+    fn apply_remote_frames_first_batch_returns_full_rewrite() {
+        let mut r = Replica::new();
+        let f0 = frame("a", 0, &[], b"first");
+        let f1 = frame("a", 1, &[], b"second");
+        let delta = r.apply_remote_frames(vec![f0, f1]);
+        let expected = encode_lines(&r.linearize()).into_bytes();
+        assert_eq!(delta, WalApplyDelta::FullRewrite { bytes: expected });
+    }
+
+    #[test]
+    fn apply_remote_frames_tail_append_matches_full_encode() {
+        let mut r = Replica::new();
+        let f0 = frame("a", 0, &[], b"zero");
+        let WalApplyDelta::FullRewrite { bytes: mut disk } = r.apply_remote_frames(vec![f0]) else {
+            panic!("first batch must full-rewrite");
+        };
+
+        // Single-writer monotonic tail append (even when batch arrives out-of-order internally).
+        let f1 = frame("a", 1, &[], b"one");
+        let f2 = frame("a", 2, &[], b"two");
+        let WalApplyDelta::Append { bytes } = r.apply_remote_frames(vec![f2, f1]) else {
+            panic!("monotonic tail must append");
+        };
+        disk.extend_from_slice(&bytes);
+        assert_eq!(disk, encode_lines(&r.linearize()).into_bytes());
+
+        // Multi-writer causal tail depending on last_id ("a", 2).
+        let b0 = frame("b", 0, &[("a", 2)], b"b-zero");
+        let c0 = frame("c", 0, &[("a", 2)], b"c-zero");
+        let WalApplyDelta::Append { bytes } = r.apply_remote_frames(vec![c0, b0]) else {
+            panic!("causal multi-writer tail must append");
+        };
+        disk.extend_from_slice(&bytes);
+        assert_eq!(disk, encode_lines(&r.linearize()).into_bytes());
+    }
+
+    #[test]
+    fn apply_remote_frames_concurrent_or_out_of_order_returns_full_rewrite() {
+        let mut r = Replica::new();
+        let a0 = frame("a", 0, &[], b"a0");
+        assert!(matches!(r.apply_remote_frames(vec![a0]), WalApplyDelta::FullRewrite { .. }));
+
+        // Concurrent writer with no dep on ("a", 0) -> cannot tail-append.
+        let b0 = frame("b", 0, &[], b"b0");
+        let delta = r.apply_remote_frames(vec![b0]);
+        assert_eq!(delta, WalApplyDelta::FullRewrite { bytes: encode_lines(&r.linearize()).into_bytes() });
+    }
+
+    #[test]
+    fn apply_remote_frames_equivocation_returns_full_rewrite() {
+        let mut r = Replica::new();
+        let long = frame("a", 0, &[], b"a longer payload");
+        assert!(matches!(r.apply_remote_frames(vec![long]), WalApplyDelta::FullRewrite { .. }));
+
+        // Smaller encoding wins -> must full-rewrite.
+        let short = frame("a", 0, &[], b"q");
+        let delta = r.apply_remote_frames(vec![short]);
+        assert_eq!(delta, WalApplyDelta::FullRewrite { bytes: encode_lines(&r.linearize()).into_bytes() });
+
+        // Larger encoding loses -> NoOp.
+        let bigger = frame("a", 0, &[], b"zzzzzzzzzzzzzzzzzzzz");
+        assert_eq!(r.apply_remote_frames(vec![bigger]), WalApplyDelta::NoOp);
+    }
+
+    #[test]
+    fn apply_remote_frames_pending_only_returns_noop() {
+        let mut r = Replica::new();
+        // Gapped frame into empty replica -> NoOp.
+        assert_eq!(r.apply_remote_frames(vec![frame("a", 2, &[], b"gapped")]), WalApplyDelta::NoOp);
+        // Add a0 via add() (leaving lin_cache cold), then add another gapped frame -> still NoOp!
+        r.add(frame("a", 0, &[], b"a0"));
+        assert_eq!(r.apply_remote_frames(vec![frame("b", 5, &[], b"b-gapped")]), WalApplyDelta::NoOp);
+    }
+
+    #[test]
+    fn apply_remote_frames_randomized_batches_match_full_linearize() {
+        // Deterministic LCG PRNG for reproducible property testing.
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let writers = ["w0", "w1", "w2", "w3"];
+        for _trial in 0..40 {
+            // Generate a rich causal DAG of frames from multiple writers.
+            let mut src = Replica::new();
+            let mut pool: Vec<Frame> = Vec::new();
+            for step in 0..25 {
+                let w = writers[(next_u64() as usize) % writers.len()];
+                let mode = next_u64() % 4;
+                let f = match mode {
+                    0 => src.append(w, format!("p{step}").into_bytes()),
+                    1 => {
+                        // Concurrent frame depending only on a random subset of earlier frames.
+                        let seq = src.next_seq(w);
+                        let mut deps = Vec::new();
+                        if !pool.is_empty() && (next_u64() % 2 == 0) {
+                            let d = &pool[(next_u64() as usize) % pool.len()];
+                            if !(d.writer == w && d.seq >= seq) {
+                                deps.push(d.id());
+                            }
+                        }
+                        let f = Frame {
+                            writer: w.to_string(),
+                            seq,
+                            deps,
+                            payload: format!("c{step}").into_bytes(),
+                        };
+                        src.add(f.clone());
+                        f
+                    }
+                    2 => {
+                        // Equivocation candidate on an existing frame.
+                        if let Some(existing) = pool.get((next_u64() as usize) % pool.len().max(1)).cloned() {
+                            Frame {
+                                payload: format!("eq{step}").into_bytes(),
+                                ..existing
+                            }
+                        } else {
+                            src.append(w, format!("p{step}").into_bytes())
+                        }
+                    }
+                    _ => src.append(w, format!("m{step}").into_bytes()),
+                };
+                pool.push(f);
+            }
+
+            // Deliver in random shuffled batches with duplicates.
+            let mut receiver = Replica::new();
+            let mut disk: Vec<u8> = Vec::new();
+            let mut idx = 0;
+            let mut stream = pool.clone();
+            for i in (1..stream.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                stream.swap(i, j);
+            }
+            while idx < stream.len() {
+                let batch_len = ((next_u64() as usize) % 4) + 1;
+                let end = (idx + batch_len).min(stream.len());
+                let mut batch = stream[idx..end].to_vec();
+                if idx > 0 && (next_u64() % 3 == 0) {
+                    batch.push(stream[idx - 1].clone()); // duplicate
+                }
+                idx = end;
+
+                match receiver.apply_remote_frames(batch) {
+                    WalApplyDelta::NoOp => {}
+                    WalApplyDelta::Append { bytes } => disk.extend_from_slice(&bytes),
+                    WalApplyDelta::FullRewrite { bytes } => disk = bytes,
+                }
+                let expected = encode_lines(&receiver.linearize()).into_bytes();
+                assert_eq!(disk, expected, "incremental disk bytes diverged from full linearize()");
+            }
+        }
     }
 }
