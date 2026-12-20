@@ -74,7 +74,9 @@ impl Syncer {
                     let mut fresh = EgWalkerText::new(&self.agent);
                     if fresh.merge(&ops) {
                         if let Some(old) = self.past_delete_covering(&path, &fresh) {
-                            return (None, vec![old]);
+                            let mut replies = vec![old];
+                            replies.extend(self.full_msgs(&path));
+                            return (None, replies);
                         }
                     }
                 }
@@ -191,7 +193,9 @@ impl Syncer {
             | SyncMsg::Version { .. }
             | SyncMsg::Delete { .. }
             | SyncMsg::Restore { .. }
-            | SyncMsg::WalFrames { .. } => {
+            | SyncMsg::WalFrames { .. }
+            | SyncMsg::StateDigest { .. }
+            | SyncMsg::ResyncRequest => {
                 (None, Vec::new())
             }
         }

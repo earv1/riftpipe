@@ -316,7 +316,7 @@ impl TreePeer {
 
     /// A link-holder on an Anyone-with-link Viewer board that isn't a member: it reads,
     /// but its writes are never sent (nobody would accept them).
-    pub(super) fn view_only(&self) -> bool {
+    pub(crate) fn view_only(&self) -> bool {
         self.auth.view_only()
     }
 

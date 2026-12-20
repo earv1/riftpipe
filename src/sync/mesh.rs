@@ -8,9 +8,9 @@
 //! Mirrors `web/src/network/gossip/mod.rs`'s `GossipTreeSync` behavior exactly:
 //! - received `Sync` → merge via the shared `Syncer`, persist, broadcast replies
 //!   (on a restricted board content travels as epoch-`Sealed`; see `TreePeer`)
-//! - `NeighborUp` → trust log + epoch announces, our whole tree (`full_state`), a
-//!   swarm-wide `Hello` (so a one-sided reconnect also pulls what WE lack), and a
-//!   `Presence` — see `neighbor_up_catchup`
+//! - `NeighborUp` → trust log + epoch announces, a swarm-wide `Hello` (diff-first
+//!   catch-up so peers only transfer what they lack), and a `Presence` — see
+//!   `neighbor_up_catchup`
 //! - `AuthCompleteRequest` straight from a neighbor (a waiting browser that lost
 //!   messages) → a hosting session sends its auth catch-up, `AuthComplete` and a `Hello`
 //!   again, at most once per neighbor per `AUTH_COMPLETE_ANSWER_MS` — see
@@ -63,6 +63,7 @@ use riftpipe_core::sync::antientropy::AE_TICK_MS;
 use riftpipe_core::security::crypto::{BoardSecret, MeshCipher};
 use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation};
 use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
+use riftpipe_core::sync::pacer::PACE_TICK_MS;
 use riftpipe_core::network::reconnect::{PeerBook, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
 pub use riftpipe_core::sync::{
@@ -1202,6 +1203,13 @@ impl Out {
         self.q.lock().unwrap().push(scope, key, m);
         self.wake.notify_one();
     }
+    pub(crate) fn push_bulk(&self, scope: Scope, key: Option<String>, m: &MeshMsg) {
+        self.q.lock().unwrap().push_bulk(scope, key, m);
+        self.wake.notify_one();
+    }
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.q.lock().unwrap().queued_bytes()
+    }
     pub(crate) fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
     }
@@ -1217,6 +1225,63 @@ pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+fn handle_sync_effects(
+    effects: Vec<MeshEffect>,
+    session: &mut MeshSession,
+    peer: &TreePeer,
+    out: &Out,
+) {
+    for eff in effects {
+        match eff {
+            MeshEffect::LogAssemblerEvicted { count } => {
+                eprintln!("[mesh] dropped {count} partial message(s) — anti-entropy will repair");
+            }
+            MeshEffect::LogOutboundShed { count } => {
+                eprintln!("[mesh] outbound queue over budget — shed {count} message(s); anti-entropy will repair");
+            }
+            MeshEffect::PublishHello { scope } => {
+                if let Some(mm) = peer.sign_mesh(peer.hello()) {
+                    out.push(scope, None, &mm);
+                }
+            }
+            MeshEffect::SendStateDigest => {
+                if !peer.auth_recovery_blocked() && !peer.view_only() {
+                    let digest = peer.syncer().sync_digest();
+                    if let Some(mm) = peer.sign_mesh(riftpipe_core::sync::SyncMsg::StateDigest { digest }) {
+                        out.push(Scope::Neighbors, None, &mm);
+                    }
+                }
+            }
+            MeshEffect::SendResyncRequest => {
+                if !peer.auth_recovery_blocked() {
+                    let msg = if peer.view_only() {
+                        peer.hello()
+                    } else {
+                        riftpipe_core::sync::SyncMsg::ResyncRequest
+                    };
+                    if let Some(mm) = peer.sign_mesh(msg) {
+                        out.push(Scope::Swarm, None, &mm);
+                    }
+                }
+            }
+            MeshEffect::TriggerPacedFullResend => {
+                if !peer.auth_recovery_blocked() && !peer.view_only() {
+                    let msgs = peer.full_state();
+                    session.enqueue_full_resend(Scope::Swarm, msgs);
+                }
+            }
+            MeshEffect::SendBulk { items } => {
+                for (scope, key, msg) in items {
+                    if let Some(mm) = peer.sign_mesh(msg) {
+                        out.push_bulk(scope, key, &mm);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1445,6 +1510,7 @@ async fn run_inner(
         },
         book,
     );
+    session.set_sync_mode(peer.sync_mode().clone());
     let (init_state, init_peers) = session.status();
     eprintln!("[mesh] status={} peers={init_peers}", init_state.as_str());
 
@@ -1452,10 +1518,13 @@ async fn run_inner(
     rejoin_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut ae_tick = interval(Duration::from_millis(AE_TICK_MS));
     ae_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut pace_tick = interval(Duration::from_millis(PACE_TICK_MS));
+    pace_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // A quiet mesh may only ever see ONE presence from a pre-versioning peer —
     // this tick fires the grace-expiry path.
     let mut version_tick = interval(Duration::from_secs(5));
     version_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
 
     fn report_mismatch(p: &PeerVersion) {
         let hex: String = p.id.iter().map(|b| format!("{b:02x}")).collect();
@@ -1647,6 +1716,11 @@ async fn run_inner(
                                 msgs
                             }
                         }
+                        crate::sync::control::Command::Resync => {
+                            let effects = session.handle(MeshInput::ManualResync { now_ms: clock_ms() });
+                            handle_sync_effects(effects, &mut session, peer, &out);
+                            Vec::new()
+                        }
                     };
                     for m in &msgs {
                         out.swarm(m);
@@ -1689,31 +1763,24 @@ async fn run_inner(
                     }
                 }
             }
-            // Anti-entropy: note losses, then maybe send our Hello digest to direct neighbors.
+            // Paced bulk drain: emit bounded bulk chunks when the outbound queue has headroom.
+            _ = pace_tick.tick(), if session.has_pending_bulk() => {
+                let effects = session.handle(MeshInput::PaceTick {
+                    out_queued_bytes: out.queued_bytes(),
+                });
+                handle_sync_effects(effects, &mut session, peer, &out);
+            }
+            // Anti-entropy: note losses, then maybe send our Hello digest or StateDigest.
             _ = ae_tick.tick() => {
                 let shed = out.q.lock().unwrap().shed();
                 let neighbors: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
-                for eff in session.handle(MeshInput::AeTick {
+                let effects = session.handle(MeshInput::AeTick {
                     now_ms: clock_ms(),
                     generation: peer.generation(),
                     neighbors,
                     external_shed: Some(shed),
-                }) {
-                    match eff {
-                        MeshEffect::LogAssemblerEvicted { count } => {
-                            eprintln!("[mesh] dropped {count} partial message(s) — anti-entropy will repair");
-                        }
-                        MeshEffect::LogOutboundShed { count } => {
-                            eprintln!("[mesh] outbound queue over budget — shed {count} message(s); anti-entropy will repair");
-                        }
-                        MeshEffect::PublishHello { scope } => {
-                            if let Some(mm) = peer.sign_mesh(peer.hello()) {
-                                out.push(scope, None, &mm);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                });
+                handle_sync_effects(effects, &mut session, peer, &out);
             }
             // Mesh events: remote edits → disk, membership → catch-up + presence.
             ev = receiver.next() => {
@@ -1757,7 +1824,7 @@ async fn run_inner(
                                         MeshMsg::Trust(_) | MeshMsg::Request(_) | MeshMsg::Epoch(_)
                                     );
                                     let gen_before = peer.generation();
-                                    let ob = peer.authorize_and_apply(msg, dir);
+                                    let mut ob = peer.authorize_and_apply_paced(msg, dir);
                                     if auth_msg {
                                         sync_state(peer, dir, &mut last_state);
                                         sync.set_blocked(peer.write_block());
@@ -1791,6 +1858,27 @@ async fn run_inner(
                                     }
                                     if confirm_dirty {
                                         publish_confirm(&confirm_tx, peer);
+                                    }
+                                    let bulk = std::mem::take(&mut ob.bulk);
+                                    if !bulk.is_empty() {
+                                        session.enqueue_bulk(Scope::Swarm, bulk);
+                                    }
+                                    if let Some(remote_digest) = ob.state_digest {
+                                        let local_digest = peer.syncer().sync_digest();
+                                        let resync_effects = session.handle(MeshInput::PeerStateDigest {
+                                            from,
+                                            remote_digest,
+                                            local_digest,
+                                            now_ms: now,
+                                        });
+                                        handle_sync_effects(resync_effects, &mut session, peer, &out);
+                                    }
+                                    if ob.resync_request {
+                                        let resync_effects = session.handle(MeshInput::PeerResyncRequest {
+                                            from,
+                                            now_ms: now,
+                                        });
+                                        handle_sync_effects(resync_effects, &mut session, peer, &out);
                                     }
                                     for (key, r) in ob.keyed_swarm() {
                                         out.push(Scope::Swarm, key, &r);
@@ -1973,7 +2061,7 @@ mod tests {
     }
 
     /// The NeighborUp `Hello` goes swarm-wide (a neighbors-only one is lost on an
-    /// edge both ends hold lazy); the full-state catch-up stays neighbors-only.
+    /// edge both ends hold lazy) and sends zero blind full-state content (Hello-first diffing).
     #[test]
     fn neighbor_up_hello_goes_swarm_wide() {
         let d = dir("neighbor-up");
@@ -1992,10 +2080,330 @@ mod tests {
             .filter(|(_, _, m)| matches!(m, MeshMsg::Sync(s) if !matches!(s, SyncMsg::Hello { .. })))
             .map(|(s, _, _)| *s)
             .collect();
-        assert!(!content.is_empty(), "the tree goes out as catch-up");
-        assert!(content.iter().all(|s| *s == Scope::Neighbors), "full state stays neighbors-only");
+        assert!(content.is_empty(), "Hello-first NeighborUp sends no blind full_state content");
         assert!(matches!(batch[0], (Scope::Swarm, None, MeshMsg::Version { .. })), "Version first");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Reconnecting two already-synced peers exchanges Hello on NeighborUp and
+    /// produces zero bulk data messages.
+    #[test]
+    fn synced_peers_neighbor_up_sends_zero_bulk() {
+        let da = dir("synced-a");
+        let db = dir("synced-b");
+        std::fs::write(da.join("doc.md"), "# Hello\nworld\n").unwrap();
+        std::fs::write(da.join("blob.bin"), vec![0x42u8; 4096]).unwrap();
+        let mut a = TreePeer::new();
+        let mut b = TreePeer::new();
+        a.seed(&da);
+        b.seed(&db);
+
+        // Initial catch-up via Hello diffing.
+        let b_hello = b.sign_mesh(b.hello()).unwrap();
+        let ob = a.authorize_and_apply_paced(b_hello, &da);
+        assert!(!ob.bulk.is_empty(), "initial empty peer gets diff replies in bulk");
+        for msg in ob.bulk {
+            let mm = a.sign_mesh(msg).unwrap();
+            let _ = b.authorize_and_apply_paced(mm, &db);
+        }
+        assert_eq!(a.syncer().sync_digest(), b.syncer().sync_digest(), "peers converged");
+
+        // Reconnect: NeighborUp sends Version + Hello only, and answering each other's
+        // Hello yields zero bulk data messages.
+        let batch_a = neighbor_up_catchup(&a, [1; 32], false);
+        let batch_b = neighbor_up_catchup(&b, [2; 32], false);
+        for (_, _, m) in batch_a {
+            if matches!(m, MeshMsg::Sync(_)) {
+                let ob = b.authorize_and_apply_paced(m, &db);
+                assert!(ob.bulk.is_empty(), "already-synced B sends zero bulk replies");
+                assert!(ob.swarm.is_empty(), "already-synced B sends zero swarm replies");
+            }
+        }
+        for (_, _, m) in batch_b {
+            if matches!(m, MeshMsg::Sync(_)) {
+                let ob = a.authorize_and_apply_paced(m, &da);
+                assert!(ob.bulk.is_empty(), "already-synced A sends zero bulk replies");
+                assert!(ob.swarm.is_empty(), "already-synced A sends zero swarm replies");
+            }
+        }
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// An empty peer joining a peer holding >5 MiB of files converges via paced
+    /// Hello diff while live edits dequeue ahead of bulk traffic with zero shedding.
+    #[test]
+    fn large_board_paced_diff_preserves_live_edit_priority() {
+        let da = dir("large-a");
+        let db = dir("large-b");
+        for i in 0..24 {
+            std::fs::write(da.join(format!("blob-{i:02}.bin")), vec![i as u8; 256 * 1024]).unwrap();
+        }
+        let mut a = TreePeer::new();
+        let mut b = TreePeer::new();
+        a.seed(&da);
+        b.seed(&db);
+
+        let mut session = MeshSession::new(
+            MeshSessionConfig {
+                my_id: [1; 32],
+                bootstrap: None,
+                seed: 7,
+                now_ms: 0,
+                online: true,
+                rejoin_max_ms: None,
+            },
+            PeerBook::new([0; 32]),
+        );
+        let b_hello = b.sign_mesh(b.hello()).unwrap();
+        let ob = a.authorize_and_apply_paced(b_hello, &da);
+        assert_eq!(ob.bulk.len(), 24);
+        session.enqueue_bulk(Scope::Swarm, ob.bulk);
+        assert!(session.has_pending_bulk());
+
+        let out = Out::new();
+        let mut live_sent = false;
+        let mut live_popped_before_bulk = false;
+        let mut ticks = 0u32;
+        while session.has_pending_bulk() || !out.drained() {
+            ticks += 1;
+            assert!(ticks < 500, "pacer should finish draining");
+            for eff in session.handle(MeshInput::PaceTick { out_queued_bytes: out.queued_bytes() }) {
+                if let MeshEffect::SendBulk { items } = eff {
+                    for (scope, key, msg) in items {
+                        if let Some(mm) = a.sign_mesh(msg) {
+                            out.push_bulk(scope, key, &mm);
+                        }
+                    }
+                }
+            }
+            if !live_sent && out.queued_bytes() > 0 {
+                live_sent = true;
+                let live_msg = a.sign_mesh(SyncMsg::Lww {
+                    path: "live.txt".into(),
+                    bytes: b"urgent".to_vec(),
+                    version: 999_999,
+                }).unwrap();
+                out.push(Scope::Swarm, Some("live.txt".into()), &live_msg);
+                // The very next pop must be the Live edit, ahead of queued Bulk frames.
+                let (_, frames) = out.take().expect("live message pops first");
+                assert_eq!(frames.len(), 1);
+                let decoded: MeshMsg = postcard::from_bytes(&frames[0]).unwrap();
+                if let MeshMsg::Sync(SyncMsg::Lww { ref path, .. }) = decoded {
+                    assert_eq!(path, "live.txt");
+                    live_popped_before_bulk = true;
+                }
+                b.authorize_and_apply_paced(decoded, &db);
+            }
+            // Drain queued messages to B.
+            while let Some((_, frames)) = out.take() {
+                let mut asm = riftpipe_core::sync::MeshAssembler::new();
+                for f in frames {
+                    if let Some(mm) = asm.feed(&f) {
+                        b.authorize_and_apply_paced(mm, &db);
+                    }
+                }
+            }
+        }
+        assert!(live_popped_before_bulk, "live edit dequeued ahead of bulk traffic");
+        assert_eq!(out.q.lock().unwrap().shed(), 0, "zero queue shedding during paced >5 MiB transfer");
+        for i in 0..24 {
+            assert_eq!(
+                std::fs::read(db.join(format!("blob-{i:02}.bin"))).unwrap().len(),
+                256 * 1024
+            );
+        }
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// Simulated packet loss causing divergence is detected by StateDigest and
+    /// repaired via TriggerPacedFullResend; ManualResync also triggers immediate resend.
+    #[test]
+    fn state_digest_divergence_and_manual_resync_trigger_paced_resend() {
+        let da = dir("div-a");
+        let db = dir("div-b");
+        std::fs::write(da.join("missing.txt"), "important\n").unwrap();
+        let mut a = TreePeer::new();
+        let mut b = TreePeer::new();
+        a.seed(&da);
+        b.seed(&db);
+        assert_ne!(a.syncer().sync_digest(), b.syncer().sync_digest());
+
+        let mut session_a = MeshSession::new(
+            MeshSessionConfig {
+                my_id: [1; 32],
+                bootstrap: None,
+                seed: 1,
+                now_ms: 0,
+                online: true,
+                rejoin_max_ms: None,
+            },
+            PeerBook::new([0; 32]),
+        );
+        let peer_b = [2; 32];
+        let _ = session_a.handle(MeshInput::NeighborUp {
+            peer: peer_b,
+            neighbors: vec![peer_b],
+            now_ms: 1_000,
+            unix_now_secs: 1,
+        });
+
+        // Receive B's StateDigest on A via authorize_and_apply_paced.
+        let b_digest_msg = b.sign_mesh(SyncMsg::StateDigest { digest: b.syncer().sync_digest() }).unwrap();
+        let ob1 = a.authorize_and_apply_paced(b_digest_msg, &da);
+        assert_eq!(ob1.state_digest, Some(b.syncer().sync_digest()));
+
+        // First mismatch -> PublishHello.
+        let eff1 = session_a.handle(MeshInput::PeerStateDigest {
+            from: peer_b,
+            remote_digest: ob1.state_digest.unwrap(),
+            local_digest: a.syncer().sync_digest(),
+            now_ms: 31_000,
+        });
+        assert!(eff1.iter().any(|e| matches!(e, MeshEffect::PublishHello { .. })));
+
+        // Confirmed mismatch after OUT_OF_SYNC_CONFIRM_MS -> TriggerPacedFullResend.
+        let eff2 = session_a.handle(MeshInput::PeerStateDigest {
+            from: peer_b,
+            remote_digest: ob1.state_digest.unwrap(),
+            local_digest: a.syncer().sync_digest(),
+            now_ms: 42_000,
+        });
+        assert!(eff2.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
+
+        // Enqueue full resend and drain to B -> digests converge.
+        session_a.enqueue_full_resend(Scope::Swarm, a.full_state());
+        for eff in session_a.handle(MeshInput::PaceTick { out_queued_bytes: 0 }) {
+            if let MeshEffect::SendBulk { items } = eff {
+                for (_, _, msg) in items {
+                    let mm = a.sign_mesh(msg).unwrap();
+                    b.authorize_and_apply_paced(mm, &db);
+                }
+            }
+        }
+        assert_eq!(a.syncer().sync_digest(), b.syncer().sync_digest());
+
+        // control::request_resync writes a valid Command::Resync line.
+        crate::sync::control::request_resync(&da).unwrap();
+        let raw = std::fs::read_to_string(da.join(crate::sync::control::CONTROL_FILE)).unwrap();
+        assert_eq!(
+            crate::sync::control::parse_line(raw.lines().last().unwrap()),
+            Some(crate::sync::control::Command::Resync)
+        );
+        let eff_manual = session_a.handle(MeshInput::ManualResync { now_ms: 43_000 });
+        assert!(eff_manual.iter().any(|e| matches!(e, MeshEffect::TriggerPacedFullResend)));
+        assert!(eff_manual.iter().any(|e| matches!(e, MeshEffect::PublishHello { scope: Scope::Swarm })));
+        assert!(eff_manual.iter().any(|e| matches!(e, MeshEffect::SendResyncRequest)));
+
+        std::fs::remove_dir_all(&da).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// On a claimed Anyone-with-link Viewer board, an unauthorized `view_only` peer
+    /// (even with local uncommitted edits) cannot sign or emit `StateDigest` /
+    /// `ResyncRequest` / `TriggerPacedFullResend`, and forged `StateDigest` /
+    /// `ResyncRequest` messages from it are ignored by authorized members.
+    #[test]
+    fn view_only_peer_cannot_emit_or_trigger_state_digest_or_resync_request() {
+        use riftpipe_core::security::epoch::AccessMode;
+        use riftpipe_core::security::identity::DeviceKey;
+
+        let df = dir("viewer-founder");
+        let dv = dir("viewer-ro");
+        std::fs::write(df.join("board.txt"), "owner content\n").unwrap();
+        std::fs::write(dv.join("local-only.txt"), "uncommitted viewer edit\n").unwrap();
+
+        let founder_key = || DeviceKey::from_seed(&[11; 32]);
+        let viewer_key = || DeviceKey::from_seed(&[22; 32]);
+        let binding = BoardBinding::legacy([1; 32]);
+
+        let mut founder = TreePeer::new();
+        founder.set_identity(founder_key(), true);
+        founder.set_board(binding);
+        let genesis = founder_key().genesis();
+        let access = founder_key().set_access(AccessMode::LinkViewer, 1, [9; 16]);
+        founder.add_trust(genesis.clone());
+        founder.add_trust(access.clone());
+        founder.startup();
+        founder.seed(&df);
+
+        let mut viewer = TreePeer::new();
+        viewer.set_identity(viewer_key(), false);
+        viewer.set_board(binding);
+        viewer.authorize_and_apply_paced(MeshMsg::Trust(genesis), &dv);
+        viewer.authorize_and_apply_paced(MeshMsg::Trust(access), &dv);
+        viewer.startup();
+        viewer.seed(&dv);
+
+        assert!(!founder.view_only());
+        assert!(viewer.view_only());
+        assert_ne!(founder.syncer().sync_digest(), viewer.syncer().sync_digest());
+
+        // 1. view_only peer cannot sign StateDigest or ResyncRequest, only Hello.
+        assert!(viewer.sign_mesh(SyncMsg::StateDigest { digest: viewer.syncer().sync_digest() }).is_none());
+        assert!(viewer.sign_mesh(SyncMsg::ResyncRequest).is_none());
+        assert!(viewer.sign_mesh(viewer.hello()).is_some());
+
+        // 2. handle_sync_effects on a view_only peer suppresses StateDigest &
+        //    TriggerPacedFullResend, and turns SendResyncRequest into a Hello.
+        let mut viewer_session = MeshSession::new(
+            MeshSessionConfig {
+                my_id: [22; 32],
+                bootstrap: None,
+                seed: 2,
+                now_ms: 0,
+                online: true,
+                rejoin_max_ms: None,
+            },
+            PeerBook::new([1; 32]),
+        );
+        let out = Out::new();
+        handle_sync_effects(
+            vec![MeshEffect::SendStateDigest, MeshEffect::TriggerPacedFullResend],
+            &mut viewer_session,
+            &viewer,
+            &out,
+        );
+        assert_eq!(out.queued_bytes(), 0, "view_only peer must not emit StateDigest or full resend");
+        assert!(!viewer_session.has_pending_bulk(), "view_only peer must not enqueue full resend");
+
+        handle_sync_effects(
+            vec![MeshEffect::SendResyncRequest],
+            &mut viewer_session,
+            &viewer,
+            &out,
+        );
+        let (scope, frames) = out.take().expect("view_only SendResyncRequest falls back to Hello");
+        assert_eq!(scope, Scope::Swarm);
+        assert_eq!(frames.len(), 1);
+        let decoded: MeshMsg = postcard::from_bytes(&frames[0]).unwrap();
+        let inner = match decoded {
+            MeshMsg::SignedSync(sw) => postcard::from_bytes::<SyncMsg>(&sw.payload).unwrap(),
+            _ => panic!("expected SignedSync(Hello)"),
+        };
+        assert!(matches!(inner, SyncMsg::Hello { .. }), "expected Hello fallback");
+        assert_eq!(out.queued_bytes(), 0);
+
+        // 3. Authorized member ignores forged signed and unsigned StateDigest / ResyncRequest
+        //    from the unauthorized LinkViewer peer.
+        let viewer_digest = SyncMsg::StateDigest { digest: viewer.syncer().sync_digest() };
+        let forged_digest = MeshMsg::SignedSync(viewer_key().sign_write(postcard::to_allocvec(&viewer_digest).unwrap()));
+        let forged_resync = MeshMsg::SignedSync(viewer_key().sign_write(postcard::to_allocvec(&SyncMsg::ResyncRequest).unwrap()));
+        for msg in [
+            forged_digest,
+            forged_resync,
+            MeshMsg::Sync(viewer_digest),
+            MeshMsg::Sync(SyncMsg::ResyncRequest),
+        ] {
+            let ob = founder.authorize_and_apply_paced(msg, &df);
+            assert!(ob.state_digest.is_none(), "member must ignore unauthorized StateDigest");
+            assert!(!ob.resync_request, "member must ignore unauthorized ResyncRequest");
+            assert!(ob.swarm.is_empty() && ob.bulk.is_empty());
+        }
+
+        std::fs::remove_dir_all(&df).ok();
+        std::fs::remove_dir_all(&dv).ok();
     }
 
     /// The NeighborUp auth catch-up (trust log + epoch announces) goes swarm-wide on

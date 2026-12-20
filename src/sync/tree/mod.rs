@@ -73,6 +73,9 @@ pub(crate) struct Outbound {
     /// from the same current state — replace each other while queued. Empty =
     /// all unkeyed.
     pub(super) swarm_keys: Vec<Option<String>>,
+    /// Bulk sync replies (`Hello` diff replies, `writes_unheld` full-state) to be
+    /// drained through `BulkPacer` -> `Out::push_bulk` when paced mode is enabled.
+    pub(crate) bulk: Vec<SyncMsg>,
     /// How an applied Hello compared to our state (anti-entropy).
     pub(crate) hello: Option<HelloCmp>,
     /// Filtered `SyncMsg::Hello` digest observed on receive, for Layer 1 per-peer sync
@@ -80,12 +83,13 @@ pub(crate) struct Outbound {
     pub(crate) hello_msg: Option<SyncMsg>,
     /// Verified author of an admitted `SignedSync` (or `Sealed(SignedSync)`).
     pub(crate) author: Option<DeviceId>,
+    /// Remote peer's `SyncMsg::StateDigest` observed on receive.
+    pub(crate) state_digest: Option<[u8; 32]>,
+    /// Remote peer requested a paced full resend via `SyncMsg::ResyncRequest`.
+    pub(crate) resync_request: bool,
 }
 
 impl Outbound {
-    pub(super) fn swarm(swarm: Vec<MeshMsg>) -> Self {
-        Outbound { swarm, swarm_keys: Vec::new(), hello: None, hello_msg: None, author: None }
-    }
     /// Every swarm message with its coalescing key.
     pub(crate) fn keyed_swarm(self) -> impl Iterator<Item = (Option<String>, MeshMsg)> {
         let keys = self.swarm_keys.into_iter().chain(std::iter::repeat(None));

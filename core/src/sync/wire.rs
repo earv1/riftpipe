@@ -35,7 +35,10 @@ use crate::file_types::record::Field;
 /// v2 boards use `t2.` tickets and separate v2 topic/AEAD contexts, so v7 peers never join them.
 /// v9: board server additions — APPENDED `TrustEntry::Server` (index 7) and
 /// `MeshMsg::InboxOverflow` (index 12). A v8 peer fails to decode either and skips it cleanly.
-pub const PROTOCOL_VERSION: u32 = 9;
+/// v10: Hello-first NeighborUp diffing and out-of-sync check — APPENDED `SyncMsg::StateDigest`
+/// (index 12) and `SyncMsg::ResyncRequest` (index 13). A v9 peer fails to decode either and skips
+/// it cleanly.
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Per-chunk payload budget for [`encode_mesh_frames`]. iroh-gossip's message
 /// limit defaults to 4096 bytes and is enforced on SEND AND RECEIVE — so
@@ -141,6 +144,13 @@ pub enum SyncMsg {
     /// one supersedes a queued older one. APPENDED (wire index 11, v7): a peer without the record
     /// channel fails to decode it and skips it.
     Record { path: String, fields: Vec<(String, Field)> },
+    /// Live-state sync digest (`sync_state_digest`, excluding tombstones) broadcast periodically to
+    /// direct neighbors so peers can detect silent divergence and recover via Hello or paced full
+    /// resend. APPENDED (wire index 12, v10): older peers fail to decode it and skip it.
+    StateDigest { digest: [u8; 32] },
+    /// Request a paced full-state resend after a confirmed out-of-sync digest mismatch or manual
+    /// resync. APPENDED (wire index 13, v10): older peers fail to decode it and skip it.
+    ResyncRequest,
 }
 
 impl SyncMsg {
@@ -170,7 +180,10 @@ impl SyncMsg {
             | Self::StratAdvert { path, .. } | Self::StratDelta { path, .. } | Self::StratDelete { path, .. }
             | Self::Delete { path, .. } | Self::Restore { path, .. } | Self::WalFrames { path, .. }
             | Self::Record { path, .. } => Some(path),
-            Self::Hello { .. } | Self::Version { .. } => None,
+            Self::Hello { .. }
+            | Self::Version { .. }
+            | Self::StateDigest { .. }
+            | Self::ResyncRequest => None,
         }
     }
 }

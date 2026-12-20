@@ -253,6 +253,41 @@ fn viewer_board_reads_unsealed_and_gates_writes() {
     assert!(a.accept(MeshMsg::Sync(lww("p"))).apply.is_empty(), "an unsigned write is dropped");
 }
 
+#[wasm_bindgen_test]
+fn viewer_board_rejects_state_digest_and_resync_request() {
+    let topic = riftpipe_core::security::crypto::generate_secret;
+    let t = topic();
+    let mut a = Auth::load(DeviceKey::from_seed(&[191; 32]), BoardBinding::legacy(t));
+    let mut b = Auth::load(DeviceKey::from_seed(&[192; 32]), BoardBinding::legacy(t));
+    let claim = a.lock_as_author().expect("unclaimed board locks");
+    deliver(&claim, &mut b);
+    let r = a.set_access(AccessMode::LinkViewer).expect("owner switches to LinkViewer");
+    deliver(&r, &mut b);
+    assert!(b.view_only());
+
+    // View-only peer cannot sign StateDigest or ResyncRequest.
+    let digest = [0x5A; 32];
+    assert!(b.sign(SyncMsg::StateDigest { digest }).is_none(), "view_only peer must not sign StateDigest");
+    assert!(b.sign(SyncMsg::ResyncRequest).is_none(), "view_only peer must not sign ResyncRequest");
+
+    // Authorized member rejects forged signed and unsigned StateDigest / ResyncRequest from viewer.
+    let b_key = DeviceKey::from_seed(&[192; 32]);
+    let forged_digest = MeshMsg::SignedSync(
+        b_key.sign_write(postcard::to_allocvec(&SyncMsg::StateDigest { digest }).unwrap()),
+    );
+    let forged_req = MeshMsg::SignedSync(b_key.sign_write(postcard::to_allocvec(&SyncMsg::ResyncRequest).unwrap()));
+    for msg in [
+        forged_digest,
+        forged_req,
+        MeshMsg::Sync(SyncMsg::StateDigest { digest }),
+        MeshMsg::Sync(SyncMsg::ResyncRequest),
+    ] {
+        let acc = a.accept(msg);
+        assert!(acc.apply.is_empty(), "unauthorized resync msg must not apply");
+        assert!(acc.read_only.is_empty(), "unauthorized resync msg must not enter read_only");
+    }
+}
+
 /// Viewer → Restricted rotates the epoch: the member keeps reading, the
 /// link-holder (never wrapped) is blind again.
 #[wasm_bindgen_test]

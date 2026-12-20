@@ -21,6 +21,8 @@ fn variant_indexes_are_pinned() {
         (SyncMsg::Restore { path: "p".into(), ids: vec![1] }, 9),
         (SyncMsg::WalFrames { path: "p".into(), frames: vec![] }, 10),
         (SyncMsg::Record { path: "p".into(), fields: vec![] }, 11),
+        (SyncMsg::StateDigest { digest: [0u8; 32] }, 12),
+        (SyncMsg::ResyncRequest, 13),
     ];
     for (msg, index) in cases {
         let bytes = postcard::to_allocvec(&msg).unwrap();

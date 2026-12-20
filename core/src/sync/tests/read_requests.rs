@@ -33,6 +33,8 @@ fn only_hello_and_resync_are_read_requests() {
     .is_read_request());
     assert!(!SyncMsg::Restore { path: "x.md".into(), ids: vec![] }.is_read_request());
     assert!(!SyncMsg::StratAdvert { path: "x.md".into(), sv: vec![], reply: true }.is_read_request());
+    assert!(!SyncMsg::StateDigest { digest: [0u8; 32] }.is_read_request());
+    assert!(!SyncMsg::ResyncRequest.is_read_request());
 }
 
 #[test]

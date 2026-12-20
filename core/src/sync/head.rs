@@ -129,6 +129,26 @@ pub fn state_digest(
     *blake3::keyed_hash(&mac_key, &bytes).as_bytes()
 }
 
+/// Compute a canonical digest over live replicated tree state (excluding tombstones)
+/// for peer-to-peer out-of-sync detection (`SyncMsg::StateDigest`).
+///
+/// Tombstones are intentionally omitted: if peer A holds a tombstone for a path peer B
+/// never held, their live digests match (zero false-positive resends). If peer B still
+/// holds that path live while peer A deleted it, their live digests differ until B
+/// applies the `Delete`.
+pub fn sync_state_digest(input: &HeadStateInput) -> [u8; 32] {
+    let bytes = postcard::to_allocvec(&(
+        "riftpipe-sync-digest-v1",
+        &input.docs,
+        &input.wals,
+        &input.lww,
+        &input.records,
+        &input.images,
+    ))
+    .expect("encode sync state digest input");
+    *blake3::hash(&bytes).as_bytes()
+}
+
 /// Seal a 161-byte two-layer public head blob.
 ///
 /// When `mode.seals_content()` and `epoch` is `None`, `epoch_id` is `[0u8; 8]` and the inner
@@ -453,5 +473,114 @@ mod tests {
         }
         let sd3 = state_digest(&board, AccessMode::LinkEditor, None, &ad, &s3.head_state_input());
         assert_eq!(sd1, sd3);
+    }
+
+    #[test]
+    fn sync_digest_ignores_tombstones_for_never_held_paths() {
+        let mut a = Syncer::new("peer-a");
+        let mut b = Syncer::new("peer-b");
+
+        let m = a.local_text("shared.md", "same\n").unwrap();
+        b.receive(m);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // Peer A creates and deletes a file that Peer B never held.
+        let _ = a.local_text("ephemeral.md", "gone\n");
+        let _ = a.local_delete("ephemeral.md").unwrap();
+        assert_eq!(
+            a.sync_digest(),
+            b.sync_digest(),
+            "tombstone for never-held path must not cause digest mismatch"
+        );
+    }
+
+    #[test]
+    fn sync_digest_detects_live_vs_deleted_path() {
+        let mut a = Syncer::new("peer-a");
+        let mut b = Syncer::new("peer-b");
+
+        let m = a.local_text("note.md", "hello\n").unwrap();
+        b.receive(m);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // Peer A deletes the file while Peer B still holds it live.
+        let del = a.local_delete("note.md").unwrap();
+        assert_ne!(
+            a.sync_digest(),
+            b.sync_digest(),
+            "live vs deleted path must produce distinct sync digests"
+        );
+
+        // Once Peer B applies the Delete, digests match again.
+        b.receive(del);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+    }
+
+    #[test]
+    fn sync_digest_detects_text_reborn_epoch_difference() {
+        let mut a = Syncer::new("peer-a");
+        let mut b = Syncer::new("peer-b");
+
+        // Both start with identical epoch-0 doc.
+        let m = a.local_text("note.md", "same content\n").unwrap();
+        b.receive(m);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // Peer A deletes and recreates note.md with the exact same text (new origin/rebirth).
+        let _del = a.local_delete("note.md").unwrap();
+        let _reborn = a.local_text("note.md", "same content\n").unwrap();
+        assert_ne!(
+            a.sync_digest(),
+            b.sync_digest(),
+            "reborn text doc with identical content must differ in sync_digest"
+        );
+    }
+
+    #[test]
+    fn sync_digest_detects_text_wal_lww_record_image_divergence() {
+        let mut a = Syncer::new("peer-a");
+        let mut b = Syncer::new("peer-b");
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // Text
+        let m = a.local_text("a.md", "v1\n").unwrap();
+        assert_ne!(a.sync_digest(), b.sync_digest());
+        b.receive(m);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // WAL
+        let m = a.local_wal("log.wal", &["{\"ev\":1}"]).unwrap();
+        assert_ne!(a.sync_digest(), b.sync_digest());
+        b.receive(m);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // LWW
+        let m = a.local_lww("blob.bin", vec![1, 2, 3], 100);
+        assert_ne!(a.sync_digest(), b.sync_digest());
+        b.receive(m);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // Record
+        let m = a.local_lww("row.toml", b"title = \"hi\"\n".to_vec(), 110);
+        assert_ne!(a.sync_digest(), b.sync_digest());
+        b.receive(m);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // Image (valid 1x1 PNG via TileImage)
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+        let outcome = a.local_image_outcome("pic.png", &png);
+        assert!(!outcome.undecodable && !outcome.msgs.is_empty());
+        assert_ne!(a.sync_digest(), b.sync_digest());
+        for msg in outcome.msgs {
+            b.receive(msg);
+        }
+        assert_eq!(a.sync_digest(), b.sync_digest());
     }
 }

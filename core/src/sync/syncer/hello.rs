@@ -367,4 +367,184 @@ impl Syncer {
         HeadStateInput { docs, wals, lww, records, images, tombs }
     }
 
+    /// Canonical digest of live replicated state (excluding tombstones) for peer-to-peer
+    /// out-of-sync detection.
+    pub fn sync_digest(&self) -> [u8; 32] {
+        super::super::head::sync_state_digest(&self.head_state_input())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use crate::sync::{SyncMode, SyncMsg, Syncer};
+
+    /// Run a Hello-only exchange between `a` and `b` (zero `full_state()` calls) under the
+    /// given `SyncMode`s until all reactive replies drain.
+    fn exchange_hello_only_in_mode(
+        a: &mut Syncer,
+        mode_a: &SyncMode,
+        b: &mut Syncer,
+        mode_b: &SyncMode,
+    ) {
+        let mut to_b: VecDeque<SyncMsg> = VecDeque::new();
+        let mut to_a: VecDeque<SyncMsg> = VecDeque::new();
+
+        if let Some(h) = mode_a.filter_outbound(a.hello()) {
+            to_b.push_back(h);
+        }
+        if let Some(h) = mode_b.filter_outbound(b.hello()) {
+            to_a.push_back(h);
+        }
+
+        let mut steps = 0usize;
+        while !to_b.is_empty() || !to_a.is_empty() {
+            steps += 1;
+            assert!(steps < 500, "Hello-only exchange did not terminate");
+            if let Some(msg) = to_b.pop_front() {
+                if let Some(allowed) = mode_b.filter_inbound(msg) {
+                    for r in b.receive(allowed).replies {
+                        if let Some(out) = mode_b.filter_outbound(r) {
+                            to_a.push_back(out);
+                        }
+                    }
+                }
+            }
+            if let Some(msg) = to_a.pop_front() {
+                if let Some(allowed) = mode_a.filter_inbound(msg) {
+                    for r in a.receive(allowed).replies {
+                        if let Some(out) = mode_a.filter_outbound(r) {
+                            to_b.push_back(out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn exchange_hello_only(a: &mut Syncer, b: &mut Syncer) {
+        exchange_hello_only_in_mode(a, &SyncMode::ReadWrite, b, &SyncMode::ReadWrite);
+    }
+
+    fn doc_text(s: &Syncer, path: &str) -> Option<String> {
+        s.docs.get(path).map(|d| d.content())
+    }
+
+    fn make_png(rgba: [u8; 4]) -> Vec<u8> {
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&rgba).unwrap();
+        }
+        png
+    }
+
+    #[test]
+    fn hello_only_converges_empty_peer_across_all_data_types() {
+        let mut a = Syncer::new("peer-a");
+        let mut b = Syncer::new("peer-b");
+
+        let _ = a.local_text("note.md", "hello world\n").unwrap();
+        let _ = a.local_wal("events.wal", &["{\"k\":1}", "{\"k\":2}"]).unwrap();
+        let _ = a.local_lww("blob.bin", vec![9, 8, 7], 100);
+        let _ = a.local_lww("row.toml", b"title = \"card\"\nstatus = \"todo\"\n".to_vec(), 110);
+        let img_out = a.local_image_outcome("pic.png", &make_png([10, 20, 30, 255]));
+        assert!(!img_out.undecodable);
+
+        exchange_hello_only(&mut a, &mut b);
+
+        assert_eq!(a.sync_digest(), b.sync_digest());
+        assert_eq!(doc_text(&a, "note.md"), doc_text(&b, "note.md"));
+        assert_eq!(a.materialize_files(), b.materialize_files());
+    }
+
+    #[test]
+    fn hello_only_converges_tombstones_for_text_lww_record_and_image() {
+        let mut a = Syncer::new("peer-a");
+        let mut b = Syncer::new("peer-b");
+
+        let _ = a.local_text("doc.md", "bye\n").unwrap();
+        let _ = a.local_lww("blob.bin", vec![1, 2], 100);
+        let _ = a.local_lww("row.toml", b"k = \"v\"\n".to_vec(), 100);
+        let _ = a.local_image_outcome("pic.png", &make_png([255, 0, 0, 255]));
+        exchange_hello_only(&mut a, &mut b);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // Peer A deletes all four while offline.
+        let _ = a.local_delete("doc.md").unwrap();
+        let _ = a.local_delete("blob.bin").unwrap();
+        let _ = a.local_delete("row.toml").unwrap();
+        let _ = a.local_delete("pic.png").unwrap();
+        assert_ne!(a.sync_digest(), b.sync_digest());
+
+        exchange_hello_only(&mut a, &mut b);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+        assert_eq!(doc_text(&b, "doc.md"), None);
+        assert!(b.materialize_files().is_empty());
+    }
+
+    #[test]
+    fn hello_only_converges_reborn_text_against_tombstone_and_pre_delete_peer() {
+        // Case 1: Peer B holds tombstone; Peer A recreates with identical content.
+        let mut a = Syncer::new("peer-a");
+        let mut b = Syncer::new("peer-b");
+        let _ = a.local_text("note.md", "same\n").unwrap();
+        exchange_hello_only(&mut a, &mut b);
+        let _ = a.local_delete("note.md").unwrap();
+        exchange_hello_only(&mut a, &mut b);
+        assert_eq!(doc_text(&b, "note.md"), None);
+
+        let _ = a.local_text("note.md", "same\n").unwrap();
+        exchange_hello_only(&mut a, &mut b);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+        assert_eq!(doc_text(&b, "note.md").as_deref(), Some("same\n"));
+
+        // Case 2: Peer Z (lexicographically higher agent id) still holds pre-delete text
+        // while Peer A deleted and recreated it.
+        let mut a2 = Syncer::new("peer-a");
+        let mut z = Syncer::new("peer-z");
+        let _ = z.local_text("note.md", "old\n").unwrap();
+        exchange_hello_only(&mut a2, &mut z);
+        assert_eq!(a2.sync_digest(), z.sync_digest());
+
+        let _ = a2.local_delete("note.md").unwrap();
+        let _ = a2.local_text("note.md", "reborn\n").unwrap();
+        exchange_hello_only(&mut a2, &mut z);
+        assert_eq!(a2.sync_digest(), z.sync_digest());
+        assert_eq!(doc_text(&z, "note.md").as_deref(), Some("reborn\n"));
+    }
+
+    #[test]
+    fn hello_only_converges_sink_and_scoped_modes() {
+        // Strict sink pulls all files via Hello and emits zero outbound data.
+        let mut writer = Syncer::new("writer");
+        let mut sink = Syncer::new("sink");
+        let _ = writer.local_text("a.md", "from writer\n").unwrap();
+        let _ = writer.local_lww("b.bin", vec![7, 8], 50);
+        let _ = sink.local_lww("local-only.bin", vec![1], 99);
+
+        exchange_hello_only_in_mode(&mut writer, &SyncMode::ReadWrite, &mut sink, &SyncMode::sink());
+        assert_eq!(doc_text(&sink, "a.md").as_deref(), Some("from writer\n"));
+        assert!(sink.materialize_files().iter().any(|(p, _)| p == "b.bin"));
+        assert!(!writer.materialize_files().iter().any(|(p, _)| p == "local-only.bin"));
+
+        // Scoped peer pulls only allowed inbound paths and publishes only allowed outbound paths.
+        let mut hub = Syncer::new("hub");
+        let mut spoke = Syncer::new("spoke");
+        let spoke_mode = SyncMode::scoped(["in/"], ["out/"]);
+        let _ = hub.local_lww("in/cmd.bin", vec![1], 10);
+        let _ = hub.local_lww("other/secret.bin", vec![2], 10);
+        let _ = spoke.local_wal("out/metrics.wal", &["{\"m\":1}"]).unwrap();
+        let _ = spoke.local_lww("private/local.bin", vec![3], 10);
+
+        exchange_hello_only_in_mode(&mut hub, &SyncMode::ReadWrite, &mut spoke, &spoke_mode);
+        assert!(spoke.materialize_files().iter().any(|(p, _)| p == "in/cmd.bin"));
+        assert!(!spoke.materialize_files().iter().any(|(p, _)| p == "other/secret.bin"));
+        assert!(hub.materialize_files().iter().any(|(p, _)| p == "out/metrics.wal"));
+        assert!(!hub.materialize_files().iter().any(|(p, _)| p == "private/local.bin"));
+    }
 }

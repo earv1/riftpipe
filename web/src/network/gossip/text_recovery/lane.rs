@@ -65,6 +65,21 @@ impl MeshText {
                     }
                     _ => None,
                 };
+                if let SyncMsg::StateDigest { digest } = msg {
+                    if !self.catch_up_held() && paths.is_empty() {
+                        self.resync_signals.borrow_mut().push(ResyncSignal::Digest {
+                            from: direct.unwrap_or([0; 32]),
+                            digest,
+                        });
+                    }
+                    continue;
+                }
+                if matches!(msg, SyncMsg::ResyncRequest) {
+                    self.resync_signals.borrow_mut().push(ResyncSignal::Request {
+                        from: direct.unwrap_or([0; 32]),
+                    });
+                    continue;
+                }
                 let blocked = |p: &str| paths.contains(p);
                 let Some(msg) = msg.without_blocked_paths(blocked) else {
                     continue;
@@ -79,10 +94,14 @@ impl MeshText {
         }
         for msg in acc.read_only {
             let paths = self.checked_reply_locked(lock, &msg).await?;
+            if matches!(msg, SyncMsg::StateDigest { .. } | SyncMsg::ResyncRequest) {
+                continue;
+            }
             let blocked = |p: &str| paths.contains(p);
             let Some(msg) = msg.without_blocked_paths(blocked) else {
                 continue;
             };
+            let is_hello = matches!(msg, SyncMsg::Hello { .. });
             comparisons.extend(
                 self.sy
                     .borrow()
@@ -92,15 +111,32 @@ impl MeshText {
                     .map(DirectHello::Reader),
             );
             let replies = self.sy.borrow_mut().receive_untrusted_read(msg).replies;
-            for reply in replies {
-                self.sign(Scope::Swarm, reply, &blocked);
+            if is_hello {
+                let bulk: Vec<SyncMsg> = replies
+                    .into_iter()
+                    .filter_map(|m| m.without_blocked_paths(&blocked))
+                    .collect();
+                if !bulk.is_empty() {
+                    self.mesh.borrow_mut().enqueue_bulk(Scope::Swarm, bulk);
+                }
+            } else {
+                for reply in replies {
+                    self.sign(Scope::Swarm, reply, &blocked);
+                }
             }
         }
         if acc.send_full_state {
             let paths = self.checked_publication_locked(lock).await?;
             let blocked = |p: &str| paths.contains(p);
-            for msg in self.sy.borrow().full_state() {
-                self.sign(Scope::Swarm, msg, &blocked);
+            let bulk: Vec<SyncMsg> = self
+                .sy
+                .borrow()
+                .full_state()
+                .into_iter()
+                .filter_map(|m| m.without_blocked_paths(&blocked))
+                .collect();
+            if !bulk.is_empty() {
+                self.mesh.borrow_mut().enqueue_bulk(Scope::Swarm, bulk);
             }
         }
         Ok(comparisons)
@@ -308,6 +344,33 @@ impl MeshText {
                 }
                 Publish::Hello(scope) => self.sign(scope, self.sy.borrow().hello(), &blocked),
                 Publish::AuthComplete => self.answer_auth_complete_request(&blocked),
+                Publish::StateDigest => {
+                    if !self.catch_up_held() && !self.au.borrow().view_only() && paths.is_empty() {
+                        let digest = self.sy.borrow().sync_digest();
+                        self.sign(Scope::Neighbors, SyncMsg::StateDigest { digest }, &blocked);
+                    }
+                }
+                Publish::ResyncRequest => {
+                    if self.au.borrow().view_only() {
+                        self.sign(Scope::Swarm, self.sy.borrow().hello(), &blocked);
+                    } else {
+                        self.sign(Scope::Swarm, SyncMsg::ResyncRequest, &blocked);
+                    }
+                }
+                Publish::FullResend => {
+                    if !self.catch_up_held() && !self.au.borrow().view_only() && paths.is_empty() {
+                        let bulk: Vec<SyncMsg> = self
+                            .sy
+                            .borrow()
+                            .full_state()
+                            .into_iter()
+                            .filter_map(|m| m.without_blocked_paths(&blocked))
+                            .collect();
+                        if !bulk.is_empty() {
+                            self.mesh.borrow_mut().enqueue_full_resend(Scope::Swarm, bulk);
+                        }
+                    }
+                }
                 Publish::None => unreachable!(),
             }
         }

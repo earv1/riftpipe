@@ -328,10 +328,22 @@ async fn creator_bound_delegated_claim_accepted_and_prefilter_rejects_invalid() 
     ));
     assert_eq!(b_rc.borrow().delegation(), Some(&d1));
     let (wake, _) = futures_channel::mpsc::unbounded();
+    let mesh = Rc::new(RefCell::new(riftpipe_core::sync::session::MeshSession::new(
+        riftpipe_core::sync::session::MeshSessionConfig {
+            my_id: [9; 32],
+            bootstrap: None,
+            seed: 1,
+            now_ms: 0,
+            online: true,
+            rejoin_max_ms: None,
+        },
+        riftpipe_core::network::reconnect::PeerBook::new(binding.topic),
+    )));
     let text = MeshText::new(
         binding.topic,
         sy.clone(),
         b_rc.clone(),
+        mesh,
         Rc::downgrade(&session),
         Rc::new(std::cell::Cell::new(false)),
         Out {
@@ -561,10 +573,22 @@ async fn legacy_v1_board_unchanged_and_no_legacy_migration_for_v2() {
             .unwrap(),
     ));
     let (wake, _) = futures_channel::mpsc::unbounded();
+    let mesh = Rc::new(RefCell::new(riftpipe_core::sync::session::MeshSession::new(
+        riftpipe_core::sync::session::MeshSessionConfig {
+            my_id: [10; 32],
+            bootstrap: None,
+            seed: 1,
+            now_ms: 0,
+            online: true,
+            rejoin_max_ms: None,
+        },
+        riftpipe_core::network::reconnect::PeerBook::new(topic),
+    )));
     let text = Rc::new(MeshText::new(
         topic,
         sy,
         au,
+        mesh,
         Rc::downgrade(&session),
         Rc::new(std::cell::Cell::new(false)),
         Out {

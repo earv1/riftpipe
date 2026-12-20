@@ -6,10 +6,12 @@ use crate::network::gossip::store::{LateLease, LateLockGrant, TrustAction};
 use crate::storage::opfs;
 use crate::sync::recovery::{with_recovery_lock, SessionRebirths};
 use riftpipe_core::{
+    network::reconnect::PeerBook,
     security::crypto::generate_secret,
     security::identity::{BoardBinding, DeviceKey, TrustLog},
     sync::outqueue::OutQueue,
     sync::recovery::RevokeIntent,
+    sync::session::{MeshEffect, MeshInput, MeshSession, MeshSessionConfig},
     sync::{Change, MeshAssembler, MeshMsg, SyncMsg, Syncer},
 };
 use std::cell::RefCell;
@@ -41,10 +43,22 @@ impl Tab {
         let changes = Rc::new(RefCell::new(Vec::new()));
         let captured = changes.clone();
         let (wake, _) = futures_channel::mpsc::unbounded();
+        let mesh = Rc::new(RefCell::new(MeshSession::new(
+            MeshSessionConfig {
+                my_id: [9; 32],
+                bootstrap: None,
+                seed: 1,
+                now_ms: 0,
+                online: true,
+                rejoin_max_ms: None,
+            },
+            PeerBook::new(topic),
+        )));
         let lane = Rc::new(MeshText::new(
             topic,
             Rc::new(RefCell::new(cache)),
             Rc::new(RefCell::new(Auth::new(key, BoardBinding::legacy(topic)))),
+            mesh,
             Rc::downgrade(&session),
             Rc::new(std::cell::Cell::new(false)),
             Out {
@@ -91,6 +105,26 @@ impl Tab {
     }
 
     fn drain(&self) -> Vec<SyncMsg> {
+        while self.lane.mesh.borrow().has_pending_bulk() {
+            let effects = self.lane.mesh.borrow_mut().handle(MeshInput::PaceTick {
+                out_queued_bytes: self.lane.out.queued_bytes(),
+            });
+            for eff in effects {
+                if let MeshEffect::SendBulk { items } = eff {
+                    for (scope, key, msg) in items {
+                        if let Some(mm) = self.lane.au.borrow().sign(msg) {
+                            self.lane.out.push_bulk(scope, key, &mm);
+                        }
+                    }
+                }
+            }
+            if !self.lane.mesh.borrow().has_pending_bulk() {
+                break;
+            }
+            if self.lane.out.queued_bytes() >= riftpipe_core::sync::pacer::PACE_QUEUE_HIGH_WATERMARK {
+                break;
+            }
+        }
         let mut assembler = MeshAssembler::new();
         let mut out = Vec::new();
         while let Some((_, frames)) = self.lane.out.q.borrow_mut().pop() {

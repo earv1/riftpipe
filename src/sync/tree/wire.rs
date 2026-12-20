@@ -18,14 +18,25 @@ use super::{Outbound, TreePeer};
 impl TreePeer {
     /// Answer one read-only message from an unauthorized link viewer without
     /// trusting what it claims to hold; replies wrapped for the wire.
-    fn apply_read_only(&mut self, inner: SyncMsg, author: Option<DeviceId>) -> Outbound {
+    fn apply_read_only(&mut self, inner: SyncMsg, author: Option<DeviceId>, pace_bulk: bool) -> Outbound {
         let Some(inner) = self.publishable(inner) else { return Outbound::default() };
+        if matches!(inner, SyncMsg::StateDigest { .. } | SyncMsg::ResyncRequest) {
+            return Outbound::default();
+        }
         let view_only = self.view_only();
+        let is_hello = matches!(inner, SyncMsg::Hello { .. });
         let hello = self.syncer.compare_hello_in_mode(&inner, &self.mode).and_then(|c| c.from_reader(view_only));
         let replies = match &inner {
             SyncMsg::Resync { path } if valid_text_path(path) => self.syncer.current_path_reply(path),
             _ => self.syncer.receive_untrusted_read(inner).replies,
         };
+        if pace_bulk && is_hello {
+            let bulk = replies
+                .into_iter()
+                .filter_map(|r| self.publishable_outbound(r))
+                .collect();
+            return Outbound { bulk, hello, hello_msg: None, author, ..Outbound::default() };
+        }
         let (swarm_keys, swarm) = replies
             .into_iter()
             .filter_map(|r| {
@@ -34,11 +45,21 @@ impl TreePeer {
             })
             .unzip();
         // Never trust an unauthorized/revoked LinkViewer's Hello for Layer 1 sync confirmation.
-        Outbound { swarm, swarm_keys, hello, hello_msg: None, author }
+        Outbound { swarm, swarm_keys, hello, hello_msg: None, author, ..Outbound::default() }
     }
 
     /// Apply + persist one admitted content message; replies wrapped for the wire.
-    fn apply_admitted(&mut self, inner: SyncMsg, dir: &Path) -> Outbound {
+    fn apply_admitted(&mut self, inner: SyncMsg, dir: &Path, pace_bulk: bool) -> Outbound {
+        match inner {
+            SyncMsg::StateDigest { digest } => {
+                return Outbound { state_digest: Some(digest), ..Outbound::default() };
+            }
+            SyncMsg::ResyncRequest => {
+                return Outbound { resync_request: true, ..Outbound::default() };
+            }
+            _ => {}
+        }
+        let is_hello = matches!(inner, SyncMsg::Hello { .. });
         let hello_msg = match &inner {
             SyncMsg::Hello { versions, lww_versions } => self.publishable(SyncMsg::Hello {
                 versions: versions.clone(),
@@ -49,21 +70,38 @@ impl TreePeer {
         let hello = hello_msg
             .as_ref()
             .and_then(|m| self.syncer.compare_hello_in_mode(m, &self.mode));
-        let (swarm_keys, swarm) = self
-            .apply_and_persist(inner, dir)
+        let replies = self.apply_and_persist(inner, dir);
+        if pace_bulk && is_hello {
+            let bulk = replies
+                .into_iter()
+                .filter_map(|r| self.publishable_outbound(r))
+                .collect();
+            return Outbound { bulk, hello, hello_msg, ..Outbound::default() };
+        }
+        let (swarm_keys, swarm) = replies
             .into_iter()
             .filter_map(|r| {
                 let key = riftpipe_core::sync::outqueue::coalesce_key(&r);
                 self.sign_mesh(r).map(|m| (key, m))
             })
             .unzip();
-        Outbound { swarm, swarm_keys, hello, hello_msg, author: None }
+        Outbound { swarm, swarm_keys, hello, hello_msg, ..Outbound::default() }
     }
 
     /// Execute pure [`AuthEffects`] produced by [`AuthSession`]: emit notices,
     /// apply any admitted/read-only content, collect outbound swarm messages, and
     /// broadcast full state when `writes_unheld` fires.
     pub(super) fn apply_auth_effects(&mut self, effects: AuthEffects, dir: &Path, is_content: bool) -> Outbound {
+        self.apply_auth_effects_inner(effects, dir, is_content, false)
+    }
+
+    fn apply_auth_effects_inner(
+        &mut self,
+        effects: AuthEffects,
+        dir: &Path,
+        is_content: bool,
+        pace_bulk: bool,
+    ) -> Outbound {
         self.report_notices(&effects.notices, Some(dir));
         let has_content = !effects.admitted_sync.is_empty() || !effects.read_only_sync.is_empty();
         if is_content || has_content {
@@ -73,44 +111,70 @@ impl TreePeer {
         if is_content {
             let mut out = Outbound::default();
             for (inner, author) in effects.admitted_sync {
-                let ob = self.apply_admitted(inner, dir);
+                let ob = self.apply_admitted(inner, dir, pace_bulk);
                 out.swarm.extend(ob.swarm);
                 out.swarm_keys.extend(ob.swarm_keys);
+                out.bulk.extend(ob.bulk);
                 if ob.hello.is_some() {
                     out.hello = ob.hello;
                 }
                 if ob.hello_msg.is_some() {
                     out.hello_msg = ob.hello_msg;
                 }
+                if ob.state_digest.is_some() {
+                    out.state_digest = ob.state_digest;
+                }
+                out.resync_request |= ob.resync_request;
                 out.author = author;
             }
             for (inner, author) in effects.read_only_sync {
-                let ob = self.apply_read_only(inner, author);
+                let ob = self.apply_read_only(inner, author, pace_bulk);
                 out.swarm.extend(ob.swarm);
                 out.swarm_keys.extend(ob.swarm_keys);
+                out.bulk.extend(ob.bulk);
                 if ob.hello.is_some() {
                     out.hello = ob.hello;
                 }
                 if ob.hello_msg.is_some() {
                     out.hello_msg = ob.hello_msg;
                 }
+                if ob.state_digest.is_some() {
+                    out.state_digest = ob.state_digest;
+                }
+                out.resync_request |= ob.resync_request;
                 out.author = ob.author;
             }
             out.swarm.extend(effects.send.into_iter().map(|(_, m)| m));
             return out;
         }
-        let mut swarm = Vec::new();
+        let mut out = Outbound::default();
         for (inner, _author) in effects.admitted_sync {
-            swarm.extend(self.apply_admitted(inner, dir).swarm);
+            let ob = self.apply_admitted(inner, dir, pace_bulk);
+            out.swarm.extend(ob.swarm);
+            out.bulk.extend(ob.bulk);
+            if ob.state_digest.is_some() {
+                out.state_digest = ob.state_digest;
+            }
+            out.resync_request |= ob.resync_request;
         }
         for (inner, author) in effects.read_only_sync {
-            swarm.extend(self.apply_read_only(inner, author).swarm);
+            let ob = self.apply_read_only(inner, author, pace_bulk);
+            out.swarm.extend(ob.swarm);
+            out.bulk.extend(ob.bulk);
+            if ob.state_digest.is_some() {
+                out.state_digest = ob.state_digest;
+            }
+            out.resync_request |= ob.resync_request;
         }
-        swarm.extend(effects.send.into_iter().map(|(_, m)| m));
+        out.swarm.extend(effects.send.into_iter().map(|(_, m)| m));
         if effects.writes_unheld {
-            swarm.extend(self.sealed_full_state());
+            if pace_bulk {
+                out.bulk.extend(self.full_state());
+            } else {
+                out.swarm.extend(self.sealed_full_state());
+            }
         }
-        Outbound::swarm(swarm)
+        out
     }
 
     /// Auth-aware receive for every mesh message the driver doesn't handle itself
@@ -123,16 +187,28 @@ impl TreePeer {
         if self.recovery_auth_blocked {
             return Outbound::default(); // the control tick retries the exact durable revoke first
         }
-        let out = self.route(msg, dir);
+        let out = self.route(msg, dir, false);
+        self.save_auth(dir);
+        out
+    }
+
+    /// Like [`authorize_and_apply`](Self::authorize_and_apply), but places bulk
+    /// replies (`Hello` diff answers and `writes_unheld` full-state) into
+    /// [`Outbound::bulk`] so the mesh driver can pace them via `BulkPacer`.
+    pub(crate) fn authorize_and_apply_paced(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
+        if self.recovery_auth_blocked {
+            return Outbound::default();
+        }
+        let out = self.route(msg, dir, true);
         self.save_auth(dir);
         out
     }
 
     /// [`authorize_and_apply`](Self::authorize_and_apply) without the persist step.
-    fn route(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
+    fn route(&mut self, msg: MeshMsg, dir: &Path, pace_bulk: bool) -> Outbound {
         let is_content = matches!(msg, MeshMsg::Sealed(_) | MeshMsg::Sync(_) | MeshMsg::SignedSync(_));
         let effects = self.auth.accept(msg, now_ms());
-        self.apply_auth_effects(effects, dir, is_content)
+        self.apply_auth_effects_inner(effects, dir, is_content, pace_bulk)
     }
 
     /// The whole tree as self-contained messages — how a mesh driver catches a
@@ -290,4 +366,23 @@ pub async fn connect(
     // here, and its text still starts with the board secret.
     eprintln!("[riftpipe] connected to the signaling room (WebRTC); syncing {dir}");
     run_over(&mut sink, &mut source, dir).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_read_only_ignores_state_digest_and_resync_request() {
+        let mut peer = TreePeer::new();
+        let ob_digest = peer.apply_read_only(SyncMsg::StateDigest { digest: [0xAB; 32] }, None, true);
+        assert!(ob_digest.state_digest.is_none());
+        assert!(!ob_digest.resync_request);
+        assert!(ob_digest.swarm.is_empty() && ob_digest.bulk.is_empty());
+
+        let ob_req = peer.apply_read_only(SyncMsg::ResyncRequest, None, true);
+        assert!(ob_req.state_digest.is_none());
+        assert!(!ob_req.resync_request);
+        assert!(ob_req.swarm.is_empty() && ob_req.bulk.is_empty());
+    }
 }
