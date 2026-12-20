@@ -137,10 +137,10 @@ impl TreePeer {
             if obs.rewrite {
                 self.write_wal_file(dir, &rel, obs.text.as_bytes());
             } else {
-                let post_meta = std::fs::metadata(path).ok();
-                self.wal_state.insert(rel.clone(), WalFileState::from_bytes(text.as_bytes(), post_meta.as_ref()));
+                let valid_meta = verified_read_meta(Some(&meta), text.len());
+                self.wal_state.insert(rel.clone(), WalFileState::from_bytes(text.as_bytes(), valid_meta));
                 self.seen.insert(rel.clone(), hash);
-                self.set_seen_stat(&rel, post_meta.as_ref());
+                self.set_seen_stat(&rel, valid_meta);
             }
             self.save_record(dir, &rel); // durable() is None for .wal: drops any pre-v7 record
             return obs.msg.into_iter().collect();
@@ -735,30 +735,34 @@ impl TreePeer {
                 }
                 if self.mode.allows_outbound_path(&rel) {
                     let _ = self.local_changes_for_rel(&p, dir, rel);
-                } else if let Ok(bytes) = std::fs::read(&p) {
+                } else {
                     let meta = std::fs::metadata(&p).ok();
-                    let state = WalFileState::from_bytes(&bytes, meta.as_ref());
-                    let hash = state.hash();
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        self.syncer.wal_seed_frames(&rel, &text);
-                        self.wal_state.insert(rel.clone(), state);
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        let valid_meta = verified_read_meta(meta.as_ref(), bytes.len());
+                        let state = WalFileState::from_bytes(&bytes, valid_meta);
+                        let hash = state.hash();
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            self.syncer.wal_seed_frames(&rel, &text);
+                            self.wal_state.insert(rel.clone(), state);
+                        }
+                        self.set_seen_stat(&rel, valid_meta);
+                        self.seen.insert(rel, hash);
                     }
-                    self.set_seen_stat(&rel, meta.as_ref());
-                    self.seen.insert(rel, hash);
                 }
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&p) else { continue };
             let meta = std::fs::metadata(&p).ok();
+            let Ok(bytes) = std::fs::read(&p) else { continue };
+            let valid_meta = verified_read_meta(meta.as_ref(), bytes.len());
             let hash = *blake3::hash(&bytes).as_bytes();
             if self.mode.allows_outbound_path(&rel) {
                 match recs.remove(&rel).map(|r| self.syncer.restore(r, Some(&bytes), now)) {
                     Some(Restored::Clean) => {
-                        self.set_seen_stat(&rel, meta.as_ref());
+                        self.set_seen_stat(&rel, valid_meta);
                         self.seen.insert(rel, hash);
                     }
                     Some(Restored::Changed(_)) | Some(Restored::Deleted(_)) => {
-                        self.set_seen_stat(&rel, meta.as_ref());
+                        self.set_seen_stat(&rel, valid_meta);
                         self.seen.insert(rel.clone(), hash);
                         self.save_record(dir, &rel);
                     }
@@ -768,7 +772,7 @@ impl TreePeer {
                 }
             } else if let Some(rec) = recs.remove(&rel) {
                 if self.syncer.restore_readonly(rec, Some(&bytes)) {
-                    self.set_seen_stat(&rel, meta.as_ref());
+                    self.set_seen_stat(&rel, valid_meta);
                     self.seen.insert(rel, hash);
                 }
             }
@@ -885,4 +889,13 @@ fn try_append_wal(
         state.ino = Some(std::os::unix::fs::MetadataExt::ino(&new_meta));
     }
     Ok((state.hash(), SeenFileStat::from_meta(&new_meta)))
+}
+
+/// Return pre-read `meta` only when its length matches `read_len`, guarding against a
+/// concurrent write between `metadata()` and `read()` poisoning `seen_stat` or `WalFileState`.
+pub(super) fn verified_read_meta(
+    meta: Option<&std::fs::Metadata>,
+    read_len: usize,
+) -> Option<&std::fs::Metadata> {
+    meta.filter(|m| m.len() == read_len as u64)
 }

@@ -200,3 +200,71 @@ fn seen_stat_synced_across_seed_merge_wal_append_and_remove() {
     let _ = std::fs::remove_dir_all(&d_a);
     let _ = std::fs::remove_dir_all(&d_b);
 }
+
+#[test]
+fn verified_read_meta_rejects_length_mismatch_and_clears_cached_stat() {
+    let d = dir("stat-skip-verified-meta");
+    let path = d.join("events.wal");
+    std::fs::write(&path, b"hello").unwrap();
+    let meta = std::fs::metadata(&path).unwrap();
+
+    // Matching length preserves metadata.
+    assert!(io::verified_read_meta(Some(&meta), 5).is_some());
+    assert!(io::verified_read_meta(None, 5).is_none());
+
+    // Mismatched length (e.g. concurrent write between pre-read stat and read) rejects metadata.
+    let mismatched = io::verified_read_meta(Some(&meta), 10);
+    assert!(mismatched.is_none());
+
+    // Passing rejected metadata clears any previously cached seen_stat and omits mtime/ino on WalFileState.
+    let mut peer = TreePeer::new();
+    peer.set_seen_stat("events.wal", Some(&meta));
+    assert!(peer.seen_stat.contains_key("events.wal"));
+    peer.set_seen_stat("events.wal", mismatched);
+    assert!(!peer.seen_stat.contains_key("events.wal"));
+
+    let state = WalFileState::from_bytes(b"0123456789", mismatched);
+    assert!(state.mtime.is_none());
+    #[cfg(unix)]
+    assert!(state.ino.is_none());
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn already_framed_wal_and_readonly_seed_populate_seen_stat() {
+    let d_src = dir("stat-skip-wal-src");
+    let d_ro = dir("stat-skip-wal-ro");
+
+    // Create a valid framed .wal file via a source peer so !obs.rewrite is exercised.
+    let mut src = TreePeer::new();
+    let f_src = d_src.join("log.wal");
+    std::fs::write(&f_src, "{\"k\":1}\n").unwrap();
+    assert_eq!(src.local_changes(&f_src, &d_src).len(), 1);
+    let framed = std::fs::read(&f_src).unwrap();
+
+    // 1. Outbound peer reading an already-framed .wal (!obs.rewrite branch) populates seen_stat & wal_state.
+    let d_rw = dir("stat-skip-wal-rw");
+    let f_rw = d_rw.join("log.wal");
+    std::fs::write(&f_rw, &framed).unwrap();
+    let mut rw = TreePeer::new();
+    assert_eq!(rw.local_changes(&f_rw, &d_rw).len(), 1);
+    assert!(rw.seen_stat.contains_key("log.wal"));
+    assert!(rw.wal_state.get("log.wal").and_then(|s| s.mtime).is_some());
+    let mtime_rw = std::fs::metadata(&f_rw).unwrap().modified().unwrap();
+    assert!(rw.local_changes_at(&f_rw, &d_rw, mtime_rw + STAT_SKIP_MIN_AGE).is_empty());
+    assert_eq!(rw.stat_skip_hits, 1);
+
+    // 2. Read-only seed() on .wal populates seen_stat & wal_state using pre-read metadata.
+    let f_ro = d_ro.join("log.wal");
+    std::fs::write(&f_ro, &framed).unwrap();
+    let mut ro = TreePeer::new();
+    ro.set_sync_mode(SyncMode::sink());
+    ro.seed(&d_ro);
+    assert!(ro.seen_stat.contains_key("log.wal"));
+    assert!(ro.wal_state.get("log.wal").and_then(|s| s.mtime).is_some());
+
+    let _ = std::fs::remove_dir_all(&d_src);
+    let _ = std::fs::remove_dir_all(&d_rw);
+    let _ = std::fs::remove_dir_all(&d_ro);
+}
