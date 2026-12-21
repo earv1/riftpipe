@@ -771,7 +771,8 @@ fn apply_sync_host_effects(
             InviteHostEffect::ReadRecords
             | InviteHostEffect::PruneRecords
             | InviteHostEffect::JoinChannel(_)
-            | InviteHostEffect::LeaveChannel(_) => {}
+            | InviteHostEffect::LeaveChannel(_)
+            | InviteHostEffect::AutoApprove { .. } => {}
         }
     }
     if notify {
@@ -809,6 +810,7 @@ async fn apply_host_effects(
                     }
                 }
                 InviteHostEffect::NotifyUi => should_notify = true,
+                InviteHostEffect::AutoApprove { .. } => {}
             }
         }
 

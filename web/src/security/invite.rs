@@ -153,7 +153,8 @@ fn apply_sync_host_effects(channels: &Rc<RefCell<HashMap<InviteId, Channel>>>, e
             InviteHostEffect::ReadRecords
             | InviteHostEffect::PruneRecords
             | InviteHostEffect::JoinChannel(_)
-            | InviteHostEffect::LeaveChannel(_) => {}
+            | InviteHostEffect::LeaveChannel(_)
+            | InviteHostEffect::AutoApprove { .. } => {}
         }
     }
     if should_notify {
@@ -193,6 +194,7 @@ async fn apply_host_effects(
                 }
             }
             InviteHostEffect::NotifyUi => should_notify = true,
+            InviteHostEffect::AutoApprove { .. } => {}
         }
     }
 
