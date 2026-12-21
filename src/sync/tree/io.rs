@@ -11,8 +11,8 @@ use riftpipe_core::sync::{
 use crate::sync::recovery;
 
 use super::fs_watch::{
-    escapes, hidden, load_records, now_ms, prune_empty_dirs, record_path, rel_of, scan_files,
-    scan_target,
+    escapes, hidden, load_records, now_ms, prune_empty_dirs, record_path, rel_of_entry,
+    scan_files_filtered, scan_files_filtered_under, scan_target_filtered,
 };
 use super::{SeenFileStat, TreePeer, WalFileState};
 
@@ -30,8 +30,8 @@ impl TreePeer {
     /// [`local_change`](Self::local_change) with every message it produces — a big image push
     /// is several patches. Drivers send all of them.
     pub(crate) fn local_changes(&mut self, path: &Path, dir: &Path) -> Vec<SyncMsg> {
-        let Some(rel) = rel_of(path, dir) else { return Vec::new() };
-        if !self.allows_target_rel(&rel) || !self.mode.allows_outbound_path(&rel) {
+        let Some(rel) = self.rel_of(path, dir) else { return Vec::new() };
+        if !self.allows_path(&rel) || !self.mode.allows_outbound_path(&rel) {
             return Vec::new();
         }
         self.local_changes_for_rel(path, dir, rel)
@@ -48,8 +48,8 @@ impl TreePeer {
         dir: &Path,
         now: std::time::SystemTime,
     ) -> Vec<SyncMsg> {
-        let Some(rel) = rel_of(path, dir) else { return Vec::new() };
-        if !self.allows_target_rel(&rel) || !self.mode.allows_outbound_path(&rel) {
+        let Some(rel) = self.rel_of(path, dir) else { return Vec::new() };
+        if !self.allows_path(&rel) || !self.mode.allows_outbound_path(&rel) {
             return Vec::new();
         }
         self.local_changes_for_rel_at(path, dir, rel, now)
@@ -216,7 +216,7 @@ impl TreePeer {
             return Vec::new();
         };
         let target = msg.path().map(str::to_owned);
-        if target.as_deref().is_some_and(|p| !self.allows_target_rel(p)) {
+        if target.as_deref().is_some_and(|p| !self.allows_path(p)) {
             return Vec::new();
         }
         // Check before retrying: a successful redo could release the original name
@@ -257,7 +257,7 @@ impl TreePeer {
         };
         if let Some(path) = &pre {
             let full = dir.join(path);
-            if !escapes(path) && !hidden(path) && self.seen.contains_key(path) && self.mode.allows_outbound_path(path) {
+            if !escapes(path) && self.allows_path(path) && self.seen.contains_key(path) && self.mode.allows_outbound_path(path) {
                 let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
                 if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
                     replies.extend(self.local_changes(&full, dir));
@@ -269,7 +269,7 @@ impl TreePeer {
         // overwriting it (its fields then also reach the sender, as a reply).
         if let SyncMsg::Record { path, .. } = &msg {
             let full = dir.join(path);
-            if is_record_path(path) && !escapes(path) && !hidden(path) && self.mode.allows_outbound_path(path) {
+            if is_record_path(path) && !escapes(path) && self.allows_path(path) && self.mode.allows_outbound_path(path) {
                 let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
                 if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
                     replies.extend(self.local_change(&full, dir));
@@ -287,7 +287,7 @@ impl TreePeer {
                 // once a decodable version is saved (its observe merges with this state).
                 eprintln!("[tree] {path}: not overwriting the undecodable file with a peer's merge");
             }
-            Some(Change::Write { path, bytes }) if !escapes(&path) && !hidden(&path) && self.allows_target_rel(&path) => {
+            Some(Change::Write { path, bytes }) if !escapes(&path) && self.allows_path(&path) => {
                 self.failed_removes.remove(&path);
                 saved_by_change = Some(path.clone());
                 if is_wal_path(&path) {
@@ -296,12 +296,12 @@ impl TreePeer {
                     self.write_merged(dir, path, bytes); // saves the record only on success
                 }
             }
-            Some(Change::WalAppend { path, bytes }) if !escapes(&path) && !hidden(&path) && self.allows_target_rel(&path) => {
+            Some(Change::WalAppend { path, bytes }) if !escapes(&path) && self.allows_path(&path) => {
                 self.failed_removes.remove(&path);
                 saved_by_change = Some(path.clone());
                 replies.extend(self.append_wal_in_place(dir, path, &bytes));
             }
-            Some(Change::Remove { path }) if !escapes(&path) && !hidden(&path) && self.allows_target_rel(&path) => {
+            Some(Change::Remove { path }) if !escapes(&path) && self.allows_path(&path) => {
                 saved_by_change = Some(path.clone());
                 if let Some(r) = self.remove_merged_or_recreate(dir, path) {
                     replies.extend(r);
@@ -310,13 +310,13 @@ impl TreePeer {
             _ => {}
         }
         if let Some(p) = save.filter(|p| {
-            !escapes(p) && !hidden(p) && self.allows_target_rel(p) && saved_by_change.as_ref() != Some(p)
+            !escapes(p) && self.allows_path(p) && saved_by_change.as_ref() != Some(p)
         }) {
             self.save_record(dir, &p);
         }
         replies
             .into_iter()
-            .filter(|m| m.path().is_none_or(|p| self.allows_target_rel(p)))
+            .filter(|m| m.path().is_none_or(|p| self.allows_path(p)))
             .filter_map(|m| self.publishable_outbound(m))
             .collect()
     }
@@ -541,8 +541,8 @@ impl TreePeer {
             self.content_target().cloned()
         {
             if path == target_file || path == dir {
-                let Some(rel) = rel_of(&target_file, dir) else { return Vec::new() };
-                if !self.mode.allows_outbound_path(&rel) {
+                let Some(rel) = self.rel_of(&target_file, dir) else { return Vec::new() };
+                if !self.allows_path(&rel) || !self.mode.allows_outbound_path(&rel) {
                     return Vec::new();
                 }
                 self.touched.insert(rel);
@@ -554,9 +554,10 @@ impl TreePeer {
             self.request_rescan();
             return Vec::new();
         }
-        let Some(rel) = rel_of(path, dir) else { return Vec::new() };
-        if !path.is_dir() {
-            if !self.mode.allows_outbound_path(&rel) {
+        let is_dir = path.is_dir();
+        let Some(rel) = rel_of_entry(path, dir, &self.path_filter, is_dir) else { return Vec::new() };
+        if !is_dir {
+            if !self.allows_path(&rel) || !self.mode.allows_outbound_path(&rel) {
                 return Vec::new();
             }
             self.touched.insert(rel);
@@ -564,7 +565,7 @@ impl TreePeer {
         }
         self.touched.insert(rel);
         let mut files = Vec::new();
-        scan_files(path, &mut files);
+        scan_files_filtered_under(path, dir, &self.path_filter, &mut files);
         self.scanned_files += files.len() as u64;
         files.iter().flat_map(|f| self.local_changes(f, dir)).collect()
     }
@@ -588,16 +589,16 @@ impl TreePeer {
             self.rescan_requested = false;
             self.last_full = std::time::Instant::now();
             let files = match self.content_target() {
-                Some(t) => scan_target(t),
+                Some(t) => scan_target_filtered(t, &self.path_filter),
                 None => {
                     let mut f = Vec::new();
-                    scan_files(dir, &mut f);
+                    scan_files_filtered(dir, &self.path_filter, &mut f);
                     f
                 }
             };
             self.scanned_files += files.len() as u64;
             for p in files {
-                if rel_of(&p, dir).is_some_and(|rel| self.allows_target_rel(&rel) && !tried.contains(&rel)) {
+                if self.rel_of(&p, dir).is_some_and(|rel| self.allows_path(&rel) && !tried.contains(&rel)) {
                     out.extend(self.local_changes(&p, dir));
                 }
             }
@@ -771,17 +772,17 @@ impl TreePeer {
         let records = self.records_dir(dir);
         let mut recs = load_records(&records);
         let files = match self.content_target() {
-            Some(t) => scan_target(t),
+            Some(t) => scan_target_filtered(t, &self.path_filter),
             None => {
                 let mut f = Vec::new();
-                scan_files(dir, &mut f);
+                scan_files_filtered(dir, &self.path_filter, &mut f);
                 f
             }
         };
         let now = now_ms();
         for p in files {
-            let Some(rel) = rel_of(&p, dir) else { continue };
-            if !self.allows_target_rel(&rel)
+            let Some(rel) = self.rel_of(&p, dir) else { continue };
+            if !self.allows_path(&rel)
                 || (!self.mode.allows_outbound_path(&rel) && !self.mode.allows_inbound_path(&rel))
             {
                 recs.remove(&rel);

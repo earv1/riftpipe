@@ -14,6 +14,7 @@ use riftpipe_core::security::invite::{
     board_id_of, ApprovalPolicy, BoardId, InviteId, InviteLink, InviteRecord,
 };
 use riftpipe_core::sync::confirm::SyncConfirmSnapshot;
+use riftpipe_core::sync::filter::PathFilter;
 use riftpipe_core::sync::mode::SyncMode;
 use riftpipe_core::sync::telemetry::SyncTelemetrySnapshot;
 use tokio::sync::{mpsc, watch};
@@ -30,7 +31,7 @@ use crate::sync::mesh::{
     load_or_create_host, read_auth_mark, HostFile, RunOpts,
 };
 use crate::sync::mesh_node::MeshNode;
-use crate::sync::tree::{watch_target, TreePeer};
+use crate::sync::tree::{watch_target_filtered, TreePeer};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -61,6 +62,9 @@ pub struct RestrictedHostConfig {
     pub confirm_tx: Option<watch::Sender<SyncConfirmSnapshot>>,
     /// Optional reactive watch channel for structured sync telemetry snapshots.
     pub telemetry_tx: Option<watch::Sender<SyncTelemetrySnapshot>>,
+    /// Optional symmetric [`PathFilter`] for ignoring/including paths (`None` uses
+    /// [`PathFilter::allow_all`]).
+    pub path_filter: Option<PathFilter>,
 }
 
 impl RestrictedHostConfig {
@@ -77,6 +81,7 @@ impl RestrictedHostConfig {
             allow_dev_urls: false,
             confirm_tx: None,
             telemetry_tx: None,
+            path_filter: None,
         }
     }
 }
@@ -132,6 +137,9 @@ impl RestrictedHost {
         let mut peer = TreePeer::new();
         peer.set_layout(layout.clone());
         peer.set_sync_mode(cfg.sync_mode);
+        if let Some(ref filter) = cfg.path_filter {
+            peer.set_path_filter(filter.clone());
+        }
         peer.set_allow_dev_urls(cfg.allow_dev_urls);
         peer.lock_mesh_tree(layout.content_root()).map_err(anyerr)?;
         let binding = BoardBinding::from_secret(&host.board);
@@ -161,7 +169,8 @@ impl RestrictedHost {
         let endpoint_addr = session.addr.clone();
         let board_id = board_id_of(&host.board.topic());
 
-        let (watcher, watch_rx) = watch_target(layout.target());
+        let effective_filter = cfg.path_filter.clone().unwrap_or_else(PathFilter::allow_all);
+        let (watcher, watch_rx) = watch_target_filtered(layout.target(), effective_filter);
         let poll = watcher.is_none();
 
         let (grant_tx, grant_rx) = mpsc::unbounded_channel();
@@ -194,6 +203,9 @@ impl RestrictedHost {
         }
         if let Some(tx) = cfg.telemetry_tx {
             run_opts = run_opts.with_telemetry(tx);
+        }
+        if let Some(filter) = cfg.path_filter {
+            run_opts = run_opts.with_path_filter(filter);
         }
 
         let content_root = layout.content_root().to_path_buf();
