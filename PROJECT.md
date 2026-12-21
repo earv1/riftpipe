@@ -39,6 +39,11 @@ cargo run -- text           # offline: eg-walker convergence demo
 ./run-local.sh              # two-peer tmux demo: nvim + bridge, live char sync, metrics panes
 ```
 CLI (all generic — no app verbs, see `agent.md`):
+`riftpipe share <file|dir> [--mode rw|ro|drop] [--ttl <dur>] [--uses <n>] [--auto-approve] [--format text|md|json] [--name <label>] [--state-dir <dir>] [--service] [--resume]` ·
+`riftpipe join <inv1...> [dest] [--once] [--timeout <dur>] [--file] [--name <label>] [--state-dir <dir>] [--service] [--resume]` ·
+`riftpipe shares list|status|stop [id] [--state-dir <dir>] [--json] [--keep-service]` ·
+`riftpipe invite add|create|list|revoke|serve|join` (mint, inspect, and revoke `inv1.` invites by share name/ID or `--state-dir`) ·
+`riftpipe peers list|revoke <device-id-or-prefix> [id] [--state-dir <dir>] [--json]` (live or offline epoch-rotating peer revocation) ·
 `riftpipe pipe share <file|dir> [--pipe] [--metrics <path>]` ·
 `riftpipe pipe join <ticket> <file|dir> [--pipe]` ·
 `riftpipe boards host|join|list|link|remove|run|status` (manage
@@ -106,8 +111,12 @@ src/:
   protocol: event-driven session, reconciliation, reconnection), mirror
   (file-mirror loop), folder (multiplexed reconnecting folder session), tree
   (the riftpipe_core::sync file-tree driver — wire-compatible with browser peers),
-  mesh (the iroh-gossip mesh driver — joins browser share links), wake_client (head check + wake)
+  mesh (the iroh-gossip mesh driver — joins browser share links), wake_client (head check + wake),
+  share_registry (`shares.toml` + `share.toml` external share index), share_format (`text`/`md`/`json`
+  and progress/table renderers), service (macOS `launchd` / Linux `systemd --user` lifecycle),
+  share_session (`ShareHostSession` / `ShareJoinSession`), share_control (`shares`/`invite`/`peers` control APIs)
   - `manifest`/`workspace` — riftpipe.toml glob→Kind rules; a folder of resources
+- `cli/`   — thin `riftpipe-cli` binary crate (`cli/src/main.rs`, `cli/src/share.rs`, `cli/src/invite.rs`, `cli/src/boards.rs`, `cli/src/server.rs`)
 - `server/` — on-demand board server (`storage.rs`, `bundle.rs`, `http.rs`, `wake_loop.rs`)
 - `boards/` — local board list (`~/.config/riftpipe/boards.toml`), `riftpipe-board.toml`
   name helper, and `riftpipe boards` CLI + `boards run` multi-board runner
@@ -123,6 +132,12 @@ any file API: row.toml codec, query + equality index, ordered deletes) that the
 kanban board uses in the browser.
 
 ## What's done
+- **Share 5/7 UX (`riftpipe share`, `join`, `shares`, `invite add|list|revoke`, `peers`, `--service`):**
+  invite-first file & folder sharing with zero `.riftpipe*` files in content dirs,
+  external share registry (`shares.toml` + `share.toml`), `ShareMode` (`core/src/sync/share_mode.rs`,
+  `ro`/`drop` fail closed until Share 3/7), `Command::Stop` control IPC, OS user service
+  integration (`launchd` / `systemd --user`), legacy 1-to-1 commands under `riftpipe pipe`,
+  and hermetic E2E CLI suite (`cli/tests/share_ux.rs`).
 - **On-demand board server (`PROTOCOL_VERSION` 9, `docs/server.md`):** scale-to-zero
   sync relay (`riftpipe server`) enrolled as a revocable `Role::Member`
   (`TrustEntry::Server`), with `RPB1` at-rest encrypted bundles, 161-byte epoch-keyed

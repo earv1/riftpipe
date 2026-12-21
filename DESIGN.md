@@ -1000,3 +1000,46 @@ rows — it skips `Record` and reads a row's digest as an LWW version, so anti-e
 re-offers to it at a backed-off cadence. Values are single-line scalars only (no
 multi-line or table-valued TOML). Rows are small by design: the full state rides in
 every message.
+
+---
+
+## 18. Share UX, External Registry & Service Mode (Share 5/7 — IMPLEMENTED)
+
+The primary user-facing CLI (`riftpipe share`, `riftpipe join`, `riftpipe shares`,
+`riftpipe invite add|list|revoke`, `riftpipe peers list|revoke`) wraps the restricted
+mesh and invite stack in a zero-pollution, invite-first UX without changing the wire
+protocol (`PROTOCOL_VERSION = 10` remains untouched). The legacy 1-to-1 direct-link
+commands (`--pipe`, `--memory`) were moved under `riftpipe pipe share` / `riftpipe pipe join`.
+
+- **Share modes (`core/src/sync/share_mode.rs`).** `ShareMode` (`rw`, `ro`, `drop`)
+  lives in `riftpipe-core` so native and wasm share the same canonical mode enum and
+  parser. `rw` is active; `ro` and `drop` fail closed with an actionable message until
+  role-enforced read-only/dropbox support lands in Share 3/7.
+- **External share registry (`src/sync/share_registry.rs`).** Every share keeps its
+  machine-local state (`.riftpipe-host`, `.riftpipe-device`, `.riftpipe-auth`,
+  `.riftpipe-control`, `share.toml`) in an external state directory outside the shared
+  file or folder so zero `.riftpipe*` dotfiles appear in user content directories.
+  A per-user index at `$RIFTPIPE_CONFIG_DIR/shares.toml` tracks registered shares
+  (id, optional `--name`, role `host|joiner`, target path/kind, state dir, service
+  metadata) and supports unambiguous lookup by share ID, prefix, name, `--state-dir`,
+  or current working directory. Joiner tickets are persisted sealed via
+  `riftpipe::security::secrets` (`rpsealed1:`) in `share.toml` for `--resume`.
+- **High-level session & control APIs (`src/sync/share_session.rs`,
+  `src/sync/share_control.rs`, `src/sync/share_format.rs`).** `ShareHostSession` and
+  `ShareJoinSession` encapsulate `MeshNode` + `RestrictedHost` / `InviteJoiner`
+  bootstrap, invite minting, `--once` convergence (`wait_converged`), and progress
+  reporting. `share_control` implements `list_shares`, `share_status`, `stop_share`,
+  `add_share_invite`, `revoke_share_invite`, `list_share_peers`, and `revoke_share_peer`
+  (both live over the control IPC and offline directly against `AuthStore`).
+  `share_format` provides pure `text`, `md`, and `json` renderers.
+- **Graceful stop IPC (`Command::Stop` in `src/sync/control.rs`).** A `Command::Stop`
+  variant on the per-share control socket lets `riftpipe shares stop` shut down a
+  running host or joiner cleanly (flushing state and releasing locks) with exit code `0`.
+- **OS user service integration (`src/sync/service.rs`).** Passing `--service` to
+  `riftpipe share` or `riftpipe join` installs and starts a per-user background service
+  using `launchd` (`~/Library/LaunchAgents/dev.riftpipe.share.<id>.plist`) on macOS or
+  `systemd --user` (`~/.config/systemd/user/riftpipe-share-<id>.service`) on Linux,
+  invoking the binary with `--resume --state-dir <dir>` and preserving `RIFTPIPE_*`
+  environment variables. `riftpipe shares stop` unloads and removes the service unit
+  unless `--keep-service` is passed.
+

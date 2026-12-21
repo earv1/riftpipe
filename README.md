@@ -64,12 +64,39 @@ What it costs:
 # 1. Install (macOS on Apple silicon shown; other builds are on the Releases page, see Install below)
 curl -fsSL https://github.com/earv1/riftpipe/releases/latest/download/riftpipe-aarch64-apple-darwin.tar.gz | tar -xz && sudo install riftpipe-aarch64-apple-darwin/riftpipe /usr/local/bin/
 
-# 2. Machine A: host a folder. It writes a ticket to ./project.ticket (--print-ticket also prints it)
-riftpipe connect --accept ./project --print-ticket
+# 2. Machine A: share a folder or single file (prints an `inv1.` invite link; zero `.riftpipe*` files in ./project)
+riftpipe share ./project --name project
 
-# 3. Machine B: join with that ticket. *.md files merge as you both type; other files, last writer wins
-mkdir -p project && riftpipe connect <ticket> ./project
+# 3. Machine B: join with that invite link (or pass `--once` to sync once and exit)
+riftpipe join 'inv1....' ./project
 ```
+
+### Managing shares, invites, peers, and background services
+
+```sh
+# Share with auto-approval, custom TTL/uses, or machine-readable output (`text`, `md`, `json`)
+riftpipe share ./notes.md --auto-approve --ttl 72h --uses 2 --format md
+
+# Run a share or joiner as a background OS user service (macOS launchd / Linux systemd --user)
+riftpipe share ./project --name project --service
+riftpipe join 'inv1....' ./project --name laptop --service
+
+# Inspect and stop active shares (by share ID, `--name`, or `--state-dir`)
+riftpipe shares list [--json]
+riftpipe shares status project [--json]
+riftpipe shares stop project
+
+# Mint, list, or revoke invite links on a running (or stopped) share
+riftpipe invite add project --uses 1 --ttl 24h
+riftpipe invite list project [--json]
+riftpipe invite revoke <invite-id> project
+
+# Inspect authorized peers and revoke a device (rotates the epoch key live or offline)
+riftpipe peers list project [--json]
+riftpipe peers revoke <device-id-or-prefix> project
+```
+
+> **Legacy 1-to-1 pipe & raw ticket commands:** Direct 1-to-1 ticketed sessions (`--pipe` editor bridges, `--memory` mode) live under `riftpipe pipe share <file|dir>` and `riftpipe pipe join <ticket> <file|dir>`. Low-level mesh/browser sync remains available via `riftpipe connect --accept ./project` and `riftpipe connect <ticket> ./project`.
 
 ## How it compares
 
