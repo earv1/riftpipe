@@ -538,4 +538,52 @@ mod tests {
         assert!(admin_sess.pending_requests().is_empty());
         assert!(!admin_sess.inbox_overflow());
     }
+
+    #[wasm_bindgen_test]
+    fn unclaimed_server_hint_updates_and_clears_active_server() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use riftpipe_core::security::identity::TrustLog;
+        use riftpipe_core::security::ticket::ServerHint;
+
+        let trust = TrustLog::new();
+        let shared_hint: Rc<RefCell<Option<ServerHint>>> = Rc::new(RefCell::new(None));
+
+        // Initially unclaimed with no hint -> no active server.
+        assert!(resolve_active_server(false, &trust, shared_hint.borrow().as_ref(), false).is_none());
+
+        // Simulating addServer on an unclaimed board updates shared server_hint.
+        *shared_hint.borrow_mut() = Some(ServerHint {
+            wake_url: "https://wake.example.com/wake".into(),
+            head_base_url: Some("https://head.example.com/heads".into()),
+            endpoint_id: [0x55; 32],
+        });
+        let active = resolve_active_server(false, &trust, shared_hint.borrow().as_ref(), false)
+            .expect("unclaimed board must resolve newly added server hint");
+        assert!(!active.trusted);
+        assert_eq!(active.wake_url, "https://wake.example.com/wake");
+        assert_eq!(active.endpoint_id, [0x55; 32]);
+
+        // Simulating removeServer clears shared server_hint.
+        *shared_hint.borrow_mut() = None;
+        assert!(resolve_active_server(false, &trust, shared_hint.borrow().as_ref(), false).is_none());
+    }
+
+    #[wasm_bindgen_test]
+    fn wake_triggers_rearm_after_failed_wake() {
+        use riftpipe_core::network::wake::{WakeBackoff, WakeReason, WakeTriggers};
+
+        let mut triggers = WakeTriggers::default();
+        let mut backoff = WakeBackoff::new();
+        triggers.arm_invite();
+        let reason = triggers.next_due(1_000, false).expect("invite due");
+        triggers.clear_all();
+
+        // Simulate failed wake (5xx) -> backoff + rearm.
+        backoff.record_backoff(1_500, None);
+        triggers.rearm(reason, 1_500);
+        assert!(!backoff.can_wake(31_499));
+        assert!(backoff.can_wake(31_500));
+        assert_eq!(triggers.next_due(31_500, false), Some(WakeReason::Invite));
+    }
 }

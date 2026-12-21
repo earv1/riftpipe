@@ -59,8 +59,8 @@ pub struct GossipTreeSync {
     pub(super) resync_tx: futures_channel::mpsc::UnboundedSender<()>,
     /// Board secret capability (used for on-demand server wake MACs and admin enrollment).
     pub(super) board_secret: Option<riftpipe_core::security::crypto::BoardSecret>,
-    /// Optional unverified `ServerHint` carried in the `t2.` invite link.
-    pub(super) server_hint: Option<riftpipe_core::security::ticket::ServerHint>,
+    /// Optional unverified `ServerHint` carried in the `t2.` invite link or set on an unclaimed board.
+    pub(super) server_hint: Rc<std::cell::RefCell<Option<riftpipe_core::security::ticket::ServerHint>>>,
     /// Timestamp (ms) of the last confirmed server sync (from head-check or settled wake).
     pub(super) last_server_sync_ms: Rc<std::cell::Cell<Option<u64>>>,
     /// Channel to notify the receive loop of local edits or explicit wake triggers.
@@ -307,11 +307,18 @@ impl GossipTreeSync {
             "creator": a.binding().creator.map(|c| hex32(&c)).unwrap_or_default(),
             "delegated": a.delegation().is_some(),
             "inboxOverflow": a.inbox_overflow(),
-            "server": a.trust().server().map(|s| serde_json::json!({
+            "server": crate::wake::resolve_active_server(
+                a.locked(),
+                a.trust(),
+                self.server_hint.borrow().as_ref(),
+                crate::wake::allow_dev_urls(),
+            )
+            .map(|s| serde_json::json!({
                 "wakeUrl": s.wake_url,
                 "headBaseUrl": s.head_base_url,
                 "endpointId": hex32(&s.endpoint_id),
-                "deviceId": hex32(&s.device_id),
+                "deviceId": s.device_id.map(|d| hex32(&d)),
+                "trusted": s.trusted,
             })),
             "lastServerSyncMs": self.last_server_sync_ms.get(),
         })
@@ -593,10 +600,11 @@ pub(crate) async fn active_add_server(wake_url: String, admin_token: String) -> 
                 bs.auth.clone(),
                 bs._node.clone(),
                 bs.wake_trigger_tx.clone(),
+                bs.server_hint.clone(),
             )
         })
     });
-    let Some((board_secret, _topic, text, auth, node, wake_tx)) = captured else {
+    let Some((board_secret, _topic, text, auth, node, wake_tx, server_hint)) = captured else {
         return Err(JsValue::from_str("no active board session"));
     };
     let Some(board_secret) = board_secret else {
@@ -651,6 +659,13 @@ pub(crate) async fn active_add_server(wake_url: String, admin_token: String) -> 
     let enrolled = crate::wake::enroll_board_admin(&wake_url, &admin_token, &req, allow_dev)
         .await
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    if !locked {
+        *server_hint.borrow_mut() = Some(riftpipe_core::security::ticket::ServerHint {
+            wake_url: spec.wake_url.clone(),
+            head_base_url: spec.head_base_url.clone(),
+            endpoint_id: spec.endpoint_id,
+        });
+    }
     let _ = wake_tx.unbounded_send(WakeTrigger::Invite);
     notify_auth_change();
     Ok(serde_json::json!({
@@ -669,33 +684,51 @@ pub(crate) async fn active_add_server(wake_url: String, admin_token: String) -> 
 /// and optionally calls `DELETE /admin/boards/{topic}` when `admin_token` is provided.
 pub(crate) async fn active_remove_server(admin_token: Option<String>) -> Result<bool, JsValue> {
     let captured = GOSSIP.with(|c| {
-        c.borrow().as_ref().map(|bs| (bs.topic, bs.text.clone(), bs.auth.clone()))
+        c.borrow()
+            .as_ref()
+            .map(|bs| (bs.topic, bs.text.clone(), bs.auth.clone(), bs.server_hint.clone()))
     });
-    let Some((topic, text, auth)) = captured else {
+    let Some((topic, text, auth, server_hint)) = captured else {
         return Ok(false);
     };
-    let spec = { auth.borrow().trust().server().cloned() };
-    let Some(spec) = spec else {
-        return Ok(false);
-    };
-    if !auth.borrow().is_admin() {
-        return Err(JsValue::from_str("only an admin can remove a server from a claimed board"));
+    let locked = auth.borrow().locked();
+    if locked {
+        let spec = { auth.borrow().trust().server().cloned() };
+        let Some(spec) = spec else {
+            *server_hint.borrow_mut() = None;
+            return Ok(false);
+        };
+        if !auth.borrow().is_admin() {
+            return Err(JsValue::from_str("only an admin can remove a server from a claimed board"));
+        }
+        let cleared = lane_trust(text.clone(), TrustAction::ClearServer).await?;
+        let should_revoke = {
+            let a = auth.borrow();
+            a.trust().founder() != Some(spec.device_id) && a.trust().is_authorized(&spec.device_id)
+        };
+        if should_revoke {
+            let _ = lane_trust(text, TrustAction::Revoke(spec.device_id)).await?;
+        }
+        *server_hint.borrow_mut() = None;
+        if let Some(tok) = admin_token.filter(|s| !s.trim().is_empty()) {
+            crate::wake::unenroll_board_admin(&spec.wake_url, &tok, &topic, crate::wake::allow_dev_urls())
+                .await
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        }
+        notify_auth_change();
+        Ok(cleared)
+    } else {
+        let Some(hint) = server_hint.borrow_mut().take() else {
+            return Ok(false);
+        };
+        if let Some(tok) = admin_token.filter(|s| !s.trim().is_empty()) {
+            crate::wake::unenroll_board_admin(&hint.wake_url, &tok, &topic, crate::wake::allow_dev_urls())
+                .await
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        }
+        notify_auth_change();
+        Ok(true)
     }
-    let cleared = lane_trust(text.clone(), TrustAction::ClearServer).await?;
-    let should_revoke = {
-        let a = auth.borrow();
-        a.trust().founder() != Some(spec.device_id) && a.trust().is_authorized(&spec.device_id)
-    };
-    if should_revoke {
-        let _ = lane_trust(text, TrustAction::Revoke(spec.device_id)).await?;
-    }
-    if let Some(tok) = admin_token.filter(|s| !s.trim().is_empty()) {
-        crate::wake::unenroll_board_admin(&spec.wake_url, &tok, &topic, crate::wake::allow_dev_urls())
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    }
-    notify_auth_change();
-    Ok(cleared)
 }
 
 /// Check the active board server configuration and head-check status.
@@ -727,7 +760,7 @@ pub(crate) async fn active_server_status() -> Result<String, JsValue> {
     let allow_dev = crate::wake::allow_dev_urls();
     let active = {
         let a = auth.borrow();
-        crate::wake::resolve_active_server(a.locked(), a.trust(), server_hint.as_ref(), allow_dev)
+        crate::wake::resolve_active_server(a.locked(), a.trust(), server_hint.borrow().as_ref(), allow_dev)
     };
     let Some(active) = active else {
         return Ok(serde_json::json!({

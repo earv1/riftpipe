@@ -332,6 +332,66 @@ impl WakeBackoff {
     }
 }
 
+/// Pending board-server wake triggers (invite, debounced edit, missing-peer catchup).
+///
+/// Shared by native and browser loops so failed wakes re-arm the dispatched reason
+/// and retry once [`WakeBackoff`] allows the next attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WakeTriggers {
+    pub invite_due: bool,
+    pub edit_due_ms: Option<u64>,
+    pub missing_due_ms: Option<u64>,
+}
+
+impl WakeTriggers {
+    pub fn arm_invite(&mut self) {
+        self.invite_due = true;
+    }
+
+    pub fn arm_edit(&mut self, due_ms: u64) {
+        self.edit_due_ms = Some(due_ms);
+    }
+
+    pub fn arm_missing_if_unset(&mut self, due_ms: u64) {
+        if self.missing_due_ms.is_none() {
+            self.missing_due_ms = Some(due_ms);
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.invite_due = false;
+        self.edit_due_ms = None;
+        self.missing_due_ms = None;
+    }
+
+    /// Next due wake reason at `now_ms`, in priority order (`Invite` > `Edit` > `Catchup`).
+    pub fn next_due(&self, now_ms: u64, no_neighbors: bool) -> Option<WakeReason> {
+        if self.invite_due {
+            Some(WakeReason::Invite)
+        } else if self.edit_due_ms.is_some_and(|due| now_ms >= due) {
+            Some(WakeReason::Edit)
+        } else if no_neighbors && self.missing_due_ms.is_some_and(|due| now_ms >= due) {
+            Some(WakeReason::Catchup)
+        } else {
+            None
+        }
+    }
+
+    /// Re-arm `reason` after a failed wake or unsaved timeout so the next tick after
+    /// [`WakeBackoff`] expires retries it immediately.
+    pub fn rearm(&mut self, reason: WakeReason, now_ms: u64) {
+        match reason {
+            WakeReason::Invite => self.invite_due = true,
+            WakeReason::Edit => {
+                self.edit_due_ms = Some(self.edit_due_ms.map_or(now_ms, |t| t.min(now_ms)));
+            }
+            WakeReason::Catchup => {
+                self.missing_due_ms = Some(self.missing_due_ms.map_or(now_ms, |t| t.min(now_ms)));
+            }
+        }
+    }
+}
+
 /// Parse an integer `Retry-After` HTTP header value (seconds).
 pub fn parse_retry_after_secs(val: &str) -> Option<u64> {
     val.trim().parse::<u64>().ok()
@@ -727,5 +787,43 @@ mod tests {
 
         let req_no_key = build_wake_request(&trusted, &board, None, b"addr", WakeReason::Catchup, 1000, [3; 16]);
         assert!(matches!(req_no_key.auth, WakeAuthJson::Link { .. }));
+    }
+
+    #[test]
+    fn wake_triggers_rearm_on_failure_and_retry_after_backoff() {
+        let mut triggers = WakeTriggers::default();
+        let mut backoff = WakeBackoff::new();
+
+        // Arm edit due at t=10_000, dispatch, then fail with 429 Retry-After: 45s.
+        triggers.arm_edit(10_000);
+        assert_eq!(triggers.next_due(9_999, false), None);
+        let reason = triggers.next_due(10_000, false).expect("edit due");
+        assert_eq!(reason, WakeReason::Edit);
+        assert!(backoff.can_wake(10_000));
+        triggers.clear_all();
+
+        // Failure at t=11_000 records backoff and re-arms the dispatched reason.
+        backoff.record_backoff(11_000, Some(45));
+        triggers.rearm(reason, 11_000);
+        assert_eq!(backoff.consecutive_failures(), 1);
+        assert_eq!(triggers.next_due(11_000, false), Some(WakeReason::Edit));
+        assert!(!backoff.can_wake(55_999));
+        // Once backoff expires at 11_000 + 45_000 = 56_000, the edit wake retries.
+        assert!(backoff.can_wake(56_000));
+        assert_eq!(triggers.next_due(56_000, false), Some(WakeReason::Edit));
+
+        // UpToDate / PendingNoChange resets failure streak.
+        triggers.clear_all();
+        backoff.record_success(56_500);
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert_eq!(triggers.next_due(90_000, false), None);
+
+        // Unsaved timeout re-arms Invite and Catchup too.
+        triggers.rearm(WakeReason::Invite, 90_000);
+        assert_eq!(triggers.next_due(90_000, false), Some(WakeReason::Invite));
+        triggers.clear_all();
+        triggers.rearm(WakeReason::Catchup, 90_000);
+        assert_eq!(triggers.next_due(90_000, false), None);
+        assert_eq!(triggers.next_due(90_000, true), Some(WakeReason::Catchup));
     }
 }

@@ -1780,7 +1780,13 @@ async fn run_inner(
     enum WakeTaskResult {
         UpToDate { updated_ms: u64 },
         PendingNoChange,
-        Woke(std::result::Result<riftpipe_core::network::wake::WakeOutcome, crate::sync::wake_client::WakeError>),
+        Woke {
+            reason: riftpipe_core::network::wake::WakeReason,
+            outcome: std::result::Result<
+                riftpipe_core::network::wake::WakeOutcome,
+                crate::sync::wake_client::WakeError,
+            >,
+        },
     }
     #[cfg(not(feature = "server"))]
     enum WakeTaskResult {}
@@ -2086,29 +2092,53 @@ async fn run_inner(
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as u64;
+                    let mut rearm = |reason: riftpipe_core::network::wake::WakeReason| {
+                        let mut triggers = riftpipe_core::network::wake::WakeTriggers {
+                            invite_due: wake_invite_due,
+                            edit_due_ms: wake_edit_due_ms,
+                            missing_due_ms: wake_missing_due_ms,
+                        };
+                        triggers.rearm(reason, now_ms);
+                        wake_invite_due = triggers.invite_due;
+                        wake_edit_due_ms = triggers.edit_due_ms;
+                        wake_missing_due_ms = triggers.missing_due_ms;
+                    };
                     match res {
                         WakeTaskResult::UpToDate { updated_ms } => {
+                            wake_backoff.record_success(now_ms);
                             sync.set_last_server_sync_ms(updated_ms);
                             sync.save();
                         }
-                        WakeTaskResult::PendingNoChange => {}
-                        WakeTaskResult::Woke(Ok(outcome)) => {
+                        WakeTaskResult::PendingNoChange => {
                             wake_backoff.record_success(now_ms);
+                        }
+                        WakeTaskResult::Woke { reason, outcome: Ok(outcome) } => {
                             match outcome {
                                 riftpipe_core::network::wake::WakeOutcome::Settled { .. } => {
+                                    wake_backoff.record_success(now_ms);
                                     sync.set_last_server_sync_ms(wall_ms);
                                     sync.save();
                                 }
                                 riftpipe_core::network::wake::WakeOutcome::Timeout { saved, .. } => {
                                     if saved {
+                                        wake_backoff.record_success(now_ms);
+                                        sync.set_last_server_sync_ms(wall_ms);
+                                        sync.save();
+                                    } else {
+                                        wake_backoff.record_backoff(now_ms, None);
+                                        rearm(reason);
+                                    }
+                                }
+                                riftpipe_core::network::wake::WakeOutcome::NoPeer { saved } => {
+                                    wake_backoff.record_success(now_ms);
+                                    if saved {
                                         sync.set_last_server_sync_ms(wall_ms);
                                         sync.save();
                                     }
                                 }
-                                riftpipe_core::network::wake::WakeOutcome::NoPeer { .. } => {}
                             }
                         }
-                        WakeTaskResult::Woke(Err(err)) => {
+                        WakeTaskResult::Woke { reason, outcome: Err(err) } => {
                             let retry_after = match &err {
                                 crate::sync::wake_client::WakeError::RateLimited { retry_after_secs }
                                 | crate::sync::wake_client::WakeError::ServerError { retry_after_secs, .. } => {
@@ -2117,6 +2147,7 @@ async fn run_inner(
                                 _ => None,
                             };
                             wake_backoff.record_backoff(now_ms, retry_after);
+                            rearm(reason);
                             eprintln!("[wake] wake failed: {err}");
                         }
                     }
@@ -2199,7 +2230,7 @@ async fn run_inner(
                                                 wake_allow_dev,
                                             )
                                             .await;
-                                            WakeTaskResult::Woke(w)
+                                            WakeTaskResult::Woke { reason, outcome: w }
                                         }
                                     };
                                     let _ = tx.send(result);
