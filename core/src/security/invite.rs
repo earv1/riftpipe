@@ -605,6 +605,13 @@ impl InviteAsk {
     pub fn nudge(&mut self, now: u64) -> Option<InviteMsg> {
         self.schedule.nudge(now).then(|| self.resign(now))
     }
+    /// Re-send immediately regardless of the nudge cooldown (used when the first gossip
+    /// neighbor connects after the initial `peers == 0` send went out into an empty topic).
+    pub(crate) fn send_now(&mut self, now: u64) -> InviteMsg {
+        self.schedule.on_sent(now);
+        self.resign(now)
+    }
+
 
     fn resign(&mut self, now: u64) -> InviteMsg {
         let sig = self.key.sign(&request_msg(&self.id, &self.req.request.device_id, &self.req.nonce, now)).to_vec();
@@ -1289,6 +1296,7 @@ pub struct InviteJoinMachine {
     ask: Option<InviteAsk>,
     outcome: Option<InviteOutcome>,
     peers: usize,
+    sent_with_peer: bool,
 }
 
 impl InviteJoinMachine {
@@ -1306,13 +1314,13 @@ impl InviteJoinMachine {
         }
         let ask = InviteAsk::new(key, name, invite, nonce, now_ms);
         let msg = ask.message();
-        let machine = Self { invite, ask: Some(ask), outcome: None, peers: 0 };
+        let machine = Self { invite, ask: Some(ask), outcome: None, peers: 0, sent_with_peer: false };
         (machine, vec![InviteJoinEffect::Send(Box::new(msg)), InviteJoinEffect::NotifyUi])
     }
 
     /// Construct a settled expired join state without generating a device key or opening a channel.
     pub fn expired(invite: InviteLink) -> Self {
-        Self { invite, ask: None, outcome: Some(InviteOutcome::Expired), peers: 0 }
+        Self { invite, ask: None, outcome: Some(InviteOutcome::Expired), peers: 0, sent_with_peer: false }
     }
 
     pub fn invite(&self) -> InviteLink {
@@ -1358,10 +1366,17 @@ impl InviteJoinMachine {
     /// Gossip neighbor count changed: nudges a re-send when a new peer arrived and notifies UI.
     pub fn on_peers_changed(&mut self, peers: usize, now_ms: u64) -> Vec<InviteJoinEffect> {
         let up = peers > self.peers;
+        let first_peer = !self.sent_with_peer && peers > 0;
         self.peers = peers;
         let mut effects = Vec::new();
-        if up && self.outcome.is_none() {
-            if let Some(msg) = self.ask.as_mut().and_then(|a| a.nudge(now_ms)) {
+        if (up || first_peer) && self.outcome.is_none() {
+            let msg = if first_peer {
+                self.sent_with_peer = true;
+                self.ask.as_mut().map(|a| a.send_now(now_ms))
+            } else {
+                self.ask.as_mut().and_then(|a| a.nudge(now_ms))
+            };
+            if let Some(msg) = msg {
                 effects.push(InviteJoinEffect::Send(Box::new(msg)));
             }
         }

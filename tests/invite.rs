@@ -98,6 +98,7 @@ async fn invite_host_and_joiner_approve_restricted_board() {
             endpoint_key: None,
             device_key: Some(clone_key(&founder)),
             by_name: "founder".into(),
+            grant_notify: None,
         })
         .await
         .expect("start InviteHost");
@@ -199,6 +200,7 @@ async fn invite_host_and_joiner_deny() {
             endpoint_key: None,
             device_key: Some(clone_key(&founder)),
             by_name: "founder".into(),
+            grant_notify: None,
         })
         .await
         .expect("start InviteHost");
@@ -283,6 +285,7 @@ async fn invite_host_and_joiner_revoke() {
             endpoint_key: None,
             device_key: Some(clone_key(&founder)),
             by_name: "founder".into(),
+            grant_notify: None,
         })
         .await
         .expect("start InviteHost");
