@@ -2158,4 +2158,115 @@ mod tests {
         dev_handle.abort();
         std::fs::remove_dir_all(&d).ok();
     }
+
+    #[tokio::test]
+    async fn pending_joiner_request_access_wake_uses_link_auth_not_device_401() {
+        let d = temp_dir("pending-joiner-wake");
+        let cfg = ServerConfig::new(TEST_ADMIN_TOKEN.to_string()).unwrap();
+        let (base, state, handle) =
+            spawn_test_server(&d, cfg, Arc::new(StubWakeManager)).await;
+        let client = reqwest::Client::new();
+
+        let founder = DeviceKey::from_seed(&[41; 32]);
+        let pending = DeviceKey::from_seed(&[42; 32]);
+        let board = BoardSecret::CreatorBound { nonce: [0x43; 32], creator: founder.id() };
+        let topic = board.topic();
+        let (_, host_bytes, _) = make_peer_addr();
+        let ticket_str = ticket::encode(&board, &host_bytes, &[]).unwrap();
+        let genesis = founder.bound_genesis(&topic, None);
+
+        let resp = client
+            .post(format!("{base}/admin/boards"))
+            .header("Authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .json(&serde_json::json!({
+                "ticket": ticket_str,
+                "claimed": true,
+                "trust_entries": [&genesis],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let srv_ep = state.endpoint_id_bytes();
+        let now_secs = current_time_ms() / 1000;
+        let (_, peer_bytes, _) = make_peer_addr();
+
+        // Admin seed wake sets auth_caught_up = true on the server.
+        let active = riftpipe_core::network::wake::ActiveServer {
+            wake_url: format!("{base}/wake"),
+            head_base_url: None,
+            endpoint_id: srv_ep,
+            device_id: Some(state.identity.device_key().id()),
+            trusted: true,
+        };
+        let seed_req = riftpipe_core::network::wake::build_wake_request(
+            &active,
+            &board,
+            Some(&founder),
+            &peer_bytes,
+            WakeReason::Edit,
+            now_secs,
+            [1; 16],
+        );
+        let r = client
+            .post(format!("{base}/wake"))
+            .json(&seed_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        // StubWakeManager does not run the wake loop; flip auth_caught_up to simulate post-seed state.
+        let (mut meta, meta_etag) = state.load_or_cached_meta(&board).await.unwrap();
+        meta.auth_caught_up = true;
+        state.update_cached_meta(topic, meta, meta_etag).await;
+
+        let mut trust = riftpipe_core::security::identity::TrustLog::new();
+        trust.set_board(riftpipe_core::security::identity::BoardBinding::from_secret(&board));
+        assert!(trust.apply(genesis));
+
+        // Pending joiner sees active.trusted == true, yet is not in TrustLog:
+        // helper must select link auth, because device auth gets 401.
+        assert!(!riftpipe_core::network::wake::should_use_device_wake_auth(
+            &active,
+            &trust,
+            &pending.id(),
+        ));
+        let bad_dev_req = riftpipe_core::network::wake::build_wake_request(
+            &active,
+            &board,
+            Some(&pending),
+            &peer_bytes,
+            WakeReason::Invite,
+            now_secs,
+            [2; 16],
+        );
+        let r_bad = client
+            .post(format!("{base}/wake"))
+            .json(&bad_dev_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), 401);
+
+        let link_req = riftpipe_core::network::wake::build_wake_request(
+            &active,
+            &board,
+            None,
+            &peer_bytes,
+            WakeReason::Invite,
+            now_secs,
+            [3; 16],
+        );
+        let r_ok = client
+            .post(format!("{base}/wake"))
+            .json(&link_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), 200);
+
+        handle.abort();
+        std::fs::remove_dir_all(&d).ok();
+    }
 }

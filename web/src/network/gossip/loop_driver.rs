@@ -884,7 +884,7 @@ impl GossipTreeSync {
                                         edit_wake_due_ms = None;
                                         missing_peer_due_ms = None;
                                         wake_in_flight = true;
-                                        let (snapshot, device_key) = {
+                                        let (snapshot, device_key, use_device_auth) = {
                                             let a = ask_au.borrow();
                                             let s = sy.borrow();
                                             let input = s.head_state_input();
@@ -897,7 +897,12 @@ impl GossipTreeSync {
                                                 a.is_pending_member(),
                                             );
                                             let dk = riftpipe_core::security::identity::DeviceKey::from_seed(&a.identity().seed());
-                                            (snap, dk)
+                                            let use_dev = riftpipe_core::network::wake::should_use_device_wake_auth(
+                                                &active,
+                                                a.trust(),
+                                                &a.my_id(),
+                                            );
+                                            (snap, dk, use_dev)
                                         };
                                         let peer_addr = wake_node.addr();
                                         let done_tx = wake_done_tx.clone();
@@ -911,7 +916,7 @@ impl GossipTreeSync {
                                                     BrowserWakeResult::PendingNoChange
                                                 }
                                                 _ => {
-                                                    let dk_opt = if active.trusted { Some(&device_key) } else { None };
+                                                    let dk_opt = if use_device_auth { Some(&device_key) } else { None };
                                                     BrowserWakeResult::Woke {
                                                         reason,
                                                         force_pending,
