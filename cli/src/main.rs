@@ -661,21 +661,126 @@ async fn main() {
 }
 
 async fn cmd_server(args: &[String]) {
+    match args.get(2).map(String::as_str) {
+        Some("add") => {
+            let dir = match args.get(3) {
+                Some(d) if !d.starts_with('-') => std::path::PathBuf::from(d),
+                _ => {
+                    eprintln!("usage: riftpipe server add <dir> --url <WAKE_URL> --token <ADMIN_TOKEN>");
+                    std::process::exit(2);
+                }
+            };
+            let Some(url) = flag_value(args, "--url") else {
+                eprintln!("missing required --url <WAKE_URL>");
+                eprintln!("usage: riftpipe server add <dir> --url <WAKE_URL> --token <ADMIN_TOKEN>");
+                std::process::exit(2);
+            };
+            let Some(token) = flag_value(args, "--token") else {
+                eprintln!("missing required --token <ADMIN_TOKEN>");
+                eprintln!("usage: riftpipe server add <dir> --url <WAKE_URL> --token <ADMIN_TOKEN>");
+                std::process::exit(2);
+            };
+            let allow_dev = riftpipe::sync::wake_client::allow_dev_urls_from_env();
+            match riftpipe::sync::wake_client::server_add_board(&dir, &url, &token, allow_dev).await {
+                Ok(res) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "wakeUrl": res.wake_url,
+                            "headBaseUrl": res.head_base_url,
+                            "deviceId": res.device_id_hex,
+                            "topic": res.topic,
+                            "headId": res.head_id,
+                            "head": res.head_hex,
+                            "saved": res.saved,
+                        })
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[server] add failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Some("remove") => {
+            let dir = match args.get(3) {
+                Some(d) if !d.starts_with('-') => std::path::PathBuf::from(d),
+                _ => {
+                    eprintln!("usage: riftpipe server remove <dir> [--token <ADMIN_TOKEN>]");
+                    std::process::exit(2);
+                }
+            };
+            let token = flag_value(args, "--token");
+            let allow_dev = riftpipe::sync::wake_client::allow_dev_urls_from_env();
+            match riftpipe::sync::wake_client::server_remove_board(&dir, token.as_deref(), allow_dev).await {
+                Ok(url) => {
+                    println!("{}", serde_json::json!({ "removed": true, "wakeUrl": url }));
+                }
+                Err(e) => {
+                    eprintln!("[server] remove failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Some("status") => {
+            let dir = match args.get(3) {
+                Some(d) if !d.starts_with('-') => std::path::PathBuf::from(d),
+                _ => {
+                    eprintln!("usage: riftpipe server status <dir>");
+                    std::process::exit(2);
+                }
+            };
+            let allow_dev = riftpipe::sync::wake_client::allow_dev_urls_from_env();
+            match riftpipe::sync::wake_client::server_status_board(&dir, allow_dev).await {
+                Ok(rep) => {
+                    let state = match rep.head_check {
+                        riftpipe_core::sync::head::HeadCheck::UpToDate { .. } => "up_to_date",
+                        riftpipe_core::sync::head::HeadCheck::NeedsWake => "needs_wake",
+                        riftpipe_core::sync::head::HeadCheck::PendingNoChange => "pending_no_change",
+                        riftpipe_core::sync::head::HeadCheck::Unavailable => "unavailable",
+                    };
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "configured": rep.configured,
+                            "wakeUrl": rep.wake_url,
+                            "headBaseUrl": rep.head_base_url,
+                            "deviceId": rep.device_id_hex,
+                            "state": state,
+                            "lastSyncedMs": rep.last_synced_ms,
+                        })
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[server] status failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
     let mut always_on = false;
     for arg in args.iter().skip(2) {
         match arg.as_str() {
             "--always-on" => always_on = true,
             "--help" | "-h" => {
                 println!("usage: riftpipe server [--always-on]");
+                println!("       riftpipe server add <dir> --url <WAKE_URL> --token <ADMIN_TOKEN>");
+                println!("       riftpipe server remove <dir> [--token <ADMIN_TOKEN>]");
+                println!("       riftpipe server status <dir>");
                 println!();
-                println!("Run the on-demand (or --always-on) encrypted board server.");
+                println!("Run or manage the on-demand (or --always-on) encrypted board server.");
                 println!();
                 println!("Options:");
                 println!("  --always-on   Keep relay-only sessions open for all enrolled boards");
                 println!("                and flush dirty state after quiet intervals and on shutdown");
                 println!("  -h, --help    Print this help message");
                 println!();
-                println!("Required environment:");
+                println!("Required environment (server daemon):");
                 println!("  ADMIN_TOKEN          Admin bearer token (>= 32 bytes)");
                 println!("  SERVER_STORAGE_KEY   64-hex (32-byte) key for encrypted storage");
                 println!("  DATA_DIR or S3_*     Local directory or S3-compatible object storage");
@@ -684,6 +789,9 @@ async fn cmd_server(args: &[String]) {
             other => {
                 eprintln!("unknown argument for `riftpipe server`: {other}");
                 eprintln!("usage: riftpipe server [--always-on]");
+                eprintln!("       riftpipe server add <dir> --url <WAKE_URL> --token <ADMIN_TOKEN>");
+                eprintln!("       riftpipe server remove <dir> [--token <ADMIN_TOKEN>]");
+                eprintln!("       riftpipe server status <dir>");
                 std::process::exit(2);
             }
         }
@@ -824,6 +932,10 @@ async fn connect_dial(
         }
         if let Some(tx) = telemetry_tx {
             run_opts = run_opts.with_telemetry(tx);
+        }
+        let allow_dev = riftpipe::sync::wake_client::allow_dev_urls_from_env();
+        if let Some(hint) = decoded.server_hint(allow_dev) {
+            run_opts = run_opts.with_server_hint(hint).with_fresh_invite(true);
         }
         return riftpipe::sync::mesh::join_and_run_with_opts(
             decoded.board,

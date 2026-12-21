@@ -680,6 +680,11 @@ impl TrustLog {
         self.allow_dev_urls = allow;
     }
 
+    /// Whether loopback/dev server URLs are currently permitted.
+    pub fn allow_dev_urls(&self) -> bool {
+        self.allow_dev_urls
+    }
+
     fn server_winner(&self) -> Option<&ServerSetting> {
         self.server_entries
             .iter()

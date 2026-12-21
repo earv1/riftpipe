@@ -96,6 +96,19 @@ pub struct DecodedMeshTicket {
     pub exts: Vec<(u8, Vec<u8>)>,
 }
 
+impl DecodedMeshTicket {
+    /// Decode the optional [`riftpipe_core::security::ticket::ServerHint`] carried in
+    /// `EXT_SERVER_HINT = 1` of a `t2.` ticket, validating URLs against `allow_dev`.
+    pub fn server_hint(&self, allow_dev: bool) -> Option<riftpipe_core::security::ticket::ServerHint> {
+        self.exts
+            .iter()
+            .find(|(tag, _)| *tag == riftpipe_core::security::ticket::EXT_SERVER_HINT)
+            .and_then(|(_, bytes)| {
+                riftpipe_core::security::ticket::ServerHint::decode_ext(bytes, allow_dev)
+            })
+    }
+}
+
 /// Encode a mesh ticket via `riftpipe_core::security::ticket`. Legacy extension-free boards stay bare hex;
 /// creator-bound boards or tickets with extensions encode as `t2.<base64url>`.
 pub fn encode_ticket(board: &BoardSecret, addr: &EndpointAddr, exts: &[(u8, Vec<u8>)]) -> String {
@@ -697,6 +710,8 @@ pub struct MeshConn {
     /// joiner that reconnects): dialed alongside `bootstrap` at join time and
     /// on total neighbor loss.
     peers: PeerBook,
+    /// The board's secret (used for head-check and `"link"` wake authentication).
+    board: BoardSecret,
     /// The board's topic bytes (`H(secret)`): binds passkey links and scopes
     /// the tree's durable records.
     binding: BoardBinding,
@@ -826,6 +841,7 @@ impl MeshConn {
             bootstrap: bootstrap_id,
             cipher,
             peers,
+            board,
             binding: BoardBinding::from_secret(&board),
             blackout: Arc::default(),
             rendezvous,
@@ -911,6 +927,12 @@ pub struct RunOpts {
     /// Optional channel of relative `.wal` paths to evict locally via [`TreePeer::evict_local_wal`]
     /// without emitting network `Delete` tombstones (used by bounded telemetry WAL retention).
     pub wal_evict_rx: Option<UnboundedReceiver<String>>,
+    /// Optional untrusted board-server hint decoded from a `t2.` ticket (`EXT_SERVER_HINT = 1`).
+    /// Overridden by `TrustLog::server()` on claimed boards (including `None`).
+    pub server_hint: Option<riftpipe_core::security::ticket::ServerHint>,
+    /// True when joining from a fresh `t2.` share link carrying a `ServerHint` (triggers an
+    /// immediate `0 s` head-check + `WakeReason::Invite` wake if needed).
+    pub fresh_invite: bool,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1013,6 +1035,18 @@ impl RunOpts {
     /// Attach a channel of relative `.wal` paths to evict locally via [`TreePeer::evict_local_wal`].
     pub fn with_wal_evict(mut self, rx: UnboundedReceiver<String>) -> Self {
         self.wal_evict_rx = Some(rx);
+        self
+    }
+
+    /// Attach an untrusted [`riftpipe_core::security::ticket::ServerHint`] from a `t2.` ticket.
+    pub fn with_server_hint(mut self, hint: riftpipe_core::security::ticket::ServerHint) -> Self {
+        self.server_hint = Some(hint);
+        self
+    }
+
+    /// Mark this session as a fresh `t2.` invite link join (immediate `0 s` head-check / wake).
+    pub fn with_fresh_invite(mut self, fresh: bool) -> Self {
+        self.fresh_invite = fresh;
         self
     }
 }
@@ -1411,7 +1445,7 @@ pub async fn run(
     rx: &mut UnboundedReceiver<PathBuf>,
     poll: bool,
 ) -> Result<()> {
-    run_inner(conn, dir, peer, Some(rx), poll, None, None, None, None, None).await
+    run_inner(conn, dir, peer, Some(rx), poll, None, None, None, None, None, None, false).await
 }
 
 /// Drive an already-joined [`MeshConn`] over `dir` using [`RunOpts`] (outbound [`SyncMode`],
@@ -1434,6 +1468,8 @@ pub async fn run_with(
         opts.confirm_tx,
         opts.telemetry_tx,
         opts.wal_evict_rx.as_mut(),
+        opts.server_hint,
+        opts.fresh_invite,
     )
     .await
 }
@@ -1545,6 +1581,8 @@ async fn run_inner(
     confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
     telemetry_tx: Option<tokio::sync::watch::Sender<SyncTelemetrySnapshot>>,
     mut wal_evict_rx: Option<&mut UnboundedReceiver<String>>,
+    server_hint: Option<riftpipe_core::security::ticket::ServerHint>,
+    fresh_invite: bool,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1559,6 +1597,7 @@ async fn run_inner(
         bootstrap,
         cipher,
         peers: book,
+        board,
         binding,
         blackout,
         rendezvous,
@@ -1582,6 +1621,10 @@ async fn run_inner(
         watch_rx = None;
         poll = false;
     }
+    #[cfg(feature = "server")]
+    let wake_allow_dev = crate::sync::wake_client::allow_dev_urls_from_env();
+    #[cfg(feature = "server")]
+    peer.set_allow_dev_urls(wake_allow_dev);
     peer.recover_auth(dir)?;
     let my_id_bytes = *my_id.as_bytes();
 
@@ -1733,6 +1776,81 @@ async fn run_inner(
 
     let mut wal_evict_open = wal_evict_rx.is_some();
 
+    #[cfg(feature = "server")]
+    enum WakeTaskResult {
+        UpToDate { updated_ms: u64 },
+        PendingNoChange,
+        Woke(std::result::Result<riftpipe_core::network::wake::WakeOutcome, crate::sync::wake_client::WakeError>),
+    }
+    #[cfg(not(feature = "server"))]
+    enum WakeTaskResult {}
+    async fn recv_wake_result(
+        rx: &mut Option<tokio::sync::oneshot::Receiver<WakeTaskResult>>,
+    ) -> Option<WakeTaskResult> {
+        match rx {
+            Some(r) => match r.await {
+                Ok(res) => {
+                    *rx = None;
+                    Some(res)
+                }
+                Err(_) => {
+                    *rx = None;
+                    None
+                }
+            },
+            None => std::future::pending().await,
+        }
+    }
+    #[cfg(feature = "server")]
+    let (
+        wake_http,
+        mut wake_backoff,
+        wake_edit_ms,
+        wake_missing_ms,
+        mut wake_invite_due,
+        mut wake_edit_due_ms,
+        mut wake_missing_due_ms,
+        mut wake_rx,
+        mut wake_tick,
+    ) = {
+        let edit_secs = std::env::var("RIFTPIPE_WAKE_EDIT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10);
+        let missing_secs = std::env::var("RIFTPIPE_WAKE_MISSING_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(5);
+        let edit_ms = edit_secs.saturating_mul(1_000);
+        let missing_ms = missing_secs.saturating_mul(1_000);
+        let invite_due = fresh_invite && server_hint.is_some();
+        let initial_missing = if !invite_due && session.neighbors().is_empty() {
+            Some(clock_ms().saturating_add(missing_ms))
+        } else {
+            None
+        };
+        let mut tick = interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        (
+            crate::sync::wake_client::build_safe_http_client(wake_allow_dev),
+            riftpipe_core::network::wake::WakeBackoff::new(),
+            edit_ms,
+            missing_ms,
+            invite_due,
+            None::<u64>,
+            initial_missing,
+            None::<tokio::sync::oneshot::Receiver<WakeTaskResult>>,
+            tick,
+        )
+    };
+    #[cfg(not(feature = "server"))]
+    let (mut wake_rx, mut wake_tick) = {
+        let _ = (&server_hint, fresh_invite, &board);
+        (
+            None::<tokio::sync::oneshot::Receiver<WakeTaskResult>>,
+            interval(Duration::from_secs(3600)),
+        )
+    };
     loop {
         tokio::select! {
             _ = &mut shutdown => {
@@ -1780,6 +1898,10 @@ async fn run_inner(
                 }
                 if peer.generation() != gen_before {
                     publish_confirm(&confirm_tx, peer);
+                    #[cfg(feature = "server")]
+                    {
+                        wake_edit_due_ms = Some(clock_ms().saturating_add(wake_edit_ms));
+                    }
                 }
             }
             // Local-only `.wal` segment eviction (never emits a network Delete tombstone).
@@ -1820,6 +1942,10 @@ async fn run_inner(
                 }
                 if peer.generation() != gen_before {
                     publish_confirm(&confirm_tx, peer);
+                    #[cfg(feature = "server")]
+                    {
+                        wake_edit_due_ms = Some(clock_ms().saturating_add(wake_edit_ms));
+                    }
                 }
             }
             // Local deletes (a path missing on two consecutive checks), and with a watcher the
@@ -1835,6 +1961,10 @@ async fn run_inner(
                 }
                 if peer.generation() != gen_before {
                     publish_confirm(&confirm_tx, peer);
+                    #[cfg(feature = "server")]
+                    {
+                        wake_edit_due_ms = Some(clock_ms().saturating_add(wake_edit_ms));
+                    }
                 }
             }
             // Grace expiry for announcement-less (pre-versioning) peers.
@@ -1945,6 +2075,145 @@ async fn run_inner(
                     }
                 }
             }
+            // Board-server wake completion: update backoff and persisted `last_server_sync_ms`.
+            res = recv_wake_result(&mut wake_rx), if cfg!(feature = "server") && wake_rx.is_some() => {
+                #[cfg(not(feature = "server"))]
+                let _ = res;
+                #[cfg(feature = "server")]
+                if let Some(res) = res {
+                    let now_ms = clock_ms();
+                    let wall_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    match res {
+                        WakeTaskResult::UpToDate { updated_ms } => {
+                            sync.set_last_server_sync_ms(updated_ms);
+                            sync.save();
+                        }
+                        WakeTaskResult::PendingNoChange => {}
+                        WakeTaskResult::Woke(Ok(outcome)) => {
+                            wake_backoff.record_success(now_ms);
+                            match outcome {
+                                riftpipe_core::network::wake::WakeOutcome::Settled { .. } => {
+                                    sync.set_last_server_sync_ms(wall_ms);
+                                    sync.save();
+                                }
+                                riftpipe_core::network::wake::WakeOutcome::Timeout { saved, .. } => {
+                                    if saved {
+                                        sync.set_last_server_sync_ms(wall_ms);
+                                        sync.save();
+                                    }
+                                }
+                                riftpipe_core::network::wake::WakeOutcome::NoPeer { .. } => {}
+                            }
+                        }
+                        WakeTaskResult::Woke(Err(err)) => {
+                            let retry_after = match &err {
+                                crate::sync::wake_client::WakeError::RateLimited { retry_after_secs }
+                                | crate::sync::wake_client::WakeError::ServerError { retry_after_secs, .. } => {
+                                    *retry_after_secs
+                                }
+                                _ => None,
+                            };
+                            wake_backoff.record_backoff(now_ms, retry_after);
+                            eprintln!("[wake] wake failed: {err}");
+                        }
+                    }
+                }
+            }
+            // Board-server wake triggers: head check first, then POST /wake if needed.
+            _ = wake_tick.tick(), if cfg!(feature = "server") && wake_rx.is_none() => {
+                #[cfg(feature = "server")]
+                {
+                    let now_ms = clock_ms();
+                    let reason = if wake_invite_due {
+                        Some(riftpipe_core::network::wake::WakeReason::Invite)
+                    } else if wake_edit_due_ms.is_some_and(|due| now_ms >= due) {
+                        Some(riftpipe_core::network::wake::WakeReason::Edit)
+                    } else if wake_missing_due_ms.is_some_and(|due| now_ms >= due) && session.neighbors().is_empty() {
+                        Some(riftpipe_core::network::wake::WakeReason::Catchup)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        let active = riftpipe_core::network::wake::resolve_active_server(
+                            peer.trust_log().founder().is_some(),
+                            peer.trust_log(),
+                            server_hint.as_ref(),
+                            wake_allow_dev,
+                        );
+                        if let Some(active) = active {
+                            if wake_backoff.can_wake(now_ms) {
+                                wake_invite_due = false;
+                                wake_edit_due_ms = None;
+                                wake_missing_due_ms = None;
+                                let snapshot = riftpipe_core::sync::head::HeadCheckSnapshot::capture(
+                                    board,
+                                    peer.mode(),
+                                    peer.trust_log(),
+                                    peer.epochs(),
+                                    &peer.syncer().head_state_input(),
+                                    peer.is_pending_member(),
+                                );
+                                let device_key = if active.trusted {
+                                    peer.device_key()
+                                        .map(|k| riftpipe_core::security::identity::DeviceKey::from_seed(&k.seed()))
+                                } else {
+                                    None
+                                };
+                                let client = wake_http.clone();
+                                let ep = endpoint.clone();
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                wake_rx = Some(rx);
+                                tokio::spawn(async move {
+                                    let hc = crate::sync::wake_client::check_head_snapshot(
+                                        &client,
+                                        &active,
+                                        &snapshot,
+                                        wake_allow_dev,
+                                    )
+                                    .await;
+                                    let result = match hc {
+                                        riftpipe_core::sync::head::HeadCheck::UpToDate { updated_ms } => {
+                                            WakeTaskResult::UpToDate { updated_ms }
+                                        }
+                                        riftpipe_core::sync::head::HeadCheck::PendingNoChange => {
+                                            WakeTaskResult::PendingNoChange
+                                        }
+                                        riftpipe_core::sync::head::HeadCheck::NeedsWake
+                                        | riftpipe_core::sync::head::HeadCheck::Unavailable => {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(2),
+                                                ep.online(),
+                                            )
+                                            .await;
+                                            let peer_addr = crate::net::transport::local_addr(&ep).await;
+                                            let w = crate::sync::wake_client::send_wake(
+                                                &client,
+                                                &active,
+                                                &board,
+                                                device_key.as_ref(),
+                                                &peer_addr,
+                                                reason,
+                                                wake_allow_dev,
+                                            )
+                                            .await;
+                                            WakeTaskResult::Woke(w)
+                                        }
+                                    };
+                                    let _ = tx.send(result);
+                                });
+                            }
+                        } else {
+                            // No active server configured; clear due triggers.
+                            wake_invite_due = false;
+                            wake_edit_due_ms = None;
+                            wake_missing_due_ms = None;
+                        }
+                    }
+                }
+            }
             // Paced bulk drain: emit bounded bulk chunks when the outbound queue has headroom.
             _ = pace_tick.tick(), if session.has_pending_bulk() => {
                 let effects = session.handle(MeshInput::PaceTick {
@@ -2033,7 +2302,10 @@ async fn run_inner(
                                 MeshEffect::DeliverMessage { from, direct, msg, .. } => {
                                     let auth_msg = matches!(
                                         msg,
-                                        MeshMsg::Trust(_) | MeshMsg::Request(_) | MeshMsg::Epoch(_)
+                                        MeshMsg::Trust(_)
+                                            | MeshMsg::Request(_)
+                                            | MeshMsg::Epoch(_)
+                                            | MeshMsg::InboxOverflow { .. }
                                     );
                                     let gen_before = peer.generation();
                                     let mut ob = peer.authorize_and_apply_paced(msg, dir);
@@ -2068,6 +2340,10 @@ async fn run_inner(
                                     }
                                     if direct {
                                         if let Some(cmp) = ob.hello {
+                                            #[cfg(feature = "server")]
+                                            if !cmp.we_ahead {
+                                                wake_edit_due_ms = None;
+                                            }
                                             let _ = session.handle(MeshInput::HelloObserved {
                                                 from,
                                                 cmp,
@@ -2149,6 +2425,10 @@ async fn run_inner(
                             save_peer_book(dir, session.book());
                         }
                         sync.on_neighbors(session.neighbors().len(), crate::sync::control::unix_now_secs());
+                        #[cfg(feature = "server")]
+                        {
+                            wake_missing_due_ms = None;
+                        }
                         sync.save();
                         let up_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
                         let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &up_neighbors).await;
@@ -2191,6 +2471,10 @@ async fn run_inner(
                         }
                         sync.on_neighbors(session.neighbors().len(), crate::sync::control::unix_now_secs());
                         sync.save();
+                        #[cfg(feature = "server")]
+                        if session.neighbors().is_empty() && wake_missing_due_ms.is_none() {
+                            wake_missing_due_ms = Some(clock_ms().saturating_add(wake_missing_ms));
+                        }
                         let down_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
                         let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &down_neighbors).await;
                         publish_telemetry(

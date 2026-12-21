@@ -19,9 +19,10 @@ use crate::security::epoch::{
     OpenError, Writer,
 };
 use crate::security::identity::{
-    passkey_link_challenge, BoardBinding, ClaimDelegation, DeviceId, DeviceKey, Role, TrustEntry,
-    TrustLog,
+    passkey_link_challenge, BoardBinding, ClaimDelegation, DeviceId, DeviceKey, Role, ServerSpec,
+    TrustEntry, TrustLog,
 };
+use crate::security::keywrap::EncPublic;
 use crate::security::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
 use crate::security::passkey::{PasskeyAssertion, PasskeyCredential};
 use crate::sync::outqueue::Scope;
@@ -1395,6 +1396,94 @@ impl AuthSession {
     pub fn set_access(&mut self, mode: AccessMode, nonce: [u8; 16]) -> Option<AuthEffects> {
         let entry = self.prepare_set_access(mode, nonce)?;
         Some(self.apply_prepared_access(entry, mode))
+    }
+
+    /// Admin action: register an on-demand board server on a claimed board.
+    /// Records the server's X25519 `enc_pub`, grants `spec.device_id` `Role::Member`
+    /// if not already authorized, appends `TrustEntry::Server { server: Some(spec) }`,
+    /// and runs `after_trust_change` (which wraps the current epoch key for the server).
+    pub fn add_server(
+        &mut self,
+        spec: ServerSpec,
+        enc_pub: EncPublic,
+        nonce_grant: [u8; 16],
+        nonce_server: [u8; 16],
+    ) -> Option<AuthEffects> {
+        if self.identity.is_none() || !self.is_admin() {
+            return None;
+        }
+        let board = self.binding.as_ref()?.topic;
+        if !spec.validate_urls(self.trust.allow_dev_urls()) {
+            return None;
+        }
+        let before = self.view_key();
+        let was_held = self.writes_held();
+        let mut effects = AuthEffects::default();
+
+        if let Some(book) = self.epochs.as_mut() {
+            book.learn_enc_pub(spec.device_id, enc_pub);
+        }
+
+        if !self.trust.is_authorized(&spec.device_id) && self.trust.founder() != Some(spec.device_id) {
+            let grant = self
+                .identity
+                .as_ref()?
+                .grant(spec.device_id, Role::Member, nonce_grant);
+            self.add_trust_inner(grant.clone(), &mut effects);
+            effects.push_swarm(MeshMsg::Trust(grant));
+        }
+
+        let clock = self.trust.next_server_clock();
+        let server_entry = self
+            .identity
+            .as_ref()?
+            .set_server(&board, Some(spec), clock, nonce_server);
+        if !self.add_trust_inner(server_entry.clone(), &mut effects) {
+            return None;
+        }
+        effects.push_swarm(MeshMsg::Trust(server_entry));
+        effects.merge(self.after_trust_change_inner(was_held));
+        Some(self.finish_effects(&before, effects))
+    }
+
+    /// Admin action: remove the active on-demand board server.
+    /// Appends `TrustEntry::Server { server: None }`, revokes the server's `device_id`
+    /// (unless it is the founder), and runs `after_trust_change` (which rotates the epoch).
+    pub fn remove_server(
+        &mut self,
+        nonce_revoke: [u8; 16],
+        nonce_server: [u8; 16],
+    ) -> Option<AuthEffects> {
+        if self.identity.is_none() || !self.is_admin() {
+            return None;
+        }
+        let board = self.binding.as_ref()?.topic;
+        let server_device = self.trust.server()?.device_id;
+        let before = self.view_key();
+        let was_held = self.writes_held();
+        let mut effects = AuthEffects::default();
+
+        let clock = self.trust.next_server_clock();
+        let clear_entry = self
+            .identity
+            .as_ref()?
+            .set_server(&board, None, clock, nonce_server);
+        if !self.add_trust_inner(clear_entry.clone(), &mut effects) {
+            return None;
+        }
+        effects.push_swarm(MeshMsg::Trust(clear_entry));
+
+        if self.trust.founder() != Some(server_device) && self.trust.is_authorized(&server_device) {
+            let revoke = self
+                .identity
+                .as_ref()?
+                .revoke(server_device, nonce_revoke);
+            self.add_trust_inner(revoke.clone(), &mut effects);
+            effects.push_swarm(MeshMsg::Trust(revoke));
+        }
+
+        effects.merge(self.after_trust_change_inner(was_held));
+        Some(self.finish_effects(&before, effects))
     }
 
     /// Register `cred` as a board passkey conferring Admin.

@@ -336,6 +336,109 @@ pub fn evaluate_head_blob(
         HeadCheck::NeedsWake
     }
 }
+/// Pre-computed, `Send + Sync + Clone` snapshot of local board state for async head-check
+/// evaluation (avoids borrowing or cloning `Syncer`/`TrustLog`/`EpochBook` across `.await`).
+#[derive(Clone, Debug)]
+pub struct HeadCheckSnapshot {
+    pub board: BoardSecret,
+    pub mode: AccessMode,
+    pub has_founder: bool,
+    pub local_auth: [u8; 32],
+    pub local_state: [u8; 32],
+    pub latest_epoch: Option<(EpochId, EpochKey)>,
+    pub is_pending: bool,
+}
+
+impl HeadCheckSnapshot {
+    pub fn capture(
+        board: BoardSecret,
+        mode: AccessMode,
+        trust: &TrustLog,
+        epochs: Option<&EpochBook>,
+        state_input: &HeadStateInput,
+        is_pending: bool,
+    ) -> Self {
+        let trust_ids = trust.applied_entry_ids();
+        let announce_ids = epochs.map(EpochBook::accepted_announce_ids).unwrap_or_default();
+        let bytes = postcard::to_allocvec(&("riftpipe-head-auth-v1", &trust_ids, &announce_ids))
+            .expect("encode head auth input");
+        let local_auth = *blake3::keyed_hash(&head_auth_mac_key(&board), &bytes).as_bytes();
+        let latest_epoch = epochs.and_then(|book| {
+            let (_, eid) = book.latest_held()?;
+            let ek = book.epoch_key(eid)?;
+            Some((eid, *ek))
+        });
+        let epoch_key = if mode.seals_content() {
+            latest_epoch.as_ref().map(|(_, ek)| ek)
+        } else {
+            None
+        };
+        let local_state = state_digest(&board, mode, epoch_key, &local_auth, state_input);
+        Self {
+            board,
+            mode,
+            has_founder: trust.founder().is_some(),
+            local_auth,
+            local_state,
+            latest_epoch,
+            is_pending,
+        }
+    }
+
+    pub fn evaluate(&self, blob: &[u8]) -> HeadCheck {
+        let Some(outer) = open_head_outer(&self.board, blob) else {
+            return HeadCheck::Unavailable;
+        };
+        if self.is_pending {
+            return if self.has_founder && outer.auth_digest == self.local_auth {
+                HeadCheck::PendingNoChange
+            } else {
+                HeadCheck::NeedsWake
+            };
+        }
+        if outer.auth_digest != self.local_auth {
+            return HeadCheck::NeedsWake;
+        }
+        let state_key = if !self.mode.seals_content() {
+            if outer.epoch_id != [0u8; 8] {
+                return HeadCheck::NeedsWake;
+            }
+            open_state_aead_key(&self.board)
+        } else {
+            let Some((latest_eid, ref ek)) = self.latest_epoch else {
+                return HeadCheck::NeedsWake;
+            };
+            if outer.epoch_id != latest_eid {
+                return HeadCheck::NeedsWake;
+            }
+            epoch_state_aead_key(ek)
+        };
+        let (nonce_bytes, ct) = outer.state_box.split_at(NONCE_LEN);
+        let Ok(nonce) = XNonce::try_from(nonce_bytes) else {
+            return HeadCheck::NeedsWake;
+        };
+        let aad = inner_aad(&head_id(&self.board), &outer.epoch_id, &outer.auth_digest);
+        let Ok(pt) = XChaCha20Poly1305::new(&Key::from(state_key))
+            .decrypt(&nonce, Payload { msg: ct, aad: &aad })
+        else {
+            return HeadCheck::NeedsWake;
+        };
+        if pt.len() != STATE_PAYLOAD_LEN {
+            return HeadCheck::NeedsWake;
+        }
+        let mut sd = [0u8; 32];
+        sd.copy_from_slice(&pt[..32]);
+        let Ok(ms_bytes) = pt[32..40].try_into() else {
+            return HeadCheck::NeedsWake;
+        };
+        let updated_ms = u64::from_be_bytes(ms_bytes);
+        if sd == self.local_state {
+            HeadCheck::UpToDate { updated_ms }
+        } else {
+            HeadCheck::NeedsWake
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

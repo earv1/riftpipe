@@ -60,6 +60,10 @@ impl SyncTracker {
     pub fn set_blocked(&mut self, blocked: Option<&str>) {
         self.model.set_blocked(blocked);
     }
+    /// Record the latest confirmed server sync timestamp (unix ms).
+    pub fn set_last_server_sync_ms(&mut self, ms: u64) {
+        self.model.set_last_server_sync_ms(ms);
+    }
 
     /// The session ended at `now`.
     pub fn end(&mut self, now: u64) {
@@ -185,6 +189,7 @@ mod tests {
             connected_since: Some(150),
             last_peer_at: Some(90),
             blocked: None,
+            last_server_sync_ms: None,
         };
         std::fs::write(d.join(SYNC_FILE), serde_json::to_vec(&killed).unwrap()).unwrap();
         let t = SyncTracker::start(&d, None, 200, 120, Some("no-key"));
@@ -224,6 +229,7 @@ mod tests {
             connected_since: Some(150),
             last_peer_at: None,
             blocked: None,
+            last_server_sync_ms: None,
         };
         std::fs::write(d.join(SYNC_FILE), serde_json::to_vec(&killed).unwrap()).unwrap();
 
