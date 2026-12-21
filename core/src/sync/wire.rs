@@ -163,6 +163,14 @@ pub enum SyncMsg {
         versions: Vec<(String, Vv)>,
         lww_versions: Vec<(String, u64)>,
     },
+    /// Content-addressed manifest for a large LWW binary file (> `DEFAULT_LARGE_FILE_THRESHOLD`).
+    /// The actual bytes are transferred out-of-band over `BLOB_ALPN` (`b"riftpipe/blob/1"`).
+    /// APPENDED (wire index 15): older peers fail to decode it and skip it cleanly.
+    BlobManifest {
+        path: String,
+        version: u64,
+        manifest: crate::sync::blob::BlobManifest,
+    },
 }
 
 impl SyncMsg {
@@ -198,7 +206,7 @@ impl SyncMsg {
             Self::TextDelta { path, .. } | Self::Resync { path } | Self::Lww { path, .. }
             | Self::StratAdvert { path, .. } | Self::StratDelta { path, .. } | Self::StratDelete { path, .. }
             | Self::Delete { path, .. } | Self::Restore { path, .. } | Self::WalFrames { path, .. }
-            | Self::Record { path, .. } => Some(path),
+            | Self::Record { path, .. } | Self::BlobManifest { path, .. } => Some(path),
             Self::Hello { .. }
             | Self::ScopedHello { .. }
             | Self::Version { .. }
@@ -300,6 +308,9 @@ pub enum MeshMsg {
     ClaimDelegation(crate::security::identity::ClaimDelegation),
     /// Server-signed notification that the board's `JoinRequest` inbox overflowed (protocol v9, APPENDED at index 12).
     InboxOverflow { by: crate::security::identity::DeviceId, sig: Vec<u8> },
+    /// Feature capability advertisement sent alongside `Version` (never bumps `PROTOCOL_VERSION`).
+    /// APPENDED (wire index 13): older peers fail to decode it and skip it cleanly.
+    Capabilities { id: [u8; 32], large_file_transport: u16 },
 }
 
 fn inbox_overflow_msg(board: &[u8; 32], by: &crate::security::identity::DeviceId) -> Vec<u8> {

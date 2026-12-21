@@ -13,6 +13,7 @@
 //! [`DurablePath`] records, and pass a millisecond `now` for LWW versions.
 
 pub mod antientropy;
+pub mod blob;
 pub mod board_meta;
 pub mod checkpoint;
 pub mod confirm;
@@ -39,6 +40,15 @@ mod wire;
 mod tests;
 
 pub(crate) use paths::deletable_path;
+pub use blob::{
+    blob_auth_sign_bytes, blob_frame_aad, board_secret_stream_key, missing_chunk_indices,
+    open_blob_frame, seal_blob_frame, BlobAuthPayload, BlobDenyReason, BlobDirection, BlobError,
+    BlobHandshakeReply, BlobHash, BlobManifest, BlobRequest, BlobResponse, BlobStreamOpen,
+    PeerCapabilities, RestrictedBlobAuth, BLOB_ALPN, DEFAULT_CHUNK_SIZE,
+    DEFAULT_LARGE_FILE_THRESHOLD, LARGE_FILE_TRANSPORT_VERSION, MAX_BLOB_BYTES,
+    MAX_CHUNK_REQUEST_BATCH, MAX_CHUNK_SIZE, MAX_HANDSHAKE_REPLY_BYTES, MAX_STREAM_OPEN_BYTES,
+    MAX_WIRE_FRAME_BYTES, MIN_CHUNK_SIZE,
+};
 pub use checkpoint::{CommittedOffset, ConsumerCheckpoint, CHECKPOINT_VERSION};
 pub use confirm::{PathConfirm, PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker};
 pub use filter::{

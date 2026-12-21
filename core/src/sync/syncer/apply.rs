@@ -285,7 +285,8 @@ impl Syncer {
             | SyncMsg::Restore { .. }
             | SyncMsg::WalFrames { .. }
             | SyncMsg::StateDigest { .. }
-            | SyncMsg::ResyncRequest => {
+            | SyncMsg::ResyncRequest
+            | SyncMsg::BlobManifest { .. } => {
                 (None, Vec::new())
             }
         }

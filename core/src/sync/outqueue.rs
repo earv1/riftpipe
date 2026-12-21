@@ -43,7 +43,7 @@ pub enum Priority {
 /// overrules) and `TextDelta`.
 pub fn coalesce_key(msg: &SyncMsg) -> Option<String> {
     match msg {
-        SyncMsg::Lww { path, .. } => Some(format!("lww:{path}")),
+        SyncMsg::Lww { path, .. } | SyncMsg::BlobManifest { path, .. } => Some(format!("lww:{path}")),
         SyncMsg::Record { path, .. } => Some(format!("rec:{path}")),
         SyncMsg::Delete { path, ids, .. } => ids.first().map(|id| format!("del:{path}:{id:016x}")),
         SyncMsg::StateDigest { .. } => Some("__state_digest".into()),

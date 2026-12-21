@@ -54,6 +54,8 @@ const WAKE_KEY_V1_CONTEXT: &str = "riftpipe board wake key v1";
 const WAKE_KEY_V2_CONTEXT: &str = "riftpipe board wake key v2";
 const HEAD_KEY_V1_CONTEXT: &str = "riftpipe board head key v1";
 const HEAD_KEY_V2_CONTEXT: &str = "riftpipe board head key v2";
+const BLOB_OPEN_V1_CONTEXT: &str = "riftpipe-blob-open-v1";
+const BLOB_OPEN_V2_CONTEXT: &str = "riftpipe-blob-open-v2";
 /// Context for sealing this device's secret files at rest under its master key
 /// (`riftpipe::security::secrets`), so the master key never doubles as any mesh key.
 pub const LOCAL_SECRETS_CONTEXT: &str = "riftpipe local secrets v1";
@@ -158,6 +160,16 @@ impl BoardSecret {
             Self::CreatorBound { nonce, creator } => {
                 blake3::derive_key(HEAD_KEY_V2_CONTEXT, &Self::creator_base(nonce, creator))
             }
+        }
+    }
+    /// Domain-separated stream key for Open-mode `BLOB_ALPN` transfers.
+    pub fn blob_open_stream_key(&self) -> [u8; 32] {
+        match self {
+            Self::Legacy(s) => blake3::derive_key(BLOB_OPEN_V1_CONTEXT, s),
+            Self::CreatorBound { nonce, creator } => blake3::derive_key(
+                BLOB_OPEN_V2_CONTEXT,
+                &Self::creator_base(nonce, creator),
+            ),
         }
     }
 }
