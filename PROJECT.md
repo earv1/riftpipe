@@ -39,8 +39,8 @@ cargo run -- text           # offline: eg-walker convergence demo
 ./run-local.sh              # two-peer tmux demo: nvim + bridge, live char sync, metrics panes
 ```
 CLI (all generic — no app verbs, see `agent.md`):
-`riftpipe share <file|dir> [--pipe] [--metrics <path>]` ·
-`riftpipe join <ticket> <file|dir> [--pipe]` ·
+`riftpipe pipe share <file|dir> [--pipe] [--metrics <path>]` ·
+`riftpipe pipe join <ticket> <file|dir> [--pipe]` ·
 `riftpipe boards host|join|list|link|remove|run|status` (manage
 `~/.config/riftpipe/boards.toml` and sync every listed board in one `boards run`
 process, one OS thread per board) ·
@@ -64,7 +64,7 @@ domain is TypeScript in the page over riftpipe's wasm file API;
 
 nvim bridge (session-local, no install):
 ```sh
-RIFTPIPE_BIN=./target/debug/riftpipe RIFTPIPE_ARGS="share /path/file --pipe" \
+RIFTPIPE_BIN=./target/debug/riftpipe RIFTPIPE_ARGS="pipe share /path/file --pipe" \
   nvim -c 'luafile nvim/riftpipe.lua' /path/file
 # RIFTPIPE_MODE=snapshot forces the Phase 1 (whole-buffer snapshot) fallback.
 # Tests: nvim --headless -u NONE -l nvim/test/unit.lua

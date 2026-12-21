@@ -6,7 +6,7 @@ its language-agnostic seams:
 
 | Seam | CLI | API |
 |---|---|---|
-| Editor edit-stream (JSON lines on stdio) | `share/join --pipe` | `PipeSession` |
+| Editor edit-stream (JSON lines on stdio) | `pipe share/join --pipe` | `PipeSession` |
 | Tree sync breadcrumbs (`SYNCED:` / `DELETED:` lines) | `connect` / `connect --accept` | `TreeSession` |
 | Auth (restricted boards) | `requests`/`approve`/`members`/`grant`/`revoke` | `requests`/`approve`/`members`/`grant`/`revoke`, `TreeSession.onAccessRequest`/`onReadKey` |
 | Static hosting + SSE change events | `serve` | `Serve` |

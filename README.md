@@ -174,22 +174,22 @@ cargo run -- text              # eg-walker text convergence
 
 ### Single file (live collaborative edit)
 ```sh
-riftpipe share notes.md        # writes a ticket to notes.md.ticket (--print-ticket also prints it)
-riftpipe join <ticket> notes.md
+riftpipe pipe share notes.md        # writes a ticket to notes.md.ticket (--print-ticket also prints it)
+riftpipe pipe join <ticket> notes.md
 # edit notes.md in your $EDITOR on either side; changes converge
 ```
 
 ### Neovim bridge (live, char-level)
 ```sh
 RIFTPIPE_BIN=./target/release/riftpipe \
-RIFTPIPE_ARGS="share /path/file --pipe" \
+RIFTPIPE_ARGS="pipe share /path/file --pipe" \
   nvim -c 'luafile nvim/riftpipe.lua' /path/file
 ```
 
 ### Folder
 ```sh
-riftpipe share ./project                 # uses ./project/riftpipe.toml if present
-riftpipe join <ticket> ./project
+riftpipe pipe share ./project                 # uses ./project/riftpipe.toml if present
+riftpipe pipe join <ticket> ./project
 ```
 
 `riftpipe.toml` (at the folder root, or pass `--manifest`) maps globs to
