@@ -1000,6 +1000,13 @@ pub struct RunOpts {
     /// session persists the peer book, flushes queued outbound messages up to `SHUTDOWN_FLUSH`,
     /// and returns `Ok(())`.
     pub shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Optional cooperative shutdown watch channel. When the value becomes `true` (or the
+    /// sender is dropped), the session exits cleanly just like [`Self::shutdown`].
+    pub shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Optional channel of newly approved [`riftpipe_core::security::identity::DeviceId`]s
+    /// (for example from [`crate::security::invite::InviteHost`]). Grants are applied and
+    /// broadcast immediately without waiting for the 1 s control-file poll tick.
+    pub grant_rx: Option<UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
     /// Optional reactive watch channel updated whenever Layer 1 sync confirmation changes
     /// (on direct `Hello` receipt from a neighbor or when local state advances).
     pub confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
@@ -1111,6 +1118,23 @@ impl RunOpts {
     /// Attach a programmatic shutdown signal.
     pub fn with_shutdown(mut self, shutdown: tokio::sync::oneshot::Receiver<()>) -> Self {
         self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Attach a cooperative watch-based shutdown signal (triggers when `*rx` becomes `true`
+    /// or the sender is dropped).
+    pub fn with_shutdown_watch(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown_watch = Some(shutdown);
+        self
+    }
+
+    /// Attach a live grant notification channel (e.g. from [`crate::security::invite::InviteHost`])
+    /// to apply and broadcast newly approved devices immediately.
+    pub fn with_grant_rx(
+        mut self,
+        rx: UnboundedReceiver<riftpipe_core::security::identity::DeviceId>,
+    ) -> Self {
+        self.grant_rx = Some(rx);
         self
     }
 
@@ -1550,6 +1574,30 @@ async fn recv_wal_evict(rx: &mut Option<&mut UnboundedReceiver<String>>) -> Opti
     }
 }
 
+async fn recv_grant(
+    rx: &mut Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
+) -> Option<riftpipe_core::security::identity::DeviceId> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_shutdown_watch(rx: Option<tokio::sync::watch::Receiver<bool>>) {
+    let Some(mut rx) = rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Drive an already-joined [`MeshConn`] (joiner OR host role) over `dir`.
 pub async fn run(
     conn: MeshConn,
@@ -1571,6 +1619,8 @@ pub async fn run(
         None,
         None,
         false,
+        None,
+        None,
         None,
         None,
         None,
@@ -1605,6 +1655,8 @@ pub async fn run_with(
         opts.wake_edit_secs,
         opts.wake_missing_secs,
         opts.state_dir,
+        opts.shutdown_watch,
+        opts.grant_rx.as_mut(),
     )
     .await
 }
@@ -1722,6 +1774,8 @@ async fn run_inner(
     wake_edit_secs: Option<u64>,
     wake_missing_secs: Option<u64>,
     state_dir_opt: Option<PathBuf>,
+    shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
+    mut grant_rx: Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1926,14 +1980,21 @@ async fn run_inner(
                 tokio::select! {
                     _ = shutdown_signal() => {}
                     _ = rx => {}
+                    _ = wait_shutdown_watch(shutdown_watch) => {}
                 }
             }
-            None => shutdown_signal().await,
+            None => {
+                tokio::select! {
+                    _ = shutdown_signal() => {}
+                    _ = wait_shutdown_watch(shutdown_watch) => {}
+                }
+            }
         }
     };
     tokio::pin!(shutdown);
 
     let mut wal_evict_open = wal_evict_rx.is_some();
+    let mut grant_open = grant_rx.is_some();
 
     #[cfg(feature = "server")]
     enum WakeTaskResult {
@@ -2150,6 +2211,33 @@ async fn run_inner(
                 if let Some(r) = peer.read_request() {
                     out.swarm(&r);
                 }
+            }
+            // Immediate live grant notification (e.g. from InviteHost approval).
+            granted = recv_grant(&mut grant_rx), if grant_open => {
+                let Some(first) = granted else {
+                    grant_open = false;
+                    continue;
+                };
+                if peer.auth_recovery_blocked() {
+                    sync.set_blocked(peer.write_block());
+                    sync.save();
+                    continue;
+                }
+                let mut batch = vec![first];
+                if let Some(rx) = grant_rx.as_mut() {
+                    while let Ok(id) = rx.try_recv() {
+                        batch.push(id);
+                    }
+                }
+                for id in batch {
+                    for m in peer.grant_device(id, dir) {
+                        out.swarm(&m);
+                    }
+                }
+                peer.save_auth(dir);
+                sync_state(peer, state_dir, &mut last_state);
+                sync.set_blocked(peer.write_block());
+                sync.save();
             }
             // Live admin commands from `riftpipe revoke|grant|approve <dir> <id>` and
             // `riftpipe access <dir> <mode>`.

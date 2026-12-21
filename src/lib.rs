@@ -36,6 +36,8 @@ pub mod sync;
 pub use sync::layout::{ContentTarget, StateLayout};
 #[cfg(feature = "mesh")]
 pub use sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
+#[cfg(feature = "mesh")]
+pub use sync::restricted_host::{RestrictedHost, RestrictedHostConfig};
 
 /// Unit tests that set RIFTPIPE_CONFIG_DIR or RIFTPIPE_KEYSTORE (process-wide) hold this.
 #[cfg(test)]
