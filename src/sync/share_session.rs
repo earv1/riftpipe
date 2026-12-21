@@ -133,9 +133,9 @@ pub fn resolve_join_target(
     };
 
     if explicit_file {
-        if resolved.is_dir() {
+        if resolved.is_dir() || trailing_sep {
             return Err(format!(
-                "cannot use --file with an existing directory: {}",
+                "cannot use --file with a directory path: {}",
                 resolved.display()
             ));
         }
@@ -526,6 +526,12 @@ impl ShareJoinSession {
         InviteLink::parse(link_str).ok_or_else(|| {
             ShareJoinError::InvalidInvite("expected an inv1.<key>.<board>.<expires> link".into())
         })?;
+        if opts.relay_only {
+            return Err(ShareJoinError::Transport(
+                "relay_only mode is not supported during inv1. invite redemption; redeem without relay_only or resume with a sealed ticket"
+                    .into(),
+            ));
+        }
 
         let target = opts
             .target

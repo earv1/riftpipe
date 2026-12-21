@@ -239,6 +239,7 @@ pub async fn stop_share(
     let (entry, mut meta) = share_registry::resolve_share(id_or_name, state_dir, cwd)
         .map_err(|e| e.to_string())?;
 
+    let was_running_before = control::peer_running(&entry.state_dir);
     let mut service_removed = false;
     if !keep_service {
         if let Some(ref mut m) = meta {
@@ -252,8 +253,8 @@ pub async fn stop_share(
         }
     }
 
-    let was_running = control::peer_running(&entry.state_dir);
-    if was_running {
+    let still_running = control::peer_running(&entry.state_dir);
+    if still_running {
         control::request_stop(&entry.state_dir)
             .map_err(|e| format!("send stop command: {e}"))?;
         let deadline = Instant::now() + timeout;
@@ -271,7 +272,7 @@ pub async fn stop_share(
 
     Ok(StopOutcome {
         share_id: entry.id,
-        was_running,
+        was_running: was_running_before || still_running,
         service_removed,
     })
 }
@@ -543,8 +544,16 @@ pub async fn revoke_share_peer(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<RevokePeerOutcome, String> {
-    let (entry, _meta) = share_registry::resolve_share(id_or_name, state_dir, cwd)
+    let (entry, meta) = share_registry::resolve_share(id_or_name, state_dir, cwd)
         .map_err(|e| e.to_string())?;
+    if let Some(ref m) = meta {
+        if m.role != ShareRole::Host {
+            return Err(format!(
+                "share '{}' is a joiner; peers can only be revoked on the host",
+                entry.id
+            ));
+        }
+    }
     let snapshot = list_share_peers(None, Some(&entry.state_dir), None)?;
     let target = resolve_member(&snapshot.members, device_query)?;
     if target.founder {
