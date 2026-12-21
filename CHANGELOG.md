@@ -6,6 +6,19 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-21
+
+### Added
+- **Board server KEDA scale-to-zero manifests, Docker Compose, & smoke script** (`tk_c5b00a31`, #177, #178, #179):
+  - Added Kubernetes Kustomize manifests under `deploy/k8s/` (`Deployment` with `replicas: 0`, `ClusterIP` `Service`, KEDA HTTP Add-on `HTTPScaledObject` scaling `0 -> 1 -> 0` on `/wake`, `/info`, `/admin`, and split `/heads/` + rate-limited `/wake` Ingresses), `deploy/docker-compose.server.yml` using Chainguard MinIO images with anonymous public `heads/*` policy, and `deploy/k8s/smoke.sh` end-to-end scale-to-zero verification.
+- **Board server hermetic E2E suite, threat model, & cluster soak harness** (`tk_f31b6da7`, #181):
+  - Added 10-scenario hermetic E2E & security-invariant suite (`cli/tests/server_e2e.rs`) covering offline-host catch-up, edit handoff, head-match no-op, post-revocation `state_box` confidentiality, pre-seed wake refusal, `401`/`429 Retry-After` persistence, `peer_addr` IP-strip + `ALLOWED_RELAYS` SSRF guard, and `REQUEST_INBOX_CAP` overflow propagation.
+  - Updated `SECURITY.md` with the board server threat model and added the cluster soak harness.
+
+### Fixed
+- **Browser board-server CORS, host-ticket refresh, seed wake, & `RequestAccess` wake auth** (#180):
+  - Fixed browser board-server CORS handling, host-ticket refresh, seed wake, revoke-before-clear ordering, session-staleness guards, and `RequestAccess` wake authorization in `riftpipe-web` and server routes.
+
 ## [0.1.23] - 2026-12-21
 
 ### Added
