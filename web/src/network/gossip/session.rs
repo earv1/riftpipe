@@ -768,14 +768,14 @@ pub(crate) async fn active_remove_server(admin_token: Option<String>) -> Result<
         if !auth.borrow().is_admin() {
             return Err(JsValue::from_str("only an admin can remove a server from a claimed board"));
         }
-        let cleared = lane_trust(text.clone(), TrustAction::ClearServer).await?;
         let should_revoke = {
             let a = auth.borrow();
             a.trust().founder() != Some(spec.device_id) && a.trust().is_authorized(&spec.device_id)
         };
         if should_revoke {
-            let _ = lane_trust(text, TrustAction::Revoke(spec.device_id)).await?;
+            let _ = lane_trust(text.clone(), TrustAction::Revoke(spec.device_id)).await?;
         }
+        let cleared = lane_trust(text, TrustAction::ClearServer).await?;
         *server_hint.borrow_mut() = None;
         last_server_sync_ms.set(None);
         if is_host {
