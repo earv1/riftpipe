@@ -17,10 +17,10 @@ column store, etc., are all just different *rule-sets* plugged into one engine.
 
 ```sh
 # machine A — mirror a shared doc into a local file, live
-riftpipe join <ticket> > notes.txt
+riftpipe pipe join <ticket> > notes.txt
 
 # machine B — edit the same doc; both sides converge
-riftpipe share notes.txt        # watches + syncs on save
+riftpipe pipe share notes.txt        # watches + syncs on save
 ```
 
 Two terminals on two machines hold the same document. Edits made anywhere merge

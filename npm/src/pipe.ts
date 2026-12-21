@@ -31,12 +31,12 @@ export interface PipeSessionOpts {
 export class PipeSession {
   /** Host: share `file` and print a ticket peers join with. */
   static share(file: string, opts: PipeSessionOpts = {}): PipeSession {
-    return new PipeSession(["share", file, "--pipe", "--print-ticket"], opts);
+    return new PipeSession(["pipe", "share", file, "--pipe", "--print-ticket"], opts);
   }
 
   /** Join a shared document via its ticket. */
   static join(ticket: string, file: string, opts: PipeSessionOpts = {}): PipeSession {
-    return new PipeSession(["join", ticket, file, "--pipe"], opts);
+    return new PipeSession(["pipe", "join", ticket, file, "--pipe"], opts);
   }
 
   #proc: ReturnType<typeof spawnRiftpipe>;

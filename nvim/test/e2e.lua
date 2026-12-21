@@ -1,5 +1,5 @@
 -- Two headless nvims, each running the bridge against a REAL `riftpipe … --pipe`
--- (share/join over loopback iroh), driven over RPC. Asserts convergence for
+-- (pipe share/join over loopback iroh), driven over RPC. Asserts convergence for
 -- sequential, multibyte, concurrent-typing, delete-vs-type, cursor and fuzz
 -- scenarios, then the Phase 1 (RIFTPIPE_MODE=snapshot) fallback.
 --
@@ -46,9 +46,9 @@ local function start_pair(a, b, mode, seed)
   local fa, fb = work .. "/" .. a .. ".txt", work .. "/" .. b .. ".txt"
   vim.fn.writefile({ seed }, fa)
   vim.fn.writefile({}, fb)
-  spawn(a, fa, "share " .. fa .. " --pipe", mode)
+  spawn(a, fa, "pipe share " .. fa .. " --pipe", mode)
   local ticket = wait_ticket(fa)
-  spawn(b, fb, "join " .. ticket .. " " .. fb .. " --pipe", mode)
+  spawn(b, fb, "pipe join " .. ticket .. " " .. fb .. " --pipe", mode)
 end
 local function wait_idle(names, ms)
   for _, n in ipairs(names) do

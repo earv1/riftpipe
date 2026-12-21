@@ -1,5 +1,5 @@
 //! REAL integration test for folder-mode image sync: two `riftpipe` CLI
-//! processes (`share` / `join`) over real iroh, each editing a different
+//! processes (`pipe share` / `pipe join`) over real iroh, each editing a different
 //! tile of a shared PNG while the other side is paused, converging once both
 //! resume. Mirrors `tests/mesh.rs`'s `KillOnDrop` / `spawn_cli` / `cli_log` /
 //! `wait_until` shape.
@@ -79,7 +79,7 @@ fn solid_png_with_tile(w: u32, h: u32, base: [u8; 4], (x0, y0, x1, y1): (u32, u3
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 
-/// Two CLI folder peers (`share <a>` / `join <ticket> <b>`), both pausing
+/// Two CLI folder peers (`pipe share <a>` / `pipe join <ticket> <b>`), both pausing
 /// while they each edit a different tile of the shared PNG, converge to both
 /// edits once resumed.
 #[test]
@@ -96,13 +96,13 @@ fn cli_folder_merges_png_tile_edits_from_both_sides() {
 
     let log_a = cli_log("share");
     let log_b = cli_log("join");
-    let share = spawn_cli(&["share".as_ref(), a.as_os_str()], &log_a);
+    let share = spawn_cli(&["pipe".as_ref(), "share".as_ref(), a.as_os_str()], &log_a);
     wait_until("the share ticket is written", Duration::from_millis(100), || {
         std::fs::metadata(&ticket_path).is_ok_and(|m| m.len() > 0)
     });
     let ticket = std::fs::read_to_string(&ticket_path).unwrap();
 
-    let join = spawn_cli(&["join".as_ref(), ticket.trim().as_ref(), b.as_os_str()], &log_b);
+    let join = spawn_cli(&["pipe".as_ref(), "join".as_ref(), ticket.trim().as_ref(), b.as_os_str()], &log_b);
     wait_until("B receives the base image", Duration::from_millis(200), || {
         std::fs::read(b.join("pic.png"))
             .ok()

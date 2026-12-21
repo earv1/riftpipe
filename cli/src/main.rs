@@ -1,4 +1,4 @@
-//! riftpipe CLI. `text` runs an offline demo of the CRDT core. `share` and `join`
+//! riftpipe CLI. `text` runs an offline demo of the CRDT core. `pipe share` and `pipe join`
 //! do a real one-shot CRDT exchange over iroh; `connect` syncs a folder with a
 //! browser peer over WebRTC; `serve` static-hosts a folder with live change
 //! events; `signal` and `webrtc-echo` back the browser stack.
@@ -21,7 +21,7 @@ use riftpipe::sync::mirror::TextPeer;
 use riftpipe::sync::pipe::{run_pipe_reconnecting, Role};
 use riftpipe::sync::workspace::Workspace;
 
-/// Parsed CLI options for `share`/`join`/`connect`.
+/// Parsed CLI options for `pipe share`/`pipe join`/`connect`.
 #[derive(Clone, Default)]
 struct Opts {
     pos: Vec<String>,
@@ -51,7 +51,7 @@ struct Opts {
     /// `connect` only: `--direct-dht` — also put/get the board record on the
     /// BitTorrent DHT directly (client-only node; off by default).
     direct_dht: bool,
-    /// `share` / `connect --accept` only: also print the ticket to stderr. Off by default: the
+    /// `pipe share` / `connect --accept` only: also print the ticket to stderr. Off by default: the
     /// ticket carries the board secret, and stderr ends up in logs (`<dir>.ticket` has it).
     print_ticket: bool,
     /// Optional external state directory (`--state-dir <path>`), separating riftpipe's
@@ -72,6 +72,11 @@ struct Opts {
 /// Parse `args[2..]` into positionals + flags. `--metrics`/`--manifest`/
 /// `--process`/`--signal` each take a value.
 fn parse(args: &[String]) -> Opts {
+    parse_slice(&args[2.min(args.len())..])
+}
+
+/// Parse a flag/positional slice (starting after the subcommand) into [`Opts`].
+fn parse_slice(args: &[String]) -> Opts {
     let mut o = Opts {
         pos: Vec::new(),
         pipe: false,
@@ -97,7 +102,7 @@ fn parse(args: &[String]) -> Opts {
         no_default_ignore: false,
         once: false,
     };
-    let mut i = 2;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--pipe" => o.pipe = true,
@@ -541,28 +546,7 @@ async fn main() {
                 }
             }
         }
-        "share" => {
-            let opts = parse(&args);
-            match opts.pos.first().cloned() {
-                Some(file) => {
-                    if let Err(e) = share(&file, &opts).await {
-                        eprintln!("[riftpipe] share failed: {e}");
-                    }
-                }
-                None => eprintln!("usage: riftpipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>] [--print-ticket]"),
-            }
-        }
-        "join" => {
-            let opts = parse(&args);
-            match (opts.pos.first().cloned(), opts.pos.get(1).cloned()) {
-                (Some(ticket), Some(file)) => {
-                    if let Err(e) = join(&ticket, &file, &opts).await {
-                        eprintln!("[riftpipe] join failed: {e}");
-                    }
-                }
-                _ => eprintln!("usage: riftpipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]"),
-            }
-        }
+        "pipe" => std::process::exit(cmd_pipe(&args[2..]).await),
         "host" => {
             let mut opts = parse(&args);
             opts.accept = true;
@@ -704,9 +688,9 @@ async fn main() {
             eprintln!("riftpipe — collaborative pipe");
             eprintln!("usage:");
             eprintln!("  riftpipe text                # eg-walker convergence demo (offline)");
-            eprintln!("  riftpipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>] [--print-ticket]");
+            eprintln!("  riftpipe pipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>] [--print-ticket]");
             eprintln!("                                      # writes the ticket to <file|dir>.ticket; --print-ticket also prints it (it holds the secret: keep it out of logs)");
-            eprintln!("  riftpipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
+            eprintln!("  riftpipe pipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
             eprintln!("  riftpipe connect <ticket|browser-link|connection-id> <dir> [--once] [--include <glob>]... [--exclude <glob>]... [--no-default-ignore] [--signal ws://127.0.0.1:9000] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
             eprintln!("                                      # tree-sync a dir with a peer. a mesh ticket (from `connect --accept`, or a");
             eprintln!("                                      # browser share link's hex ticket after '#') joins that folder's iroh-gossip");
@@ -744,7 +728,7 @@ async fn main() {
             eprintln!("  riftpipe delegate-claim <dir> <device-id> [--force]  # issue a one-time creator delegation token (d1.…) for a peer to claim the board");
             eprintln!("  riftpipe claim <dir> [--force]      # claim a creator-bound board as its creator (--force cancels an unused delegation)");
             eprintln!("  riftpipe serve <dir> [--port 8080]  # static-host a folder + SSE change events at /events");
-            eprintln!("                                      # (share/join a folder + serve = live-updating static site)");
+            eprintln!("                                      # (pipe share/join a folder + serve = live-updating static site)");
             eprintln!("  riftpipe signal [--port 9000]       # WebRTC signaling relay for browser peers");
             eprintln!("  riftpipe pkarr-relay [--port 0] [--bind 127.0.0.1]   # tiny in-memory pkarr relay (tests / self-hosted board discovery)");
             eprintln!("                                      # env RIFTPIPE_IROH_RELAY=<url>, RIFTPIPE_IROH_PKARR=<url>: every endpoint uses that iroh relay / that pkarr relay instead of n0's relays / n0's DNS");
@@ -767,6 +751,63 @@ async fn main() {
         }
     }
 }
+
+fn print_pipe_usage() {
+    eprintln!("usage:");
+    eprintln!("  riftpipe pipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>] [--print-ticket]");
+    eprintln!("  riftpipe pipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
+}
+
+async fn cmd_pipe(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("share") => {
+            let opts = parse_slice(&args[1..]);
+            match opts.pos.first().cloned() {
+                Some(file) => {
+                    if let Err(e) = share(&file, &opts).await {
+                        eprintln!("[riftpipe] pipe share failed: {e}");
+                        return 1;
+                    }
+                    0
+                }
+                None => {
+                    eprintln!("usage: riftpipe pipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>] [--print-ticket]");
+                    2
+                }
+            }
+        }
+        Some("join") => {
+            let opts = parse_slice(&args[1..]);
+            match (opts.pos.first().cloned(), opts.pos.get(1).cloned()) {
+                (Some(ticket), Some(file)) => {
+                    if let Err(e) = join(&ticket, &file, &opts).await {
+                        eprintln!("[riftpipe] pipe join failed: {e}");
+                        return 1;
+                    }
+                    0
+                }
+                _ => {
+                    eprintln!("usage: riftpipe pipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
+                    2
+                }
+            }
+        }
+        Some("-h" | "--help") => {
+            print_pipe_usage();
+            0
+        }
+        None => {
+            print_pipe_usage();
+            2
+        }
+        Some(other) => {
+            eprintln!("unknown pipe subcommand: {other}");
+            print_pipe_usage();
+            2
+        }
+    }
+}
+
 
 async fn cmd_server(args: &[String]) {
     match args.get(2).map(String::as_str) {
@@ -2185,6 +2226,45 @@ mod tests {
         assert!(line.contains("↓2 files (18.0 MiB)"), "line was {line}");
         assert!(line.contains("assets/model.bin 34% (37/104 chunks)"), "line was {line}");
         assert!(line.contains("1 peer (direct)"), "line was {line}");
+    }
+
+    #[test]
+    fn parse_slice_preserves_pipe_share_and_join_flags() {
+        let share_opts = parse_slice(&s(&[
+            "notes.md",
+            "--pipe",
+            "--print-ticket",
+            "--metrics",
+            "/tmp/a.metrics",
+            "--memory",
+            "--manifest",
+            "/tmp/riftpipe.toml",
+            "--process",
+            "/tmp/proc",
+        ]));
+        assert_eq!(share_opts.pos, vec!["notes.md"]);
+        assert!(share_opts.pipe);
+        assert!(share_opts.print_ticket);
+        assert!(share_opts.memory);
+        assert_eq!(share_opts.metrics.as_deref(), Some("/tmp/a.metrics"));
+        assert_eq!(share_opts.manifest.as_deref(), Some("/tmp/riftpipe.toml"));
+        assert_eq!(share_opts.process.as_deref(), Some("/tmp/proc"));
+
+        let join_opts = parse_slice(&s(&["TICKET123", "notes.md", "--pipe", "--metrics", "/tmp/b.metrics"]));
+        assert_eq!(join_opts.pos, vec!["TICKET123", "notes.md"]);
+        assert!(join_opts.pipe);
+        assert_eq!(join_opts.metrics.as_deref(), Some("/tmp/b.metrics"));
+    }
+
+    #[tokio::test]
+    async fn cmd_pipe_help_and_error_exit_codes() {
+        assert_eq!(cmd_pipe(&s(&["-h"])).await, 0);
+        assert_eq!(cmd_pipe(&s(&["--help"])).await, 0);
+        assert_eq!(cmd_pipe(&s(&[])).await, 2);
+        assert_eq!(cmd_pipe(&s(&["unknown"])).await, 2);
+        assert_eq!(cmd_pipe(&s(&["share"])).await, 2);
+        assert_eq!(cmd_pipe(&s(&["join"])).await, 2);
+        assert_eq!(cmd_pipe(&s(&["join", "only-ticket"])).await, 2);
     }
 }
 

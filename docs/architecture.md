@@ -117,7 +117,7 @@ Why the seams hold:
 
 **1. Editor collaboration (`--pipe`)** — one peer's view, in three focused
 diagrams: how a link comes up (and comes back), what flows over it, and the
-tiny contract an editor signs. Drawn from the `share` side; `join` is the
+tiny contract an editor signs. Drawn from the `pipe share` side; `pipe join` is the
 mirror image (decodes the ticket and dials instead of accepting).
 
 ### 1a. Connection & reconnection (riftpipe ↔ riftpipe)
@@ -128,7 +128,7 @@ sequenceDiagram
     participant P as riftpipe (this machine)
     participant R as remote peer
 
-    Note over P: riftpipe share ./file --pipe<br/>bind iroh endpoint · write ticket = (endpoint address, 256-bit secret) to ./file.ticket
+    Note over P: riftpipe pipe share ./file --pipe<br/>bind iroh endpoint · write ticket = (endpoint address, 256-bit secret) to ./file.ticket
     R-->>P: QUIC connect — dials the EndpointId (an ed25519 pubkey, no MITM)<br/>relay bootstrap → hole-punched direct when possible · TLS 1.3 end-to-end
     P->>R: fresh 16-byte nonce
     R->>P: their nonce · BLAKE3(secret ‖ my nonce)

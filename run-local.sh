@@ -33,7 +33,7 @@ printf 'Just type — it syncs live (char by char).\n' > "$A"
 : > "$B"; : > "$AM"; : > "$BM"; rm -f "$A.ticket"
 
 # nvim with the riftpipe bridge loaded session-locally (no global install).
-# $1 = file, $2 = riftpipe args (share/join ... --pipe --metrics ...)
+# $1 = file, $2 = riftpipe args (pipe share/join ... --pipe --metrics ...)
 # `-u NONE` isolates the demo from your nvim config (reproducible). For real use,
 # just load the bridge in your normal nvim: nvim -c 'luafile .../riftpipe.lua' file
 edcmd() {
@@ -51,11 +51,11 @@ PB=$(tmux split-window -h -t "$PA" -P -F '#{pane_id}')
 PAM=$(tmux split-window -v -l 4 -t "$PA" -P -F '#{pane_id}')
 PBM=$(tmux split-window -v -l 4 -t "$PB" -P -F '#{pane_id}')
 
-# Peer A: nvim + bridge. The bridge spawns `riftpipe share --pipe`, which writes
+# Peer A: nvim + bridge. The bridge spawns `riftpipe pipe share --pipe`, which writes
 # the ticket sidecar that peer B waits on.
-tmux send-keys -t "$PA" "$(edcmd "$A" "share $A --pipe --metrics $AM")" C-m
+tmux send-keys -t "$PA" "$(edcmd "$A" "pipe share $A --pipe --metrics $AM")" C-m
 # Peer B: wait for the ticket, then nvim + bridge joining with it.
-tmux send-keys -t "$PB" "while [ ! -s '$A.ticket' ]; do sleep 0.3; done; RIFTPIPE_BIN='$BIN' RIFTPIPE_ARGS=\"join \$(cat '$A.ticket') $B --pipe --metrics $BM\" nvim -u NONE -c 'luafile $LUA' '$B'" C-m
+tmux send-keys -t "$PB" "while [ ! -s '$A.ticket' ]; do sleep 0.3; done; RIFTPIPE_BIN='$BIN' RIFTPIPE_ARGS=\"pipe join \$(cat '$A.ticket') $B --pipe --metrics $BM\" nvim -u NONE -c 'luafile $LUA' '$B'" C-m
 # Metrics viewers.
 tmux send-keys -t "$PAM" "$(viewer "$AM")" C-m
 tmux send-keys -t "$PBM" "$(viewer "$BM")" C-m

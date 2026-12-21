@@ -2,7 +2,7 @@
 --
 -- Load per-invocation:
 --   RIFTPIPE_BIN=/path/to/riftpipe \
---   RIFTPIPE_ARGS="share /path/file --pipe" \
+--   RIFTPIPE_ARGS="pipe share /path/file --pipe" \
 --   nvim -c 'luafile /path/to/nvim/riftpipe.lua' /path/file
 --
 -- Spawns `riftpipe ... --pipe` and bridges the CURRENT buffer to its stdio
@@ -26,7 +26,7 @@
 -- Tests: nvim --headless -u NONE -l nvim/test/unit.lua (and test/e2e.lua).
 local M = {}
 M.PROTO = 2
--- Generous: `riftpipe share` waits up to ~5 s to get online before its pipe
+-- Generous: `riftpipe pipe share` waits up to ~5 s to get online before its pipe
 -- loop (and hello) starts. Edits made meanwhile are not lost — they ride the
 -- initial snapshot. An older riftpipe is detected sooner by its first line.
 M.HELLO_TIMEOUT_MS = 15000
