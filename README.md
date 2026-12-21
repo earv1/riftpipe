@@ -99,7 +99,7 @@ or newer). The binaries aren't signed.
 From source (a recent stable Rust):
 
 ```sh
-cargo install --locked --git https://github.com/earv1/riftpipe --tag v0.1.22 riftpipe-cli
+cargo install --locked --git https://github.com/earv1/riftpipe --tag v0.1.23 riftpipe-cli
 ```
 ---
 
@@ -255,7 +255,7 @@ self-host a relay for production. Details, and the honest list of what isn't pro
 
 ## Status
 
-Experimental, `v0.1.22`, with no compatibility promise before 1.0: the wire protocol and the on-disk formats may change
+Experimental, `v0.1.23`, with no compatibility promise before 1.0: the wire protocol and the on-disk formats may change
 in any release (see [CHANGELOG.md](CHANGELOG.md)). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Working and tested: the text CRDT, rsync block-diff, folder sync, in-memory mode, reconnection with catch-up, the
