@@ -1,16 +1,22 @@
-//! On-demand board server modules (storage adapter, encrypted bundles, head writer).
+//! On-demand board server modules (storage adapter, encrypted bundles, head writer,
+//! zero-knowledge pickup store, and encrypted board blob storage).
 
+pub mod blob_store;
 pub mod bundle;
 pub mod http;
+pub mod pickup;
 pub mod storage;
 pub mod wake_loop;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::server::bundle::{load_or_create_identity, BoardStore, StorageCrypto};
-use crate::server::http::{router, ServerConfig, ServerState, StubWakeManager};
+use crate::server::http::{current_time_ms, router, ServerConfig, ServerState, StubWakeManager};
 use crate::server::storage::storage_from_env;
 use crate::server::wake_loop::{SharedWakeCoordinator, WakeCoordinator};
+
+const PICKUP_REAP_INTERVAL_SECS: u64 = 60;
 
 /// Run the board server HTTP listener and wake coordinator until `SIGINT` or `SIGTERM`.
 ///
@@ -59,11 +65,33 @@ pub async fn run_server(always_on: bool) -> Result<(), String> {
 
     let app = router(Arc::clone(&state));
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let mut reap_stop_rx = stop_rx.clone();
+    let reap_state = Arc::clone(&state);
+    let reaper_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(PICKUP_REAP_INTERVAL_SECS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let reaped = reap_state.pickup_store().reap_expired(current_time_ms()).await;
+                    if reaped > 0 {
+                        eprintln!("[server] reaped {reaped} expired/exhausted pickup(s)");
+                    }
+                }
+                res = reap_stop_rx.changed() => {
+                    if res.is_err() || *reap_stop_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
     let coord_sig = Arc::clone(&coordinator);
+    let stop_tx_sig = stop_tx.clone();
     let flush_task = tokio::spawn(async move {
         shutdown_signal().await;
         eprintln!("[server] shutdown signal received; flushing active sessions");
-        let _ = stop_tx.send(true);
+        let _ = stop_tx_sig.send(true);
         coord_sig.shutdown().await;
     });
 
@@ -75,11 +103,13 @@ pub async fn run_server(always_on: bool) -> Result<(), String> {
         .map_err(|e| format!("http server error: {e}"));
 
     if !flush_task.is_finished() {
+        let _ = stop_tx.send(true);
         flush_task.abort();
         coordinator.shutdown().await;
     } else {
         let _ = flush_task.await;
     }
+    let _ = reaper_task.await;
 
     serve_res
 }

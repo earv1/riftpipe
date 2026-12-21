@@ -906,6 +906,9 @@ impl BoardStore {
     pub fn storage(&self) -> &dyn Storage {
         self.storage.as_ref()
     }
+    pub fn storage_arc(&self) -> Arc<dyn Storage> {
+        Arc::clone(&self.storage)
+    }
 
     pub fn crypto(&self) -> &StorageCrypto {
         &self.crypto
