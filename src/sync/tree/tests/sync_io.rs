@@ -860,3 +860,207 @@ fn restart_resumes_history_and_keeps_lww_versions() {
     );
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn single_file_target_syncs_md_and_ignores_siblings() {
+    use crate::sync::layout::{ContentTarget, StateLayout};
+
+    let parent_a = dir("sf-md-a");
+    let state_a = dir("sf-md-state-a");
+    let parent_b = dir("sf-md-b");
+    let state_b = dir("sf-md-state-b");
+
+    let target_a = ContentTarget::File(parent_a.join("notes.md")).validate_and_prepare().unwrap();
+    let target_b = ContentTarget::File(parent_b.join("notes.md")).validate_and_prepare().unwrap();
+    let root_a = target_a.content_root().to_path_buf();
+    let root_b = target_b.content_root().to_path_buf();
+
+    std::fs::write(root_a.join("notes.md"), "hello world\n").unwrap();
+    std::fs::write(root_a.join("sibling.md"), "do not sync\n").unwrap();
+    std::fs::write(root_b.join("untouched.txt"), "stay here\n").unwrap();
+
+    let mut a = TreePeer::new();
+    a.set_layout(StateLayout::external(target_a, state_a.clone()));
+    a.seed(&root_a);
+
+    let mut b = TreePeer::new();
+    b.set_layout(StateLayout::external(target_b, state_b.clone()));
+    b.seed(&root_b);
+
+    // Full state from A contains only notes.md, never sibling.md.
+    let state = a.full_state();
+    assert!(
+        state.iter().all(|m| m.path().is_none_or(|p| p == "notes.md")),
+        "only notes.md should be emitted"
+    );
+    for msg in state {
+        b.apply_and_persist(msg, &root_b);
+    }
+
+    assert_eq!(std::fs::read_to_string(root_b.join("notes.md")).unwrap(), "hello world\n");
+    assert!(!root_b.join("sibling.md").exists());
+
+    // Delete target file on A -> tombstone propagates to B, parent_b stays intact, no dotfiles!
+    std::fs::remove_file(root_a.join("notes.md")).unwrap();
+    assert!(a.detect_missing(&root_a).is_empty(), "first miss is grace window");
+    let deletes = a.detect_missing(&root_a);
+    assert!(!deletes.is_empty(), "second miss emits tombstone");
+    for msg in deletes {
+        b.apply_and_persist(msg, &root_b);
+    }
+    assert!(!root_b.join("notes.md").exists());
+    assert!(root_b.is_dir(), "parent directory must not be pruned");
+
+    // Verify strictly the expected entries (zero dotfiles) in both parent directories.
+    let mut entries_a: Vec<String> = std::fs::read_dir(&root_a)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries_a.sort();
+    assert_eq!(entries_a, vec!["sibling.md".to_string()]);
+
+    let mut entries_b: Vec<String> = std::fs::read_dir(&root_b)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries_b.sort();
+    assert_eq!(entries_b, vec!["untouched.txt".to_string()]);
+
+    for d in [&parent_a, &state_a, &parent_b, &state_b] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+#[test]
+fn single_file_target_syncs_wal_and_binary_lww() {
+    use crate::sync::layout::{ContentTarget, StateLayout};
+
+    // 1. WAL single-file target.
+    let parent_a = dir("sf-wal-a");
+    let state_a = dir("sf-wal-sa");
+    let parent_b = dir("sf-wal-b");
+    let state_b = dir("sf-wal-sb");
+
+    let target_a = ContentTarget::File(parent_a.join("events.wal")).validate_and_prepare().unwrap();
+    let target_b = ContentTarget::File(parent_b.join("events.wal")).validate_and_prepare().unwrap();
+    let root_a = target_a.content_root().to_path_buf();
+    let root_b = target_b.content_root().to_path_buf();
+
+    std::fs::write(root_a.join("events.wal"), "line-1\n").unwrap();
+    std::fs::write(root_a.join("other.wal"), "ignored\n").unwrap();
+
+    let mut a = TreePeer::new();
+    a.set_layout(StateLayout::external(target_a, state_a.clone()));
+    a.seed(&root_a);
+
+    let mut b = TreePeer::new();
+    b.set_layout(StateLayout::external(target_b, state_b.clone()));
+    b.seed(&root_b);
+
+    for msg in a.full_state() {
+        b.apply_and_persist(msg, &root_b);
+    }
+    let b_wal = std::fs::read_to_string(root_b.join("events.wal")).unwrap();
+    assert!(b_wal.contains("line-1"), "got {b_wal:?}");
+    assert!(!root_b.join("other.wal").exists());
+
+    // 2. Binary LWW single-file target.
+    let bin_a = dir("sf-bin-a");
+    let bin_sa = dir("sf-bin-sa");
+    let bin_b = dir("sf-bin-b");
+    let bin_sb = dir("sf-bin-sb");
+
+    let t_ba = ContentTarget::File(bin_a.join("blob.bin")).validate_and_prepare().unwrap();
+    let t_bb = ContentTarget::File(bin_b.join("blob.bin")).validate_and_prepare().unwrap();
+    let r_ba = t_ba.content_root().to_path_buf();
+    let r_bb = t_bb.content_root().to_path_buf();
+
+    let payload = vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x42];
+    std::fs::write(r_ba.join("blob.bin"), &payload).unwrap();
+    std::fs::write(r_ba.join("extra.bin"), b"nope").unwrap();
+
+    let mut pa = TreePeer::new();
+    pa.set_layout(StateLayout::external(t_ba, bin_sa.clone()));
+    pa.seed(&r_ba);
+
+    let mut pb = TreePeer::new();
+    pb.set_layout(StateLayout::external(t_bb, bin_sb.clone()));
+    pb.seed(&r_bb);
+
+    for msg in pa.full_state() {
+        pb.apply_and_persist(msg, &r_bb);
+    }
+    assert_eq!(std::fs::read(r_bb.join("blob.bin")).unwrap(), payload);
+    assert!(!r_bb.join("extra.bin").exists());
+
+    for d in [&parent_a, &state_a, &parent_b, &state_b, &bin_a, &bin_sa, &bin_b, &bin_sb] {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+#[test]
+fn single_file_target_rejects_foreign_remote_paths() {
+    use crate::sync::layout::{ContentTarget, StateLayout};
+
+    let parent = dir("sf-reject");
+    let state = dir("sf-reject-state");
+    let target = ContentTarget::File(parent.join("notes.md")).validate_and_prepare().unwrap();
+    let root = target.content_root().to_path_buf();
+    std::fs::write(root.join("notes.md"), "ok\n").unwrap();
+
+    let mut peer = TreePeer::new();
+    peer.set_layout(StateLayout::external(target, state.clone()));
+    peer.seed(&root);
+
+    let mut remote = Syncer::new("evil");
+    let foreign_md = remote.local_text("other.md", "bad").unwrap();
+    let foreign_lww = remote.local_lww("sub/evil.txt", b"bad".to_vec(), 100);
+    let foreign_wal = remote.local_wal("evil.wal", &["bad"]).unwrap();
+
+    assert!(peer.apply_and_persist(foreign_md, &root).is_empty());
+    assert!(peer.apply_and_persist(foreign_lww, &root).is_empty());
+    assert!(peer.apply_and_persist(foreign_wal, &root).is_empty());
+
+    assert!(!root.join("other.md").exists());
+    assert!(!root.join("sub").exists());
+    assert!(!root.join("evil.wal").exists());
+    assert_eq!(std::fs::read_to_string(root.join("notes.md")).unwrap(), "ok\n");
+
+    std::fs::remove_dir_all(&parent).ok();
+    std::fs::remove_dir_all(&state).ok();
+}
+
+#[tokio::test]
+async fn single_file_target_atomic_rename_triggers_watch_target() {
+    use crate::sync::layout::ContentTarget;
+    use crate::sync::tree::watch_target;
+
+    let parent = dir("sf-watch");
+    let target = ContentTarget::File(parent.join("notes.md")).validate_and_prepare().unwrap();
+    let root = target.content_root().to_path_buf();
+    let exact = root.join("notes.md");
+    std::fs::write(&exact, "v1\n").unwrap();
+
+    let (watcher, mut rx) = watch_target(&target);
+    let _watcher = watcher.expect("watcher should start on temp dir");
+
+    // Touch an unrelated sibling first — must NOT trigger an event.
+    std::fs::write(root.join("sibling.md"), "noise\n").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    while let Ok(p) = rx.try_recv() {
+        assert_eq!(p, exact, "sibling file must never be emitted by watch_target");
+    }
+
+    // Simulate an atomic editor save: write temp file in parent, then rename onto notes.md.
+    let tmp = root.join(".notes.md.tmp");
+    std::fs::write(&tmp, "v2 atomic\n").unwrap();
+    std::fs::rename(&tmp, &exact).unwrap();
+
+    let got = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .expect("watch_target should deliver event after atomic rename")
+        .expect("watch channel open");
+    assert_eq!(got, exact);
+
+    std::fs::remove_dir_all(&parent).ok();
+}

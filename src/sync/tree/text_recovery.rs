@@ -232,7 +232,7 @@ impl TreePeer {
                 if installed.text.is_some() {
                     println!("SYNCED:{path}");
                 } else {
-                    if !installed.observe_again {
+                    if !installed.observe_again && !self.is_single_file_target() {
                         prune_empty_dirs(&full, dir);
                     }
                     println!("DELETED:{path}");
@@ -409,6 +409,9 @@ impl TreePeer {
     }
 
     pub(super) fn local_text_change(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
+        if !self.allows_target_rel(path) {
+            return Vec::new();
+        }
         self.retry_or_observe_text(dir, path, false)
     }
 
@@ -465,6 +468,9 @@ impl TreePeer {
 
 
     pub(super) fn apply_text(&mut self, dir: &Path, path: &str, msg: SyncMsg) -> Vec<SyncMsg> {
+        if !self.allows_target_rel(path) {
+            return Vec::new();
+        }
         self.syncer.set_defer_conflicts(self.defer_conflicts_for(Some(path)));
         let Ok(mut state) = self.text_state(dir) else {
             self.text.deferred.insert(path.into());

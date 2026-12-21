@@ -48,7 +48,7 @@ use fs_watch::safety_scan_interval;
 pub use auth::{AuthRestore, PendingRequest, StartupAccess, StartupGrant, REQUEST_INBOX_CAP};
 #[cfg(feature = "server")]
 pub use bundle::{BundleSnapshot, WAKE_DEPOSIT_CAP_PER_CALLER, WAKE_DEPOSIT_CAP_PER_SESSION};
-pub use fs_watch::{prepare_dir, watch};
+pub use fs_watch::{prepare_dir, watch, watch_target};
 #[cfg(any(test, feature = "http-server"))]
 pub(crate) use fs_watch::is_change;
 pub(crate) use fs_watch::{scan_files, DELETE_CHECK, SYNC_DIR};
@@ -415,6 +415,17 @@ impl TreePeer {
     /// Configured [`ContentTarget`], if any.
     pub fn content_target(&self) -> Option<&crate::sync::layout::ContentTarget> {
         self.layout.as_ref().map(|l| l.target())
+    }
+
+    /// Whether relative wire path `rel` is allowed by the configured [`ContentTarget`]
+    /// (`true` when no layout is configured or for `ContentTarget::Dir`).
+    pub(super) fn allows_target_rel(&self, rel: &str) -> bool {
+        self.layout.as_ref().is_none_or(|l| l.target().allows_rel(rel))
+    }
+
+    /// Whether this peer is scoped to a single file (`ContentTarget::File`).
+    pub(super) fn is_single_file_target(&self) -> bool {
+        matches!(self.content_target(), Some(crate::sync::layout::ContentTarget::File(_)))
     }
 
     /// Where this tree's durable records live under `state_dir(dir)`.
