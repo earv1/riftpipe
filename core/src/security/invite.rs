@@ -50,6 +50,7 @@ const INVITE_ID_CONTEXT: &str = "riftpipe invite id v1";
 const INVITE_CHANNEL_CONTEXT: &str = "riftpipe invite channel v1";
 const INVITE_SEAL_CONTEXT: &str = "riftpipe invite seal v1";
 const RECORD_SIG_TAG: &str = "riftpipe-invite-record-v1";
+const RECORD_POLICY_SIG_TAG: &str = "riftpipe-invite-record-policy-v1";
 const REVOKE_SIG_TAG: &str = "riftpipe-invite-revoke-v1";
 const REQUEST_SIG_TAG: &str = "riftpipe-invite-request-v1";
 const ANSWER_SIG_TAG: &str = "riftpipe-invite-answer-v1";
@@ -292,6 +293,16 @@ fn record_msg(link: &InviteLink, by: &DeviceId, created_ms: u64) -> Vec<u8> {
     postcard::to_allocvec(&(RECORD_SIG_TAG, link, by, created_ms)).expect("encode")
 }
 
+fn record_msg_with_policy(
+    link: &InviteLink,
+    by: &DeviceId,
+    created_ms: u64,
+    max_uses: Option<u32>,
+    approval: ApprovalPolicy,
+) -> Vec<u8> {
+    postcard::to_allocvec(&(RECORD_POLICY_SIG_TAG, link, by, created_ms, max_uses, approval)).expect("encode")
+}
+
 fn revoke_msg(id: &InviteId, by: &DeviceId, at_ms: u64) -> Vec<u8> {
     postcard::to_allocvec(&(REVOKE_SIG_TAG, id, by, at_ms)).expect("encode")
 }
@@ -313,10 +324,20 @@ impl InviteRecord {
 
     /// Signed by its maker (and its revocation by the revoker), for board `board`.
     pub fn verify(&self, board: &BoardId) -> bool {
+        let sig_ok = match &self.policy {
+            Some(p) => {
+                self.valid_policy().is_some()
+                    && verify(
+                        &self.by,
+                        &record_msg_with_policy(&self.link, &self.by, self.created_ms, p.max_uses, p.approval),
+                        &self.sig,
+                    )
+            }
+            None => verify(&self.by, &record_msg(&self.link, &self.by, self.created_ms), &self.sig),
+        };
         self.link.board == *board
-            && verify(&self.by, &record_msg(&self.link, &self.by, self.created_ms), &self.sig)
+            && sig_ok
             && self.revoked.as_ref().is_none_or(|r| verify(&r.by, &revoke_msg(&self.link.id(), &r.by, r.at_ms), &r.sig))
-            && self.policy.as_ref().is_none_or(|_| self.valid_policy().is_some())
     }
 
     /// Revoke it as `by` at `at_ms` (a revoked invite stays revoked).
@@ -377,6 +398,7 @@ impl InviteRecord {
     /// `max_uses: Some(0)` is clamped to `Some(1)`.
     pub fn with_policy(mut self, by: &DeviceKey, max_uses: Option<u32>, approval: ApprovalPolicy) -> Self {
         let max_uses = max_uses.map(|n| n.max(1));
+        self.sig = by.sign(&record_msg_with_policy(&self.link, &self.by, self.created_ms, max_uses, approval)).to_vec();
         let sig = by.sign(&policy_msg(&self.link.id(), &self.by, max_uses, approval)).to_vec();
         self.policy = Some(InvitePolicy { max_uses, approval, sig });
         self
@@ -2016,14 +2038,16 @@ mod tests {
         assert_eq!(decoded_v3, v3);
         assert!(decoded_v3.verify(&board));
 
-        // V2 (has label, no policy) decodes via fallback with policy: None.
+        // Legacy V2 (has label, no policy) decodes via fallback with policy: None.
+        let legacy = InviteRecord::create(&owner, link, 1_000)
+            .with_label(&owner, Some("card-1"), "My Card", "Alice");
         let v2 = InviteRecordV2 {
-            link: v3.link,
-            by: v3.by,
-            created_ms: v3.created_ms,
-            sig: v3.sig.clone(),
+            link: legacy.link,
+            by: legacy.by,
+            created_ms: legacy.created_ms,
+            sig: legacy.sig.clone(),
             revoked: None,
-            label: v3.label.clone(),
+            label: legacy.label.clone(),
         };
         let v2_text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&v2).expect("v2")));
         let decoded_v2 = InviteRecord::decode(&v2_text).expect("decode v2");
@@ -2033,12 +2057,12 @@ mod tests {
         assert_eq!(decoded_v2.max_uses(), None);
         assert_eq!(decoded_v2.approval_policy(), ApprovalPolicy::Manual);
 
-        // V1 (no label, no policy) decodes via fallback with label: None, policy: None.
+        // Legacy V1 (no label, no policy) decodes via fallback with label: None, policy: None.
         let v1 = InviteRecordV1 {
-            link: v3.link,
-            by: v3.by,
-            created_ms: v3.created_ms,
-            sig: v3.sig.clone(),
+            link: legacy.link,
+            by: legacy.by,
+            created_ms: legacy.created_ms,
+            sig: legacy.sig.clone(),
             revoked: None,
         };
         let v1_text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&v1).expect("v1")));
@@ -2086,6 +2110,24 @@ mod tests {
         let clamped = InviteRecord::create(&owner, link, 1_000).with_policy(&owner, Some(0), ApprovalPolicy::Manual);
         assert!(clamped.verify(&board));
         assert_eq!(clamped.max_uses(), Some(1));
+        // Stripping policy = None on a policy-bearing record fails verify().
+        let mut stripped = rec.clone();
+        stripped.policy = None;
+        assert!(!stripped.verify(&board));
+
+        // Re-encoding a policy-bearing record's first 6 fields as InviteRecordV2 (downgrade) fails verify().
+        let downgraded = InviteRecordV2 {
+            link: rec.link,
+            by: rec.by,
+            created_ms: rec.created_ms,
+            sig: rec.sig.clone(),
+            revoked: rec.revoked.clone(),
+            label: rec.label.clone(),
+        };
+        let downgraded_text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&downgraded).expect("v2")));
+        let decoded_downgraded = InviteRecord::decode(&downgraded_text).expect("decode downgraded v2");
+        assert_eq!(decoded_downgraded.policy, None);
+        assert!(!decoded_downgraded.verify(&board));
     }
 
     #[test]
