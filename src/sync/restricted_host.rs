@@ -349,7 +349,7 @@ impl RestrictedHost {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-server"))]
 mod tests {
     use super::*;
 
