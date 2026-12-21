@@ -553,6 +553,16 @@ pub async fn revoke_share_peer(
                 entry.id
             ));
         }
+    } else {
+        let has_host = mesh::read_host(&entry.state_dir)
+            .map_err(|e| format!("read host file: {e}"))?
+            .is_some();
+        if !has_host {
+            return Err(format!(
+                "cannot revoke peers from {}: no host identity (is this a joiner share?)",
+                entry.state_dir.display()
+            ));
+        }
     }
     let snapshot = list_share_peers(None, Some(&entry.state_dir), None)?;
     let target = resolve_member(&snapshot.members, device_query)?;
@@ -583,6 +593,11 @@ pub async fn revoke_share_peer(
                         });
                     }
                 }
+            }
+            if !control::peer_running(&entry.state_dir) {
+                return Err(format!(
+                    "host stopped before confirming revocation of {target_hex}"
+                ));
             }
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -793,6 +808,61 @@ mod tests {
         ];
         let ambig = resolve_member(&members, "aa").expect_err("must reject ambiguous prefix");
         assert!(ambig.contains("ambiguous"), "{ambig}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn revoke_rejects_joiner_share_immediately() {
+        let root = temp_dir("reject-joiner");
+        let content_dir = root.join("content");
+        let joiner_state = root.join("joiner-state");
+        std::fs::create_dir_all(&content_dir).unwrap();
+        std::fs::create_dir_all(&joiner_state).unwrap();
+
+        // Case 1: share.toml with role = Joiner.
+        let meta = ShareMetadata {
+            version: 1,
+            id: "joiner01".to_string(),
+            name: Some("joined-notes".to_string()),
+            role: ShareRole::Joiner,
+            target_path: content_dir.clone(),
+            target_kind: ShareTargetKind::Dir,
+            mode: ShareMode::Rw.as_str().to_string(),
+            board_id: "00".repeat(32),
+            created_at_ms: now_ms(),
+            sealed_ticket: None,
+            service_installed: false,
+            service_label: None,
+        };
+        meta.save(&joiner_state).unwrap();
+        let err = revoke_share_peer(
+            "deadbeef",
+            None,
+            Some(&joiner_state),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("joiner share must be rejected immediately");
+        assert!(err.contains("joiner"), "{err}");
+
+        // Case 2: unregistered state_dir with no share.toml and no host identity.
+        let unregistered_state = root.join("unregistered-joiner-state");
+        std::fs::create_dir_all(&unregistered_state).unwrap();
+        let err2 = revoke_share_peer(
+            "deadbeef",
+            None,
+            Some(&unregistered_state),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("unregistered joiner state_dir must be rejected immediately");
+        assert!(
+            err2.contains("no host identity") || err2.contains("no share matching"),
+            "{err2}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

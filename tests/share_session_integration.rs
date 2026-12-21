@@ -20,6 +20,7 @@ use riftpipe::sync::progress::ConvergeOpts;
 use riftpipe::sync::share_session::{
     ShareHostOptions, ShareHostSession, ShareJoinError, ShareJoinOptions, ShareJoinSession,
 };
+use riftpipe::sync::share_control::{list_share_peers, revoke_share_peer};
 use riftpipe::sync::ShareMode;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -442,4 +443,95 @@ async fn unsupported_modes_fail_closed() {
         !state_dir.exists(),
         "fail-closed mode check must not create state_dir"
     );
+}
+
+/// Test 5: Live peer revocation rotates epoch and blocks subsequent host writes from syncing to the revoked joiner.
+#[tokio::test]
+async fn live_revoke_share_peer_rotates_epoch_and_blocks_further_sync() {
+    let env = IsolatedEnv::new("live-revoke").await;
+    let host_dir = env.path("host_dir");
+    let host_state = env.path("host_state");
+    let join_dir = env.path("join_dir");
+    let join_state = env.path("join_state");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::create_dir_all(&join_dir).unwrap();
+    std::fs::write(host_dir.join("before.txt"), "synced-before-revoke\n").unwrap();
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (relay, relay_url) = local_relay().await;
+        let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr");
+        let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
+
+        let mut host_opts = ShareHostOptions::new(ContentTarget::Dir(host_dir.clone()));
+        host_opts.name = Some("live-revoke-share".into());
+        host_opts.state_dir = Some(host_state.clone());
+        host_opts.discovery = discovery.clone();
+        host_opts.iroh_net = Some(iroh_net.clone());
+        host_opts.max_uses = Some(1);
+        host_opts.auto_approve = true;
+
+        let host = ShareHostSession::start(host_opts)
+            .await
+            .expect("start host");
+        let invite_link = host.info().invite_link.clone();
+
+        let mut join_opts = ShareJoinOptions::new(Some(invite_link), ContentTarget::Dir(join_dir.clone()));
+        join_opts.name = Some("revokable-joiner".into());
+        join_opts.state_dir = Some(join_state.clone());
+        join_opts.discovery = discovery.clone();
+        join_opts.iroh_net = Some(iroh_net.clone());
+
+        let joiner = ShareJoinSession::join_and_sync(join_opts, |_| {})
+            .await
+            .expect("joiner should connect");
+        wait_for_file_eq(
+            &join_dir.join("before.txt"),
+            "synced-before-revoke\n",
+            Duration::from_secs(15),
+        )
+        .await;
+
+        // Find the connected joiner's device ID from the live host peer list.
+        let wait_start = Instant::now();
+        let member_id = loop {
+            if let Ok(snap) = list_share_peers(None, Some(&host_state), None) {
+                if let Some(m) = snap.members.iter().find(|m| !m.founder) {
+                    break m.device_id.clone();
+                }
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(10),
+                "joiner never appeared in live host peer list"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        let outcome = revoke_share_peer(
+            &member_id,
+            None,
+            Some(&host_state),
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("live revoke_share_peer should succeed");
+        assert!(outcome.live, "revocation should be live");
+        assert_eq!(outcome.device_id, member_id);
+        assert_eq!(outcome.new_epoch, outcome.old_epoch + 1);
+
+        // Write a new file on the host after revocation and confirm it does NOT reach the joiner.
+        std::fs::write(host_dir.join("after_revoke.txt"), "must-not-sync\n").unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !join_dir.join("after_revoke.txt").exists(),
+            "post-revocation host write must not arrive in revoked joiner directory"
+        );
+
+        joiner.shutdown().await;
+        host.shutdown().await;
+        drop(pkarr);
+        relay.shutdown().await.ok();
+    })
+    .await
+    .expect("live revoke test timed out");
 }

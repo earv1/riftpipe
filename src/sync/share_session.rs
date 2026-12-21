@@ -122,6 +122,18 @@ pub fn resolve_join_target(
     cwd: &Path,
 ) -> std::result::Result<ContentTarget, String> {
     let Some(raw) = dest else {
+        if explicit_file {
+            return Err("--file requires an explicit destination file path".into());
+        }
+        if default_dir_name.contains('/') || default_dir_name.contains('\\') {
+            return Err(format!("invalid default directory name: {default_dir_name:?}"));
+        }
+        let mut comps = Path::new(default_dir_name).components();
+        let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+            && comps.next().is_none();
+        if !single_normal {
+            return Err(format!("invalid default directory name: {default_dir_name:?}"));
+        }
         return Ok(ContentTarget::Dir(cwd.join(default_dir_name)));
     };
     let raw_str = raw.to_string_lossy();
@@ -247,7 +259,8 @@ impl ShareHostSession {
             None => StateLayout::default_state_dir(&share_id)
                 .map_err(|e| format!("resolve state_dir: {e}"))?,
         };
-        std::fs::create_dir_all(&state_dir)
+        StateLayout::external(target.clone(), &state_dir)
+            .ensure_state_dir()
             .map_err(|e| format!("create state_dir {}: {e}", state_dir.display()))?;
 
         let host_file = mesh::load_or_create_host(&state_dir, false)
@@ -526,9 +539,9 @@ impl ShareJoinSession {
         InviteLink::parse(link_str).ok_or_else(|| {
             ShareJoinError::InvalidInvite("expected an inv1.<key>.<board>.<expires> link".into())
         })?;
-        if opts.relay_only {
+        if opts.relay_only || !opts.allowed_relays.is_empty() {
             return Err(ShareJoinError::Transport(
-                "relay_only mode is not supported during inv1. invite redemption; redeem without relay_only or resume with a sealed ticket"
+                "relay_only and allowed_relays are not supported during inv1. invite redemption; redeem without relay_only/allowed_relays or resume with a sealed ticket"
                     .into(),
             ));
         }
@@ -543,9 +556,11 @@ impl ShareJoinSession {
             None => StateLayout::default_state_dir(&share_id)
                 .map_err(|e| ShareJoinError::Storage(format!("resolve state_dir: {e}")))?,
         };
-        std::fs::create_dir_all(&state_dir).map_err(|e| {
-            ShareJoinError::Storage(format!("create state_dir {}: {e}", state_dir.display()))
-        })?;
+        StateLayout::external(target.clone(), &state_dir)
+            .ensure_state_dir()
+            .map_err(|e| {
+                ShareJoinError::Storage(format!("create state_dir {}: {e}", state_dir.display()))
+            })?;
 
         let device_key = mesh::load_or_create_device(&state_dir)
             .map_err(|e| ShareJoinError::Storage(format!("load device key: {e}")))?;
@@ -898,6 +913,36 @@ mod tests {
             ContentTarget::File(root.join("noext"))
         );
         assert!(resolve_join_target(Some(&existing_dir), true, "shared", &root).is_err());
+        assert!(resolve_join_target(Some(Path::new("out/")), true, "shared", &root).is_err());
+        assert!(resolve_join_target(None, true, "shared", &root).is_err());
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b", "/abs"] {
+            assert!(
+                resolve_join_target(None, false, bad, &root).is_err(),
+                "default_dir_name {bad:?} must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_state_dir_sets_0700_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "riftpipe-state-dir-perm-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let content_dir = root.join("content");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&content_dir).unwrap();
+
+        let layout = StateLayout::external(ContentTarget::Dir(content_dir), &state_dir);
+        layout.ensure_state_dir().expect("ensure_state_dir");
+        let mode = std::fs::metadata(&state_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "state_dir mode should be 0o700, got {:o}", mode & 0o777);
 
         let _ = std::fs::remove_dir_all(&root);
     }
