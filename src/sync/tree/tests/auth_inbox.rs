@@ -496,6 +496,7 @@ fn auth_state_json_has_exactly_the_documented_keys() {
             "requests",
             "restricted",
             "role",
+            "server",
             "version"
         ]
     );
