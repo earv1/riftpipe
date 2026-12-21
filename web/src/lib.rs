@@ -27,7 +27,7 @@ mod perf;
 pub mod security;
 pub mod storage;
 pub mod sync;
-
+pub mod wake;
 pub use network::webrtc::{WebrtcLink, WebrtcSender};
 pub use storage::opfs::{opfs_read, opfs_write};
 

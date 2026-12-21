@@ -279,6 +279,8 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
         .filter_map(|b| iroh::EndpointId::from_bytes(b).ok())
         .collect();
 
+    let server_hint = parsed.as_ref().and_then(|t| t.server_hint(crate::wake::allow_dev_urls()));
+    let fresh_invite = !is_host && server_hint.is_some();
     let (mesh, my_ticket) = if is_host {
         let mesh = node.join(board, None, &known).await.map_err(|e| JsValue::from_str(&e))?;
         // The board is usable before the endpoint reaches a relay (offline, or a slow relay):
@@ -288,7 +290,17 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
         if addr.addrs.is_empty() {
             wasm_bindgen_futures::spawn_local(announce_host_ticket(node.clone(), board, exts.clone(), topic));
         }
-        (mesh, Some(ticket_of(&board, &addr, &exts)))
+        let host_ticket = if let Some(spec) = auth.trust().server() {
+            crate::network::iroh_link::ticket_of_with_server(
+                &board,
+                &addr,
+                Some(spec),
+                crate::wake::allow_dev_urls(),
+            )
+        } else {
+            ticket_of(&board, &addr, &exts)
+        };
+        (mesh, Some(host_ticket))
     } else {
         let addr = parsed.unwrap().addr;
         let mesh = node.join(board, Some(addr), &known).await.map_err(|e| JsValue::from_str(&e))?;
@@ -302,7 +314,16 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
     // Files written or deleted with no session up (after the restore read the tree) join the
     // Syncer before any merge can land; no await between this and going live.
     apply_unsent(topic, &mut syncer, &rebirths).await;
-    crate::network::gossip::set_active(GossipTreeSync::with_rebirths(mesh, syncer, on_merged, auth, rebirths));
+    crate::network::gossip::set_active(GossipTreeSync::with_options(
+        mesh,
+        syncer,
+        on_merged,
+        auth,
+        rebirths,
+        Some(board),
+        server_hint,
+        fresh_invite,
+    ));
     // Listen for requests on the board's invite links while the board is open.
     wasm_bindgen_futures::spawn_local(crate::security::invite::listen(node.clone(), board, exts, topic));
     // Event lines whose batched push found no session (appended after the restore read the tree).
@@ -541,6 +562,24 @@ pub fn pending_requests() -> String {
 #[wasm_bindgen(js_name = authState)]
 pub fn auth_state() -> String {
     crate::network::gossip::active_auth_state()
+}
+/// Enroll the active board on an on-demand board server (`GET /info` -> trust update -> `POST /admin/boards`).
+#[wasm_bindgen(js_name = addServer)]
+pub async fn add_server(wake_url: String, admin_token: String) -> Result<String, JsValue> {
+    crate::network::gossip::active_add_server(wake_url, admin_token).await
+}
+
+/// Remove the active board's configured server (clears `TrustEntry::Server`, revokes server device,
+/// and optionally calls `DELETE /admin/boards/{topic}` when `admin_token` is supplied).
+#[wasm_bindgen(js_name = removeServer)]
+pub async fn remove_server(admin_token: Option<String>) -> Result<bool, JsValue> {
+    crate::network::gossip::active_remove_server(admin_token).await
+}
+
+/// Inspect the active board's server configuration and head-check status as JSON.
+#[wasm_bindgen(js_name = serverStatus)]
+pub async fn server_status() -> Result<String, JsValue> {
+    crate::network::gossip::active_server_status().await
 }
 
 /// Load the browser's persisted iroh identity (secret `riftpipe:iroh_sk`), or

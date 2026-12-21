@@ -48,13 +48,14 @@ pub use session::{
 #[cfg(test)]
 pub(crate) use session::gossip_agent;
 pub(crate) use session::{
-    active_approve_invite, active_auth_state, active_claim_ready, active_claim_with_passkey,
-    active_grant, active_honors_invite, active_link_by_passkey, active_lock, active_locked,
-    active_may_answer_invite, active_may_make_invite, active_members, active_passkey_link_ask,
-    active_pending_requests, active_request_access, active_revoke, active_session,
-    active_set_access, clear_active, device_gossip_agent, is_active, set_active, try_held_disk,
-    try_is_tombstoned, try_observe_wal, try_produce_text, try_push_delete, try_push_image,
-    try_push_lww, try_push_text, try_push_wal, try_push_wal_snapshot, try_wal_entries,
+    active_add_server, active_approve_invite, active_auth_state, active_claim_ready,
+    active_claim_with_passkey, active_grant, active_honors_invite, active_link_by_passkey,
+    active_lock, active_locked, active_may_answer_invite, active_may_make_invite, active_members,
+    active_passkey_link_ask, active_pending_requests, active_remove_server, active_request_access,
+    active_revoke, active_server_status, active_session, active_set_access, clear_active,
+    device_gossip_agent, is_active, set_active, try_held_disk, try_is_tombstoned, try_observe_wal,
+    try_produce_text, try_push_delete, try_push_image, try_push_lww, try_push_text, try_push_wal,
+    try_push_wal_snapshot, try_wal_entries,
 };
 pub(crate) use store::{
     legacy_trust_founder, load_hex_postcard, load_peer_book, store_hex_postcard,

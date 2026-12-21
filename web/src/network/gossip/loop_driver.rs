@@ -412,6 +412,20 @@ impl GossipTreeSync {
         auth: Auth,
         rebirths: SessionRebirths,
     ) -> GossipTreeSync {
+        Self::with_options(mesh, syncer, on_merged, auth, rebirths, None, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_options(
+        mesh: Mesh,
+        syncer: riftpipe_core::sync::Syncer,
+        on_merged: crate::sync::tree_sync::OnChange,
+        auth: Auth,
+        rebirths: SessionRebirths,
+        board_secret: Option<riftpipe_core::security::crypto::BoardSecret>,
+        server_hint: Option<riftpipe_core::security::ticket::ServerHint>,
+        fresh_invite: bool,
+    ) -> GossipTreeSync {
         use std::cell::RefCell;
         use std::rc::Rc;
         let my_id = *mesh.my_id().as_bytes();
@@ -462,6 +476,12 @@ impl GossipTreeSync {
         let held = Rc::new(std::cell::Cell::new(false));
         let (late_lease, acquire) = LateLease::start(topic, held.clone());
         let (resync_tx, mut resync_rx) = futures_channel::mpsc::unbounded::<()>();
+        let (wake_trigger_tx, mut wake_trigger_rx) =
+            futures_channel::mpsc::unbounded::<super::session::WakeTrigger>();
+        let last_server_sync_ms = Rc::new(std::cell::Cell::new(None::<u64>));
+        let wake_node = node.clone();
+        let wake_last_sync = last_server_sync_ms.clone();
+        let wake_server_hint = server_hint.clone();
         let text = Rc::new(MeshText::new(
             topic,
             syncer.clone(),
@@ -525,6 +545,20 @@ impl GossipTreeSync {
             let mut ae_ticks = gloo_timers::future::IntervalStream::new(AE_TICK_MS as u32).fuse();
             let mut pace_ticks = gloo_timers::future::IntervalStream::new(PACE_TICK_MS as u32).fuse();
             let mut version_ticks = gloo_timers::future::IntervalStream::new(5_000).fuse();
+            enum BrowserWakeResult {
+                UpToDate { updated_ms: u64 },
+                PendingNoChange,
+                Woke(Result<crate::wake::WakeOutcome, crate::wake::WakeError>),
+            }
+            let (wake_done_tx, mut wake_done_rx) =
+                futures_channel::mpsc::unbounded::<BrowserWakeResult>();
+            let mut wake_backoff = crate::wake::WakeBackoff::new();
+            let mut wake_in_flight = false;
+            let mut edit_wake_due_ms: Option<u64> = None;
+            let mut missing_peer_due_ms: Option<u64> = None;
+            let mut invite_wake_pending = fresh_invite && wake_server_hint.is_some();
+            const EDIT_WAKE_DELAY_MS: u64 = 10_000;
+            const MISSING_PEER_WAKE_DELAY_MS: u64 = 5_000;
             enum Wake {
                 Stop,
                 Tick,
@@ -535,6 +569,8 @@ impl GossipTreeSync {
                 Released,
                 Processed(Option<(LaneTag, Result<Vec<DirectHello>, ()>)>),
                 Net(Option<bool>),
+                WakeTrigger(Option<super::session::WakeTrigger>),
+                WakeDone(Option<BrowserWakeResult>),
                 Ev(Option<Result<Event, iroh_gossip::Error>>),
             }
             let mut stop = stop_rx.fuse();
@@ -549,6 +585,8 @@ impl GossipTreeSync {
                     _ = released_rx.next() => Wake::Released,
                     p = processed_rx.next() => Wake::Processed(p),
                     n = net_rx.next() => Wake::Net(n),
+                    t = wake_trigger_rx.next() => Wake::WakeTrigger(t),
+                    d = wake_done_rx.next() => Wake::WakeDone(d),
                     ev = receiver.next().fuse() => Wake::Ev(ev),
                 };
                 let ev = match wake {
@@ -664,6 +702,54 @@ impl GossipTreeSync {
                         }
                         continue;
                     }
+                    Wake::WakeTrigger(Some(trig)) => {
+                        let now = js_sys::Date::now() as u64;
+                        match trig {
+                            super::session::WakeTrigger::Edit => {
+                                edit_wake_due_ms = Some(now.saturating_add(EDIT_WAKE_DELAY_MS));
+                            }
+                            super::session::WakeTrigger::Invite => {
+                                invite_wake_pending = true;
+                            }
+                        }
+                        continue;
+                    }
+                    Wake::WakeTrigger(None) => continue,
+                    Wake::WakeDone(Some(res)) => {
+                        wake_in_flight = false;
+                        let now = js_sys::Date::now() as u64;
+                        match res {
+                            BrowserWakeResult::UpToDate { updated_ms } => {
+                                wake_last_sync.set(Some(updated_ms));
+                                wake_backoff.record_success(now);
+                            }
+                            BrowserWakeResult::PendingNoChange => {
+                                wake_backoff.record_success(now);
+                            }
+                            BrowserWakeResult::Woke(Ok(outcome)) => {
+                                wake_backoff.record_success(now);
+                                if matches!(
+                                    outcome,
+                                    crate::wake::WakeOutcome::Settled { .. }
+                                        | crate::wake::WakeOutcome::NoPeer { saved: true }
+                                ) {
+                                    wake_last_sync.set(Some(now));
+                                }
+                            }
+                            BrowserWakeResult::Woke(Err(crate::wake::WakeError::RateLimited { retry_after_secs }))
+                            | BrowserWakeResult::Woke(Err(crate::wake::WakeError::ServerError { retry_after_secs, .. })) => {
+                                wake_backoff.record_backoff(now, retry_after_secs);
+                            }
+                            BrowserWakeResult::Woke(Err(crate::wake::WakeError::Unauthorized)) => {
+                                wake_backoff.record_backoff(now, Some(300));
+                            }
+                            BrowserWakeResult::Woke(Err(_)) => {
+                                wake_backoff.record_backoff(now, None);
+                            }
+                        }
+                        continue;
+                    }
+                    Wake::WakeDone(None) => continue,
                     Wake::Tick => {
                         let now = js_sys::Date::now() as u64;
                         let ask = ask_au.borrow_mut().ask_due(now);
@@ -699,6 +785,92 @@ impl GossipTreeSync {
                                     }
                                 }
                                 _ => {}
+                            }
+                        }
+                        // On-demand board server wake check (head-check first + backoff).
+                        if let Some(secret) = board_secret {
+                            let allow_dev = crate::wake::allow_dev_urls();
+                            let active = {
+                                let a = ask_au.borrow();
+                                crate::wake::resolve_active_server(
+                                    a.locked(),
+                                    a.trust(),
+                                    wake_server_hint.as_ref(),
+                                    allow_dev,
+                                )
+                            };
+                            if let Some(active) = active {
+                                let (server_connected, no_neighbors) = {
+                                    let ms_ref = ms.borrow();
+                                    let nbrs = ms_ref.neighbors();
+                                    (nbrs.iter().any(|n| *n == active.endpoint_id), nbrs.is_empty())
+                                };
+                                if server_connected {
+                                    missing_peer_due_ms = None;
+                                    invite_wake_pending = false;
+                                } else if no_neighbors && missing_peer_due_ms.is_none() {
+                                    missing_peer_due_ms = Some(now.saturating_add(MISSING_PEER_WAKE_DELAY_MS));
+                                }
+                                let due_reason = if invite_wake_pending {
+                                    Some(crate::wake::WakeReason::Invite)
+                                } else if edit_wake_due_ms.is_some_and(|t| now >= t) {
+                                    Some(crate::wake::WakeReason::Edit)
+                                } else if missing_peer_due_ms.is_some_and(|t| now >= t) {
+                                    Some(crate::wake::WakeReason::Catchup)
+                                } else {
+                                    None
+                                };
+                                if let Some(reason) = due_reason {
+                                    if !wake_in_flight && !server_connected && navigator_online() && wake_backoff.can_wake(now) {
+                                        invite_wake_pending = false;
+                                        edit_wake_due_ms = None;
+                                        missing_peer_due_ms = None;
+                                        wake_in_flight = true;
+                                        let (snapshot, device_key) = {
+                                            let a = ask_au.borrow();
+                                            let s = sy.borrow();
+                                            let input = s.head_state_input();
+                                            let snap = crate::wake::HeadCheckSnapshot::capture(
+                                                secret,
+                                                a.mode(),
+                                                a.trust(),
+                                                Some(a.epochs()),
+                                                &input,
+                                                a.is_pending_member(),
+                                            );
+                                            let dk = riftpipe_core::security::identity::DeviceKey::from_seed(&a.identity().seed());
+                                            (snap, dk)
+                                        };
+                                        let peer_addr = wake_node.addr();
+                                        let done_tx = wake_done_tx.clone();
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            let head = crate::wake::check_head_snapshot(&active, &snapshot, allow_dev).await;
+                                            let result = match head {
+                                                crate::wake::HeadCheck::UpToDate { updated_ms } => {
+                                                    BrowserWakeResult::UpToDate { updated_ms }
+                                                }
+                                                crate::wake::HeadCheck::PendingNoChange => {
+                                                    BrowserWakeResult::PendingNoChange
+                                                }
+                                                _ => {
+                                                    let dk_opt = if active.trusted { Some(&device_key) } else { None };
+                                                    BrowserWakeResult::Woke(
+                                                        crate::wake::send_wake(
+                                                            &active,
+                                                            &secret,
+                                                            dk_opt,
+                                                            &peer_addr,
+                                                            reason,
+                                                            allow_dev,
+                                                        )
+                                                        .await,
+                                                    )
+                                                }
+                                            };
+                                            let _ = done_tx.unbounded_send(result);
+                                        });
+                                    }
+                                }
                             }
                         }
                         continue;
@@ -905,6 +1077,10 @@ impl GossipTreeSync {
             _node: node,
             _stop: stop_tx,
             resync_tx,
+            board_secret,
+            server_hint,
+            last_server_sync_ms,
+            wake_trigger_tx,
             _online,
             _offline,
         }
