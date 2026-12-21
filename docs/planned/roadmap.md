@@ -969,6 +969,15 @@ over riftpipe's wasm file API). What remains:
     and `.riftpipe-host.v2`; genesis claims (`TrustEntry::BoundGenesis`) require the creator or a
     `ClaimDelegation` (`d1.` / `MeshMsg::ClaimDelegation`), with `delegate-claim`, `claim --force`,
     `acceptClaimDelegation`, and `authState().canClaim`. Legacy v1 boards stay v7-compatible.
+26. **On-demand board server** — *done* (`PROTOCOL_VERSION` 9, `docs/server.md`).
+    Scale-to-zero sync relay (`riftpipe server`) enrolled as a revocable `Role::Member`
+    (`TrustEntry::Server`, `ServerHint` in `t2.` tickets), storing `RPB1` AEAD-encrypted
+    bundles (`src/server/`) and serving 161-byte two-layer epoch-keyed head objects
+    (`core::sync::head`) so converged peers skip waking the pod. Includes SSRF guards
+    (`validate_server_url`, `peer_addr` IP stripping, `ALLOWED_RELAYS`), persisted `429`
+    cooldowns, `InboxOverflow` propagation, CLI `riftpipe server add|status|remove`,
+    browser head-check/wake client (`web/src/wake.rs`), K8s/KEDA manifests, and hermetic
+    E2E + cluster soak coverage (`cli/tests/server_e2e.rs`, `deploy/k8s/soak.sh`).
 
 ## Deliberately NOT doing
 

@@ -41,6 +41,10 @@ via `npm run diagrams` — edit the model, not the images.
   `t2.` ticket (`BoardSecret::CreatorBound`) whose `v2` KDFs bind the creator's
   `DeviceId` into the topic and keys. Only the creator's `BoundGenesis` — or a
   targeted `ClaimDelegation` (`d1.` token / `delegate-claim`) — can claim it.
+- **Optional on-demand board server** (`PROTOCOL_VERSION` 9, `docs/server.md`): a
+  scale-to-zero sync relay enrolled as a normal, revocable `Role::Member`
+  (`TrustEntry::Server`). Peers check a 161-byte epoch-keyed head object before
+  waking it, and stored bundles are AEAD-encrypted at rest (`RPB1`).
 
 If a board is sensitive, treat the URL like a password. In Editor mode,
 anyone you share it with can read and write the board.
@@ -617,6 +621,66 @@ the creating device's `DeviceId` into the board secret and `v2` KDFs:
 - **Lost-creator recovery:** If the creator's `.device` key is lost before the
   board is claimed (and no valid `ClaimDelegation` was issued), the board cannot
   be claimed in place — copy the files to a fresh board.
+
+## On-demand board server (`PROTOCOL_VERSION` 9)
+
+An optional scale-to-zero board server (`riftpipe server`, `docs/server.md`)
+keeps boards catch-up-ready when all peers are offline without introducing a
+new privileged role:
+
+- **Revocable `Role::Member`:** Enrolling a server adds a normal device key
+  (`TrustEntry::Server`) with `Role::Member` (never Admin). Removing the server
+  revokes its device and rotates the Restricted epoch so it cannot decrypt
+  subsequent Restricted content.
+- **`RPB1` at-rest encryption:** Persisted board bundles (`bundles/<topic>.rpb`)
+  and metadata (`meta/<topic>.rpm`) are AEAD-encrypted (XChaCha20-Poly1305) under
+  `SERVER_STORAGE_KEY` with object-name-bound AAD (`RPB1 || object_name`). Each
+  bundle carries a monotonic `bundle_gen` inside the encrypted `BoardBundleV1`
+  payload, checked against `meta/<topic>.rpm`'s `min_bundle_gen`; loading an
+  older bundle fails closed (`BundleError::Rollback`).
+- **Two-layer epoch-keyed 161-byte head object:** `GET /heads/<head_id>` serves
+  a fixed-size 161-byte object (`Cache-Control: no-store`, `CORS: *`) so peers
+  can detect whether they are already converged without waking the pod.
+  - The outer layer (`HeadOuter`) is sealed under the board-secret-derived
+    `head_key` and exposes `auth_digest` and `epoch_id` to link-holders.
+  - On Restricted boards, the inner `state_box` (`updated_ms`, `state_digest`)
+    is sealed under the active epoch key; a revoked member can still open
+    `HeadOuter` to learn the board moved on, but `open_head_state` returns
+    `None` so `updated_ms` and `state_digest` remain confidential.
+  - *Residual metadata risk:* anyone who knows `head_id` and polls the public
+    head URL can observe HTTP `ETag` or ciphertext byte changes (indicating
+    that a write or rotation occurred), even without being able to decrypt the
+    inner state.
+- **SSRF defenses:** Clients validate server URLs with `validate_server_url`
+  (HTTPS required unless `ALLOW_DEV_URLS=1`; loopback, private, link-local,
+  and metadata IP ranges rejected) and enforce a DNS-rebinding guard at connect
+  time. On `POST /wake`, the server strips all `ip_addrs` from caller-supplied
+  `peer_addr` hints and accepts only relay URLs matching `ALLOWED_RELAYS`.
+- **Pre-seed link refusal & `AuthComplete` holdback:** Until an enrolled board
+  has completed its initial seed sync from an authoritative Admin
+  (`seed_device_id`), the server refuses `"link"`-scoped wakes with `401` and
+  holds back `AuthComplete` so peers never treat an unseeded server as
+  authoritative for trust state.
+- **Request inbox cap & `InboxOverflow` propagation:** Pending join requests
+  stored for an offline Admin are capped at `REQUEST_INBOX_CAP` (64). Exceeding
+  the cap persists `inbox_overflow = true` in the encrypted bundle
+  (`bundles/<topic>.rpb` / `BoardBundleV1`) and delivers a signed
+  `MeshMsg::InboxOverflow` to the returning Admin, setting
+  `inboxOverflow: true` in `auth_state_json()` so safety-code approval warns
+  that requests were dropped.
+- **Max-1-pod cost bound & wake throttling:** Deployments cap scale-out at one
+  replica (`maxReplicas: 1` in KEDA HTTP). Per-board wake cooldowns (including
+  a stricter private-board link-holder throttle, default 1 per 5 min) and
+  `no_peer` cooldown timestamps are persisted in metadata and enforced with
+  `429 Retry-After` before flushing `200 OK` or loading bundles, even across
+  scale-to-zero restarts.
+- **Whole-bucket storage-rollback trust boundary:** Checking `bundle_gen`
+  against `meta.min_bundle_gen` detects single-object bundle rollback, but an
+  attacker with write access to the backing object store who rolls back both
+  `bundles/<topic>.rpb` and `meta/<topic>.rpm` together (whole-bucket
+  rollback) cannot be caught by the stateless server alone. Preventing
+  whole-bucket rollback requires storage-layer controls (IAM append-only
+  policies or S3 Object Lock) outside Rust.
 
 ## Still open
 

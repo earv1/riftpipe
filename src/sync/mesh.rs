@@ -933,6 +933,15 @@ pub struct RunOpts {
     /// True when joining from a fresh `t2.` share link carrying a `ServerHint` (triggers an
     /// immediate `0 s` head-check + `WakeReason::Invite` wake if needed).
     pub fresh_invite: bool,
+    /// Override `ALLOW_DEV_URLS` / `RIFTPIPE_ALLOW_DEV_SERVER_URLS` for loopback/dev board-server
+    /// wake and head checks (`None` falls back to the environment variables).
+    pub allow_dev_urls: Option<bool>,
+    /// Override the edit-debounce delay (seconds) before waking a board server
+    /// (`None` falls back to `RIFTPIPE_WAKE_EDIT_SECS`, default `10`).
+    pub wake_edit_secs: Option<u64>,
+    /// Override the no-peer missing-state delay (seconds) before waking a board server
+    /// (`None` falls back to `RIFTPIPE_WAKE_MISSING_SECS`, default `5`).
+    pub wake_missing_secs: Option<u64>,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1047,6 +1056,19 @@ impl RunOpts {
     /// Mark this session as a fresh `t2.` invite link join (immediate `0 s` head-check / wake).
     pub fn with_fresh_invite(mut self, fresh: bool) -> Self {
         self.fresh_invite = fresh;
+        self
+    }
+
+    /// Override whether loopback/dev HTTP board-server URLs are permitted for this session.
+    pub fn with_allow_dev_urls(mut self, allow: bool) -> Self {
+        self.allow_dev_urls = Some(allow);
+        self
+    }
+
+    /// Override the board-server wake debounce timers (edit and missing-peer, in seconds).
+    pub fn with_wake_delays(mut self, edit_secs: u64, missing_secs: u64) -> Self {
+        self.wake_edit_secs = Some(edit_secs);
+        self.wake_missing_secs = Some(missing_secs);
         self
     }
 }
@@ -1445,7 +1467,24 @@ pub async fn run(
     rx: &mut UnboundedReceiver<PathBuf>,
     poll: bool,
 ) -> Result<()> {
-    run_inner(conn, dir, peer, Some(rx), poll, None, None, None, None, None, None, false).await
+    run_inner(
+        conn,
+        dir,
+        peer,
+        Some(rx),
+        poll,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Drive an already-joined [`MeshConn`] over `dir` using [`RunOpts`] (outbound [`SyncMode`],
@@ -1470,6 +1509,9 @@ pub async fn run_with(
         opts.wal_evict_rx.as_mut(),
         opts.server_hint,
         opts.fresh_invite,
+        opts.allow_dev_urls,
+        opts.wake_edit_secs,
+        opts.wake_missing_secs,
     )
     .await
 }
@@ -1583,6 +1625,9 @@ async fn run_inner(
     mut wal_evict_rx: Option<&mut UnboundedReceiver<String>>,
     server_hint: Option<riftpipe_core::security::ticket::ServerHint>,
     fresh_invite: bool,
+    allow_dev_urls: Option<bool>,
+    wake_edit_secs: Option<u64>,
+    wake_missing_secs: Option<u64>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1622,9 +1667,12 @@ async fn run_inner(
         poll = false;
     }
     #[cfg(feature = "server")]
-    let wake_allow_dev = crate::sync::wake_client::allow_dev_urls_from_env();
+    let wake_allow_dev = allow_dev_urls
+        .unwrap_or_else(crate::sync::wake_client::allow_dev_urls_from_env);
     #[cfg(feature = "server")]
     peer.set_allow_dev_urls(wake_allow_dev);
+    #[cfg(not(feature = "server"))]
+    let _ = (allow_dev_urls, wake_edit_secs, wake_missing_secs);
     peer.recover_auth(dir)?;
     let my_id_bytes = *my_id.as_bytes();
 
@@ -1819,14 +1867,18 @@ async fn run_inner(
         mut wake_rx,
         mut wake_tick,
     ) = {
-        let edit_secs = std::env::var("RIFTPIPE_WAKE_EDIT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10);
-        let missing_secs = std::env::var("RIFTPIPE_WAKE_MISSING_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(5);
+        let edit_secs = wake_edit_secs.unwrap_or_else(|| {
+            std::env::var("RIFTPIPE_WAKE_EDIT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(10)
+        });
+        let missing_secs = wake_missing_secs.unwrap_or_else(|| {
+            std::env::var("RIFTPIPE_WAKE_MISSING_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(5)
+        });
         let edit_ms = edit_secs.saturating_mul(1_000);
         let missing_ms = missing_secs.saturating_mul(1_000);
         let invite_due = fresh_invite && server_hint.is_some();
