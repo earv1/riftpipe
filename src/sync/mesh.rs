@@ -61,7 +61,11 @@ use url::Url;
 
 use riftpipe_core::sync::antientropy::AE_TICK_MS;
 use riftpipe_core::security::crypto::{BoardSecret, MeshCipher};
-use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation};
+use riftpipe_core::security::epoch::AccessMode;
+use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation, DeviceKey};
+use riftpipe_core::sync::blob::{
+    BlobHash, BlobManifest, BLOB_ALPN, LARGE_FILE_TRANSPORT_VERSION,
+};
 use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::sync::pacer::PACE_TICK_MS;
 use riftpipe_core::network::reconnect::{PeerBook, REJOIN_LONELY_HOST_MAX_MS};
@@ -74,6 +78,10 @@ use riftpipe_core::sync::telemetry::{
 pub use riftpipe_core::sync::{
     CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
     PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
+};
+pub use crate::sync::blob_transport::{
+    BlobFetchAuth, BlobFetchError, BlobRouter, BlobTransferCounters, BlobTransferStats,
+    BoardAuthSnapshot, BoardBlobContext, FetchSummary, MAX_CONCURRENT_BLOB_FETCHES,
 };
 pub use crate::sync::checkpoint::{read_checkpoint, write_checkpoint};
 pub use crate::sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
@@ -732,6 +740,8 @@ pub struct MeshConn {
     relay_only: bool,
     /// The allowlisted relay origins `relay_only` is constrained to (ignored otherwise).
     allowed_relays: Vec<Url>,
+    /// Shared or per-connection `BLOB_ALPN` protocol router.
+    blob_router: BlobRouter,
 }
 
 /// Inputs to [`MeshConn::join_with`].
@@ -817,8 +827,10 @@ impl MeshConn {
         // chunked (`core::sync::encode_mesh_frames`) so no peer — however old —
         // ever receives an over-limit frame.
         let gossip = Gossip::builder().spawn(endpoint.clone());
+        let blob_router = BlobRouter::new(endpoint.id());
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(BLOB_ALPN, blob_router.clone())
             .spawn();
         let topic = gossip
             .subscribe(topic_of(&board), vec![])
@@ -854,6 +866,7 @@ impl MeshConn {
             lookup,
             relay_only,
             allowed_relays,
+            blob_router,
         })
     }
 
@@ -867,6 +880,7 @@ impl MeshConn {
         let lookup = node.lookup().clone();
         let endpoint = node.endpoint().clone();
         let gossip = node.gossip().clone();
+        let blob_router = node.blob_router().clone();
         let my_id = endpoint.id();
 
         let mut boot = Vec::new();
@@ -930,6 +944,7 @@ impl MeshConn {
             lookup,
             relay_only,
             allowed_relays,
+            blob_router,
         })
     }
 
@@ -965,6 +980,11 @@ impl MeshConn {
     /// The underlying endpoint (for `online()` / address sharing in tests).
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    /// The [`BlobRouter`] serving `BLOB_ALPN` streams for this connection (shared on [`MeshNode`]).
+    pub fn blob_router(&self) -> &BlobRouter {
+        &self.blob_router
     }
 
     /// Test hook (simulated loss): while the flag is set, `run` discards every
@@ -1037,6 +1057,9 @@ pub struct RunOpts {
     /// Optional symmetric [`riftpipe_core::sync::PathFilter`] applied to local scanning,
     /// outbound changes, and inbound messages.
     pub path_filter: Option<riftpipe_core::sync::PathFilter>,
+    /// Optional override for the large-file blob threshold (bytes).
+    /// `None` uses [`riftpipe_core::sync::blob::DEFAULT_LARGE_FILE_THRESHOLD`].
+    pub large_file_threshold: Option<u64>,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1193,6 +1216,12 @@ impl RunOpts {
     /// [`TreePeer`] before initial tree seeding.
     pub fn with_path_filter(mut self, filter: riftpipe_core::sync::PathFilter) -> Self {
         self.path_filter = Some(filter);
+        self
+    }
+
+    /// Override the large-file blob threshold (bytes) on this session's [`TreePeer`].
+    pub fn with_large_file_threshold(mut self, bytes: u64) -> Self {
+        self.large_file_threshold = Some(bytes);
         self
     }
 }
@@ -1636,6 +1665,7 @@ pub async fn run(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1669,8 +1699,187 @@ pub async fn run_with(
         opts.shutdown_watch,
         opts.grant_rx.as_mut(),
         opts.path_filter,
+        opts.large_file_threshold,
     )
     .await
+}
+
+fn safe_content_path(dir: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\0') {
+        return None;
+    }
+    let mut out = dir.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(c) => out.push(c),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn build_board_auth_snapshot(
+    board: BoardSecret,
+    binding: BoardBinding,
+    peer: &TreePeer,
+    dir: &Path,
+) -> BoardAuthSnapshot {
+    let latest_slot = peer.epochs().and_then(|e| e.latest_known());
+    let is_restricted = peer.mode() == AccessMode::Restricted || latest_slot.is_some();
+    let authorized_devices = peer
+        .trust_log()
+        .devices()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let active_epoch_gen = latest_slot.map(|(seq, _)| seq);
+    let active_epoch_key = latest_slot
+        .and_then(|(_, eid)| peer.epochs().and_then(|e| e.epoch_key(eid).copied()));
+    let mut active_blobs = std::collections::HashMap::new();
+    for (rel, (_ver, manifest)) in peer.active_blob_manifests() {
+        if let Some(full) = safe_content_path(dir, rel) {
+            active_blobs.insert(manifest.file_hash, (full, manifest.clone()));
+        }
+    }
+    BoardAuthSnapshot {
+        board_secret: board,
+        board_binding: binding,
+        cipher: board.mesh_cipher(),
+        is_restricted,
+        authorized_devices,
+        active_epoch_gen,
+        active_epoch_key,
+        active_blobs,
+    }
+}
+
+fn build_blob_fetch_auth(
+    board: BoardSecret,
+    binding: BoardBinding,
+    peer: &TreePeer,
+) -> Option<BlobFetchAuth> {
+    let latest_slot = peer.epochs().and_then(|e| e.latest_known());
+    let is_restricted = peer.mode() == AccessMode::Restricted || latest_slot.is_some();
+    if is_restricted {
+        let device_key = peer.device_key().map(|k| DeviceKey::from_seed(&k.seed()))?;
+        let (active_epoch_gen, active_epoch_id) = latest_slot?;
+        let active_epoch_key = peer
+            .epochs()
+            .and_then(|e| e.epoch_key(active_epoch_id).copied())?;
+        Some(BlobFetchAuth {
+            board_secret: board,
+            board_binding: binding,
+            cipher: board.mesh_cipher(),
+            is_restricted: true,
+            device_key: Some(device_key),
+            active_epoch_gen: Some(active_epoch_gen),
+            active_epoch_key: Some(active_epoch_key),
+        })
+    } else {
+        Some(BlobFetchAuth {
+            board_secret: board,
+            board_binding: binding,
+            cipher: board.mesh_cipher(),
+            is_restricted: false,
+            device_key: None,
+            active_epoch_gen: None,
+            active_epoch_key: None,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_spawn_blob_fetches(
+    peer: &mut TreePeer,
+    endpoint: &Endpoint,
+    board: BoardSecret,
+    binding: BoardBinding,
+    dir: &Path,
+    state_dir: &Path,
+    receiver: &GossipReceiver,
+    blob_capable_peers: &HashSet<EndpointId>,
+    in_flight_blobs: &mut HashSet<BlobHash>,
+    blob_done_tx: &tokio::sync::mpsc::UnboundedSender<(
+        String,
+        u64,
+        BlobManifest,
+        std::result::Result<FetchSummary, BlobFetchError>,
+    )>,
+    counters: &Arc<BlobTransferCounters>,
+) {
+    let _ = peer.drain_new_blob_requests();
+    if peer.pending_blob_count() == 0 || in_flight_blobs.len() >= MAX_CONCURRENT_BLOB_FETCHES {
+        return;
+    }
+    let neighbors: Vec<EndpointId> = receiver.neighbors().collect();
+    if neighbors.is_empty() && blob_capable_peers.is_empty() {
+        return;
+    }
+    let mut candidates: Vec<EndpointId> = Vec::new();
+    for pid in &neighbors {
+        if blob_capable_peers.contains(pid) && !candidates.contains(pid) {
+            candidates.push(*pid);
+        }
+    }
+    for pid in blob_capable_peers {
+        if !candidates.contains(pid) {
+            candidates.push(*pid);
+        }
+    }
+    for pid in &neighbors {
+        if !candidates.contains(pid) {
+            candidates.push(*pid);
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let Some(auth) = build_blob_fetch_auth(board, binding, peer) else {
+        return;
+    };
+    let local_blobs: Vec<(PathBuf, BlobManifest)> = peer
+        .active_blob_manifests()
+        .iter()
+        .filter_map(|(rel, (_ver, m))| safe_content_path(dir, rel).map(|p| (p, m.clone())))
+        .collect();
+    let pending: Vec<(String, u64, BlobManifest)> = peer
+        .pending_blobs()
+        .iter()
+        .map(|(rel, (ver, m))| (rel.clone(), *ver, m.clone()))
+        .collect();
+    for (rel, version, manifest) in pending {
+        if in_flight_blobs.len() >= MAX_CONCURRENT_BLOB_FETCHES {
+            break;
+        }
+        if in_flight_blobs.contains(&manifest.file_hash) {
+            continue;
+        }
+        let Some(target_path) = safe_content_path(dir, &rel) else {
+            continue;
+        };
+        in_flight_blobs.insert(manifest.file_hash);
+        let endpoint = endpoint.clone();
+        let candidates = candidates.clone();
+        let auth = auth.clone_auth();
+        let state_dir = state_dir.to_path_buf();
+        let local_blobs = local_blobs.clone();
+        let tx = blob_done_tx.clone();
+        let counters = Arc::clone(counters);
+        tokio::spawn(async move {
+            let res = crate::sync::blob_transport::fetch_blob(
+                &endpoint,
+                &candidates,
+                &auth,
+                &state_dir,
+                &target_path,
+                &manifest,
+                &local_blobs,
+                Some(&counters),
+            )
+            .await;
+            let _ = tx.send((rel, version, manifest, res));
+        });
+    }
 }
 
 fn publish_confirm(
@@ -1789,6 +1998,7 @@ async fn run_inner(
     shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
     mut grant_rx: Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
     path_filter: Option<riftpipe_core::sync::PathFilter>,
+    large_file_threshold: Option<u64>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1810,6 +2020,7 @@ async fn run_inner(
         lookup,
         relay_only,
         allowed_relays,
+        blob_router,
     } = conn;
     let cipher = Arc::new(cipher);
     let out = Out::new();
@@ -1839,6 +2050,9 @@ async fn run_inner(
     }
     if let Some(filter) = path_filter {
         peer.set_path_filter(filter);
+    }
+    if let Some(threshold) = large_file_threshold {
+        peer.set_large_file_threshold(threshold);
     }
     let strict_sink = !peer.sync_mode().has_outbound();
     if strict_sink {
@@ -1904,6 +2118,36 @@ async fn run_inner(
     // `startup` may have minted the key or restored this device's trust.
     sync.set_blocked(peer.write_block());
     sync.save();
+
+    // Register this board's live auth + active-blob context on the `BLOB_ALPN` router.
+    let board_blob_ctx = Arc::new(BoardBlobContext::new(build_board_auth_snapshot(
+        board,
+        binding,
+        peer,
+        dir,
+    )));
+    blob_router.register_board(binding.topic, Arc::clone(&board_blob_ctx));
+    struct BlobBoardGuard {
+        router: BlobRouter,
+        topic: [u8; 32],
+    }
+    impl Drop for BlobBoardGuard {
+        fn drop(&mut self) {
+            self.router.unregister_board(&self.topic);
+        }
+    }
+    let _blob_board_guard = BlobBoardGuard {
+        router: blob_router.clone(),
+        topic: binding.topic,
+    };
+    let mut blob_capable_peers: HashSet<EndpointId> = HashSet::new();
+    let mut in_flight_blobs: HashSet<BlobHash> = HashSet::new();
+    let (blob_done_tx, mut blob_done_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        String,
+        u64,
+        BlobManifest,
+        std::result::Result<FetchSummary, BlobFetchError>,
+    )>();
 
     // Sans-I/O gossip session state machine: owns Rejoin, PeerBook, AntiEntropy,
     // MeshAssembler, VersionMonitor, AuthCompleteAnswers, and routing/neighbor sets.
@@ -2143,6 +2387,7 @@ async fn run_inner(
                     }
                 }
                 if peer.generation() != gen_before {
+                    board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                     publish_confirm(&confirm_tx, peer);
                     #[cfg(feature = "server")]
                     {
@@ -2187,6 +2432,7 @@ async fn run_inner(
                     }
                 }
                 if peer.generation() != gen_before {
+                    board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                     publish_confirm(&confirm_tx, peer);
                     #[cfg(feature = "server")]
                     {
@@ -2206,6 +2452,7 @@ async fn run_inner(
                     }
                 }
                 if peer.generation() != gen_before {
+                    board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                     publish_confirm(&confirm_tx, peer);
                     #[cfg(feature = "server")]
                     {
@@ -2251,6 +2498,7 @@ async fn run_inner(
                     }
                 }
                 peer.save_auth(dir);
+                board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                 sync_state(peer, state_dir, &mut last_state);
                 sync.set_blocked(peer.write_block());
                 sync.save();
@@ -2313,6 +2561,7 @@ async fn run_inner(
                 }
                 // Retry a failed auth.state save (cheap no-op when nothing changed).
                 peer.save_auth(dir);
+                board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                 sync_state(peer, state_dir, &mut last_state);
                 sync.set_blocked(peer.write_block());
                 sync.save();
@@ -2347,6 +2596,51 @@ async fn run_inner(
                         _ => {}
                     }
                 }
+                maybe_spawn_blob_fetches(
+                    peer,
+                    &endpoint,
+                    board,
+                    binding,
+                    dir,
+                    state_dir,
+                    &receiver,
+                    &blob_capable_peers,
+                    &mut in_flight_blobs,
+                    &blob_done_tx,
+                    blob_router.counters(),
+                );
+            }
+            // Background `BLOB_ALPN` download completion: verify, materialize, and advertise Hello.
+            Some((rel, version, manifest, fetch_res)) = blob_done_rx.recv() => {
+                in_flight_blobs.remove(&manifest.file_hash);
+                match fetch_res {
+                    Ok(_summary) => {
+                        if peer.complete_blob_materialization(dir, &rel, version, manifest) {
+                            board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
+                            publish_confirm(&confirm_tx, peer);
+                            if let Some(hello) = peer.sign_local(peer.hello()) {
+                                session.record_hello_sent();
+                                out.push(Scope::Swarm, None, &hello);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[mesh/blob] fetch failed for {rel}: {e}");
+                    }
+                }
+                maybe_spawn_blob_fetches(
+                    peer,
+                    &endpoint,
+                    board,
+                    binding,
+                    dir,
+                    state_dir,
+                    &receiver,
+                    &blob_capable_peers,
+                    &mut in_flight_blobs,
+                    &blob_done_tx,
+                    blob_router.counters(),
+                );
             }
             // Board-server wake completion: update backoff and persisted `last_server_sync_ms`.
             res = recv_wake_result(&mut wake_rx), if cfg!(feature = "server") && wake_rx.is_some() => {
@@ -2602,6 +2896,32 @@ async fn run_inner(
                                     }
                                 }
                                 MeshEffect::DeliverMessage { from, direct, msg, .. } => {
+                                    if let MeshMsg::Capabilities {
+                                        id,
+                                        large_file_transport,
+                                        ..
+                                    } = msg
+                                    {
+                                        if large_file_transport >= 1 {
+                                            if let Ok(eid) = EndpointId::from_bytes(&id) {
+                                                blob_capable_peers.insert(eid);
+                                            }
+                                            maybe_spawn_blob_fetches(
+                                                peer,
+                                                &endpoint,
+                                                board,
+                                                binding,
+                                                dir,
+                                                state_dir,
+                                                &receiver,
+                                                &blob_capable_peers,
+                                                &mut in_flight_blobs,
+                                                &blob_done_tx,
+                                                blob_router.counters(),
+                                            );
+                                        }
+                                        continue;
+                                    }
                                     let auth_msg = matches!(
                                         msg,
                                         MeshMsg::Trust(_)
@@ -2681,6 +3001,26 @@ async fn run_inner(
                                     for (key, r) in ob.keyed_swarm() {
                                         out.push(Scope::Swarm, key, &r);
                                     }
+                                    if auth_msg || peer.generation() != gen_before {
+                                        board_blob_ctx.update(build_board_auth_snapshot(
+                                            board, binding, peer, dir,
+                                        ));
+                                    }
+                                    if peer.pending_blob_count() > 0 {
+                                        maybe_spawn_blob_fetches(
+                                            peer,
+                                            &endpoint,
+                                            board,
+                                            binding,
+                                            dir,
+                                            state_dir,
+                                            &receiver,
+                                            &blob_capable_peers,
+                                            &mut in_flight_blobs,
+                                            &blob_done_tx,
+                                            blob_router.counters(),
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }
@@ -2705,6 +3045,14 @@ async fn run_inner(
                                         }
                                         out.push(scope, key, &m);
                                     }
+                                    out.push(
+                                        Scope::Neighbors,
+                                        None,
+                                        &MeshMsg::Capabilities {
+                                            id: my_id_bytes,
+                                            large_file_transport: LARGE_FILE_TRANSPORT_VERSION,
+                                        },
+                                    );
                                     if peer.founder().is_some() {
                                         active_delegation = None;
                                     } else if bootstrap.is_none() {

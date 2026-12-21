@@ -33,6 +33,14 @@ pub use riftpipe_core::sync::{
 };
 
 #[cfg(feature = "tree")]
+pub mod blob_store;
+#[cfg(feature = "mesh")]
+pub mod blob_transport;
+#[cfg(feature = "mesh")]
+pub use blob_transport::{
+    BlobRouter, BlobTransferCounters, BlobTransferStats, BoardAuthSnapshot, BoardBlobContext,
+};
+#[cfg(feature = "tree")]
 pub mod checkpoint;
 #[cfg(feature = "tree")]
 pub mod control;
