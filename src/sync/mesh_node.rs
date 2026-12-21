@@ -16,11 +16,13 @@ use url::Url;
 
 use riftpipe_core::network::reconnect::PeerBook;
 use riftpipe_core::security::crypto::BoardSecret;
+use riftpipe_core::sync::blob::BLOB_ALPN;
 
 use crate::net::mesh_address_lookup::MeshAddressLookup;
 use crate::net::rendezvous::{self, DiscoveryConfig};
 use crate::net::transport::IrohNet;
 use crate::net::{anyerr, Result};
+use crate::sync::blob_transport::BlobRouter;
 use crate::sync::mesh::{encode_ticket, load_peer_book, HostFile, HostSession, MeshConn};
 
 /// Configuration for binding a shared [`MeshNode`].
@@ -74,6 +76,7 @@ pub struct MeshNode {
 struct MeshNodeInner {
     endpoint: Endpoint,
     gossip: Gossip,
+    blob_router: BlobRouter,
     router: tokio::sync::Mutex<Option<Router>>,
     lookup: MeshAddressLookup,
     discovery: DiscoveryConfig,
@@ -115,13 +118,16 @@ impl MeshNode {
             let _ = tokio::time::timeout(cfg.online_timeout, endpoint.online()).await;
         }
         let gossip = Gossip::builder().spawn(endpoint.clone());
+        let blob_router = BlobRouter::new(endpoint.id());
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(BLOB_ALPN, blob_router.clone())
             .spawn();
         Ok(Self {
             inner: Arc::new(MeshNodeInner {
                 endpoint,
                 gossip,
+                blob_router,
                 router: tokio::sync::Mutex::new(Some(router)),
                 lookup,
                 discovery: cfg.discovery,
@@ -144,6 +150,11 @@ impl MeshNode {
     /// The shared `iroh_gossip::Gossip` instance.
     pub fn gossip(&self) -> &Gossip {
         &self.inner.gossip
+    }
+
+    /// The shared [`BlobRouter`] handling `BLOB_ALPN` streams for all boards on this node.
+    pub fn blob_router(&self) -> &BlobRouter {
+        &self.inner.blob_router
     }
 
     /// The shared in-memory [`MeshAddressLookup`] used to seed peer addresses.

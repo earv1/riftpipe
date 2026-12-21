@@ -137,6 +137,9 @@ fn estimate_sync_msg_bytes(msg: &SyncMsg) -> usize {
         }
         SyncMsg::StateDigest { .. } => 48,
         SyncMsg::ResyncRequest => 16,
+        SyncMsg::BlobManifest { path, manifest, .. } => {
+            80 + path.len() + manifest.chunk_hashes.len() * 32
+        }
     }
 }
 

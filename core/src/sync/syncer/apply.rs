@@ -248,15 +248,20 @@ impl Syncer {
                     // (rows merge per field, over `Record` only).
                     return (None, Vec::new());
                 }
-                let entry = self.lww.entry(path.clone()).or_insert((0, Vec::new()));
-                if version > entry.0 {
-                    entry.0 = version;
-                    entry.1 = bytes.clone();
+                let cur_ver = self.lww_version_of(&path).unwrap_or(0);
+                if version > cur_ver {
+                    self.blob_manifests.remove(&path);
+                    self.pending_blobs.remove(&path);
+                    self.lww.insert(path.clone(), (version, bytes.clone()));
                     self.generation += 1;
                     (Some((path, bytes)), Vec::new())
                 } else {
                     (None, Vec::new())
                 }
+            }
+            SyncMsg::BlobManifest { path, version, manifest } => {
+                self.register_inbound_blob_manifest(path, version, manifest);
+                (None, Vec::new())
             }
             SyncMsg::Record { path, fields } => {
                 if !is_record_path(&path) {
@@ -673,6 +678,9 @@ impl Syncer {
             }
             SyncMsg::Lww { path, version, bytes } if self.tombs.contains_key(&path) && !is_record_path(&path) => {
                 self.lww_for_tomb(path, version, bytes)
+            }
+            SyncMsg::BlobManifest { path, version, manifest } if self.tombs.contains_key(&path) => {
+                self.blob_manifest_for_tomb(path, version, manifest)
             }
             SyncMsg::Record { path, fields } if self.tombs.contains_key(&path) => self.record_for_tomb(path, fields),
             SyncMsg::Resync { path } if self.tombs.contains_key(&path) => return self.reassert(&path),

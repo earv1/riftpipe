@@ -30,7 +30,7 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -38,8 +38,8 @@ use riftpipe_core::security::auth_session::{AuthConfig, AuthSession};
 use riftpipe_core::security::identity::DeviceId;
 use riftpipe_core::sync::recovery::RebirthCounter;
 use riftpipe_core::sync::{
-    HelloCmp, MeshMsg, PathFilter, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, SyncMsg,
-    Syncer,
+    BlobHash, BlobManifest, HelloCmp, MeshMsg, PathFilter, SyncConfirmSnapshot, SyncConfirmTracker,
+    SyncMode, SyncMsg, Syncer,
 };
 
 use crate::sync::recovery::TextRecovery;
@@ -434,6 +434,65 @@ impl TreePeer {
     /// Current [`PathFilter`].
     pub fn path_filter(&self) -> &PathFilter {
         &self.path_filter
+    }
+
+    /// Byte threshold above which local LWW files switch to `BlobManifest` + `BLOB_ALPN`.
+    pub fn large_file_threshold(&self) -> u64 {
+        self.syncer.large_file_threshold()
+    }
+
+    /// Override the large-file threshold (useful in tests or custom deployments).
+    pub fn set_large_file_threshold(&mut self, bytes: u64) {
+        self.syncer.set_large_file_threshold(bytes);
+    }
+
+    /// Number of pending inbound blob downloads awaiting out-of-band chunk transfer.
+    pub fn pending_blob_count(&self) -> usize {
+        self.syncer.pending_blob_count()
+    }
+
+    /// Pending inbound blob manifests indexed by relative path.
+    pub fn pending_blobs(&self) -> &BTreeMap<String, (u64, BlobManifest)> {
+        self.syncer.pending_blobs()
+    }
+
+    /// Drain newly queued/updated pending blob manifests for the native fetcher.
+    pub fn drain_new_blob_requests(&mut self) -> Vec<(String, u64, BlobManifest)> {
+        self.syncer.drain_new_blob_requests()
+    }
+
+    /// All currently active materialized large-file manifests indexed by relative path.
+    pub fn active_blob_manifests(&self) -> &BTreeMap<String, (u64, BlobManifest)> {
+        self.syncer.blob_manifests()
+    }
+
+    /// Whether `(rel, version, file_hash)` is still the active pending blob download
+    /// (not superseded by a newer manifest, LWW write, or tombstone).
+    pub fn is_blob_pending(&self, rel: &str, version: u64, file_hash: &BlobHash) -> bool {
+        self.syncer.is_blob_pending(rel, version, file_hash)
+    }
+
+    /// Finalize a pending blob AFTER its chunks + full-file BLAKE3 have been verified and
+    /// atomically renamed into place at `dir.join(rel)`.
+    pub fn complete_blob_materialization(
+        &mut self,
+        dir: &Path,
+        rel: &str,
+        version: u64,
+        manifest: BlobManifest,
+    ) -> bool {
+        if !self.syncer.complete_blob_materialization(rel, version, manifest.clone()) {
+            return false;
+        }
+        self.failed_writes.remove(rel);
+        self.failed_removes.remove(rel);
+        self.seen.insert(rel.to_string(), manifest.file_hash);
+        let meta = std::fs::metadata(dir.join(rel)).ok();
+        let valid_meta = meta.as_ref().filter(|m| m.len() == manifest.total_len);
+        self.set_seen_stat(rel, valid_meta);
+        self.save_record(dir, rel);
+        println!("SYNCED:{rel}");
+        true
     }
 
     /// Whether relative wire path `rel` is allowed by both the configured [`ContentTarget`]

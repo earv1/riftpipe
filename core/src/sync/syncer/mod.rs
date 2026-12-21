@@ -3,7 +3,7 @@ mod hello;
 mod restore;
 mod tombstone;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,8 +12,9 @@ use crate::file_types::record::{self, Fields};
 use crate::file_types::text::EgWalkerText;
 use crate::sync::recovery::{self, LateCut, PathCut};
 
+use super::blob::{BlobHash, BlobManifest, DEFAULT_LARGE_FILE_THRESHOLD};
 use super::filter::PathFilter;
-use super::paths::{deletable_path, is_record_path, is_wal_path};
+use super::paths::{deletable_path, is_image_path, is_record_path, is_text_path, is_wal_path};
 use super::tombstone::{PastTomb, Tomb};
 use super::wal_wire::WAL_MAX_FRAMES_PER_MSG;
 use super::wire::{Origin, SyncMsg, Vv};
@@ -154,6 +155,17 @@ pub struct Syncer {
     pub(in crate::sync) hello_diff_bytes_total: u64,
     /// Symmetric path filter applied to inbound messages, `Hello` diffs, and outbound adverts.
     pub(in crate::sync) path_filter: PathFilter,
+    /// Materialized local large-file manifests indexed by rel path: `(version, BlobManifest)`.
+    /// Disjoint from `lww` (small LWW files keep bytes in `lww`; large LWW files keep only their
+    /// manifest here so RAM stays O(1) per file).
+    pub(in crate::sync) blob_manifests: BTreeMap<String, (u64, BlobManifest)>,
+    /// Inbound manifests advertised by peers whose chunks are still downloading (NOT yet materialized).
+    /// Does NOT advance `lww` or `blob_manifests` until `complete_blob_materialization` runs.
+    pub(in crate::sync) pending_blobs: BTreeMap<String, (u64, BlobManifest)>,
+    /// Newly queued or updated pending blob paths waiting to be drained by the native driver.
+    pub(in crate::sync) new_pending_blobs: Vec<String>,
+    /// Byte threshold above which local LWW files switch to `BlobManifest` + `BLOB_ALPN`.
+    pub(in crate::sync) large_file_threshold: u64,
 }
 
 /// What [`Syncer::local_image_outcome`] did with a local `.png` snapshot.
@@ -192,6 +204,10 @@ impl Syncer {
             hello_diff_files_total: 0,
             hello_diff_bytes_total: 0,
             path_filter: PathFilter::allow_all(),
+            blob_manifests: BTreeMap::new(),
+            pending_blobs: BTreeMap::new(),
+            new_pending_blobs: Vec::new(),
+            large_file_threshold: DEFAULT_LARGE_FILE_THRESHOLD,
         }
     }
 
@@ -203,6 +219,192 @@ impl Syncer {
     /// Current [`PathFilter`] applied to inbound messages and `Hello` comparisons.
     pub fn path_filter(&self) -> &PathFilter {
         &self.path_filter
+    }
+
+    /// Byte threshold above which local LWW files switch to `BlobManifest` + `BLOB_ALPN`.
+    pub fn large_file_threshold(&self) -> u64 {
+        self.large_file_threshold
+    }
+
+    /// Override the large-file threshold (useful in tests or custom deployments).
+    pub fn set_large_file_threshold(&mut self, bytes: u64) {
+        self.large_file_threshold = bytes;
+    }
+
+    /// Current LWW version of `path` (from either inline `lww` or materialized `blob_manifests`).
+    /// Does NOT include `pending_blobs`, so convergence remains gated until materialization.
+    pub(in crate::sync) fn lww_version_of(&self, path: &str) -> Option<u64> {
+        self.lww
+            .get(path)
+            .map(|(v, _)| *v)
+            .or_else(|| self.blob_manifests.get(path).map(|(v, _)| *v))
+    }
+
+    /// Current LWW BLAKE3 hash of `path` (from either inline `lww` or materialized `blob_manifests`).
+    pub(in crate::sync) fn lww_hash_of(&self, path: &str) -> Option<BlobHash> {
+        self.lww
+            .get(path)
+            .map(|(_, b)| *blake3::hash(b).as_bytes())
+            .or_else(|| self.blob_manifests.get(path).map(|(_, m)| m.file_hash))
+    }
+
+    /// Record a local large-file LWW write from a streaming-computed [`BlobManifest`].
+    /// No-op (`None`) if the manifest is invalid, the path is not an LWW path, or the current
+    /// materialized content already has the same `file_hash`.
+    pub fn record_local_blob(&mut self, path: &str, manifest: BlobManifest, now: u64) -> Option<SyncMsg> {
+        if manifest.validate().is_err()
+            || !deletable_path(path)
+            || is_text_path(path)
+            || is_wal_path(path)
+            || is_record_path(path)
+            || is_image_path(path)
+        {
+            return None;
+        }
+        if !self.tombs.contains_key(path)
+            && self.blob_manifests.get(path).is_some_and(|(_, m)| m.file_hash == manifest.file_hash)
+        {
+            return None;
+        }
+        let floor = self.untomb(path).map(|t| t.t.version.saturating_add(1)).unwrap_or(0);
+        let cur_ver = self.lww_version_of(path).unwrap_or(0);
+        let version = now.max(cur_ver.saturating_add(1)).max(floor);
+        self.lww.remove(path);
+        self.pending_blobs.remove(path);
+        self.blob_manifests.insert(path.to_string(), (version, manifest.clone()));
+        self.generation += 1;
+        Some(SyncMsg::BlobManifest { path: path.to_string(), version, manifest })
+    }
+
+    /// Register an inbound [`BlobManifest`] advertised by a peer.
+    ///
+    /// Returns `true` when the manifest was queued in `pending_blobs` for out-of-band chunk
+    /// fetching (without advancing `lww`/`blob_manifests` yet), or `false` when it was rejected,
+    /// superseded, or already satisfied locally (same `file_hash` already materialized — in which
+    /// case `blob_manifests` advances immediately with zero network transfer).
+    pub fn register_inbound_blob_manifest(
+        &mut self,
+        path: String,
+        version: u64,
+        manifest: BlobManifest,
+    ) -> bool {
+        if manifest.validate().is_err()
+            || !deletable_path(&path)
+            || is_text_path(&path)
+            || is_wal_path(&path)
+            || is_record_path(&path)
+            || is_image_path(&path)
+            || !self.path_filter.allows_file(&path)
+        {
+            return false;
+        }
+        let cur_ver = self.lww_version_of(&path).unwrap_or(0);
+        let cur_hash = self.lww_hash_of(&path);
+        let wins = version > cur_ver
+            || (version == cur_ver && cur_hash.is_some_and(|h| manifest.file_hash > h));
+        if !wins {
+            return false;
+        }
+        // Same content already materialized on disk (e.g., identical file created on both peers):
+        // advance version/manifest immediately without any network transfer.
+        if cur_hash == Some(manifest.file_hash) && !self.tombs.contains_key(&path) {
+            self.lww.remove(&path);
+            self.pending_blobs.remove(&path);
+            self.blob_manifests.insert(path, (version, manifest));
+            self.generation += 1;
+            return false;
+        }
+        if let Some((pv, pm)) = self.pending_blobs.get(&path) {
+            if *pv > version || (*pv == version && pm.file_hash >= manifest.file_hash) {
+                return false;
+            }
+        }
+        self.pending_blobs.insert(path.clone(), (version, manifest));
+        if !self.new_pending_blobs.contains(&path) {
+            self.new_pending_blobs.push(path);
+        }
+        true
+    }
+
+    /// Mark a pending blob as materialized AFTER all chunks and the full `file_hash` have been
+    /// verified and atomically renamed into place on disk.
+    ///
+    /// Returns `false` if the pending entry was superseded or deleted while downloading.
+    pub fn complete_blob_materialization(
+        &mut self,
+        path: &str,
+        version: u64,
+        manifest: BlobManifest,
+    ) -> bool {
+        let matches_pending = self
+            .pending_blobs
+            .get(path)
+            .is_some_and(|(pv, pm)| *pv == version && pm.file_hash == manifest.file_hash);
+        if !matches_pending {
+            return false;
+        }
+        if let Some(tomb) = self.tombs.get(path) {
+            if version <= tomb.t.version {
+                self.pending_blobs.remove(path);
+                return false;
+            }
+            self.untomb(path);
+        }
+        self.pending_blobs.remove(path);
+        self.lww.remove(path);
+        self.blob_manifests.insert(path.to_string(), (version, manifest));
+        self.generation += 1;
+        true
+    }
+
+    /// Whether `(path, version, file_hash)` is still the active pending blob download
+    /// and has not been superseded by a newer manifest, LWW write, or tombstone.
+    pub fn is_blob_pending(&self, path: &str, version: u64, file_hash: &BlobHash) -> bool {
+        let matches = self
+            .pending_blobs
+            .get(path)
+            .is_some_and(|(pv, pm)| *pv == version && pm.file_hash == *file_hash);
+        if !matches {
+            return false;
+        }
+        if let Some(tomb) = self.tombs.get(path) {
+            if version <= tomb.t.version {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Pending inbound blob manifests awaiting out-of-band chunk download.
+    pub fn pending_blobs(&self) -> &BTreeMap<String, (u64, BlobManifest)> {
+        &self.pending_blobs
+    }
+
+    /// Number of pending inbound blob downloads.
+    pub fn pending_blob_count(&self) -> usize {
+        self.pending_blobs.len()
+    }
+
+    /// Drain newly queued/updated pending blob requests for the native fetcher.
+    pub fn drain_new_blob_requests(&mut self) -> Vec<(String, u64, BlobManifest)> {
+        let paths = std::mem::take(&mut self.new_pending_blobs);
+        paths
+            .into_iter()
+            .filter_map(|p| self.pending_blobs.get(&p).map(|(v, m)| (p, *v, m.clone())))
+            .collect()
+    }
+
+    /// All currently active materialized large-file manifests indexed by relative path.
+    pub fn blob_manifests(&self) -> &BTreeMap<String, (u64, BlobManifest)> {
+        &self.blob_manifests
+    }
+
+    /// Look up an active materialized large-file manifest by its full-file BLAKE3 hash.
+    /// Used by `BlobRouter` to enforce live-manifest authorization.
+    pub fn active_blob_manifest_by_hash(&self, hash: &BlobHash) -> Option<(&str, &BlobManifest)> {
+        self.blob_manifests
+            .iter()
+            .find_map(|(path, (_, m))| (m.file_hash == *hash).then_some((path.as_str(), m)))
     }
 
     pub fn generation(&self) -> u64 {
@@ -323,8 +525,11 @@ impl Syncer {
             return self.local_record(path, &bytes, now);
         }
         let floor = self.untomb(path).map(|t| t.t.version.saturating_add(1)).unwrap_or(0);
+        let cur_ver = self.lww_version_of(path).unwrap_or(0);
+        self.blob_manifests.remove(path);
+        self.pending_blobs.remove(path);
         let entry = self.lww.entry(path.to_string()).or_insert((0, Vec::new()));
-        entry.0 = now.max(entry.0 + 1).max(floor);
+        entry.0 = now.max(cur_ver.saturating_add(1)).max(floor);
         entry.1 = bytes.clone();
         self.generation += 1;
         SyncMsg::Lww { path: path.to_string(), version: entry.0, bytes }

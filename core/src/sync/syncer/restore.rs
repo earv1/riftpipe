@@ -5,6 +5,7 @@ use crate::file_types::record::{self, Field, Fields};
 use crate::file_types::text::EgWalkerText;
 use crate::sync::recovery::{self, VisibleBase};
 
+use super::super::blob::BlobManifest;
 use super::super::paths::{
     deletable_path, fingerprint, is_image_path, is_record_path, is_text_path, is_wal_path,
     DurableKind, DurablePath, Restored,
@@ -35,6 +36,17 @@ impl Syncer {
                 path: path.to_string(),
                 kind,
                 disk: *blake3::hash(content.as_bytes()).as_bytes(),
+            });
+        }
+        if let Some((version, manifest)) = self.blob_manifests.get(path) {
+            let kind = match superseded {
+                Some(superseded) => DurableKind::LwwReborn { version: *version, superseded },
+                None => DurableKind::Lww { version: *version },
+            };
+            return Some(DurablePath {
+                path: path.to_string(),
+                kind,
+                disk: manifest.file_hash,
             });
         }
         if let Some((version, bytes)) = self.lww.get(path) {
@@ -96,6 +108,7 @@ impl Syncer {
             .keys()
             .chain(self.wals.keys())
             .chain(self.lww.keys())
+            .chain(self.blob_manifests.keys())
             .chain(self.records.keys())
             .chain(self.images.keys())
             .chain(self.tombs.keys())
@@ -265,6 +278,7 @@ impl Syncer {
         if !deletable_path(&rec.path)
             || self.docs.contains_key(&rec.path)
             || self.lww.contains_key(&rec.path)
+            || self.blob_manifests.contains_key(&rec.path)
             || self.images.contains_key(&rec.path)
             || self.records.contains_key(&rec.path)
             || self.tombs.contains_key(&rec.path)
@@ -337,6 +351,7 @@ impl Syncer {
             || !deletable_path(&rec.path)
             || self.docs.contains_key(&rec.path)
             || self.lww.contains_key(&rec.path)
+            || self.blob_manifests.contains_key(&rec.path)
             || self.images.contains_key(&rec.path)
             || self.records.contains_key(&rec.path)
             || self.tombs.contains_key(&rec.path)
@@ -429,6 +444,39 @@ impl Syncer {
                 true
             }
         }
+    }
+
+    /// Restore a previously-synced large-file `BlobManifest` from disk without loading the file
+    /// into RAM. Used by native `TreePeer::prime` when an on-disk file exceeds
+    /// `large_file_threshold` and matches its persisted `DurablePath` hash.
+    pub fn restore_blob_manifest(
+        &mut self,
+        path: &str,
+        version: u64,
+        superseded: Vec<u64>,
+        manifest: BlobManifest,
+    ) -> bool {
+        if manifest.validate().is_err()
+            || !deletable_path(path)
+            || is_text_path(path)
+            || is_wal_path(path)
+            || is_record_path(path)
+            || is_image_path(path)
+            || self.docs.contains_key(path)
+            || self.lww.contains_key(path)
+            || self.blob_manifests.contains_key(path)
+            || self.images.contains_key(path)
+            || self.records.contains_key(path)
+            || self.tombs.contains_key(path)
+        {
+            return false;
+        }
+        if !superseded.is_empty() {
+            self.superseded.insert(path.to_string(), superseded);
+        }
+        self.blob_manifests.insert(path.to_string(), (version, manifest));
+        self.generation += 1;
+        true
     }
 
     /// A restored `Text`/`TextReborn` record: rebuild the document from `ops`, then reconcile it

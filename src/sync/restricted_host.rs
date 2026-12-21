@@ -25,6 +25,7 @@ use crate::security::invite::{
     create_invite_with_opts, list_live_invites, load_auth_session, revoke_invite_on_disk,
     CreateInviteOpts, InviteHost, InviteHostConfig, InviteSummary, PendingInviteRequest,
 };
+use crate::sync::blob_transport::BlobRouter;
 use crate::sync::layout::{ContentTarget, StateLayout};
 use crate::sync::mesh::{
     self, check_restricted_resume, encode_ticket, found_restricted_host, load_or_create_device,
@@ -65,6 +66,9 @@ pub struct RestrictedHostConfig {
     /// Optional symmetric [`PathFilter`] for ignoring/including paths (`None` uses
     /// [`PathFilter::allow_all`]).
     pub path_filter: Option<PathFilter>,
+    /// Optional override for the large-file blob threshold (bytes).
+    /// `None` uses [`riftpipe_core::sync::blob::DEFAULT_LARGE_FILE_THRESHOLD`].
+    pub large_file_threshold: Option<u64>,
 }
 
 impl RestrictedHostConfig {
@@ -82,6 +86,7 @@ impl RestrictedHostConfig {
             confirm_tx: None,
             telemetry_tx: None,
             path_filter: None,
+            large_file_threshold: None,
         }
     }
 }
@@ -139,6 +144,9 @@ impl RestrictedHost {
         peer.set_sync_mode(cfg.sync_mode);
         if let Some(ref filter) = cfg.path_filter {
             peer.set_path_filter(filter.clone());
+        }
+        if let Some(threshold) = cfg.large_file_threshold {
+            peer.set_large_file_threshold(threshold);
         }
         peer.set_allow_dev_urls(cfg.allow_dev_urls);
         peer.lock_mesh_tree(layout.content_root()).map_err(anyerr)?;
@@ -207,6 +215,9 @@ impl RestrictedHost {
         if let Some(filter) = cfg.path_filter {
             run_opts = run_opts.with_path_filter(filter);
         }
+        if let Some(threshold) = cfg.large_file_threshold {
+            run_opts = run_opts.with_large_file_threshold(threshold);
+        }
 
         let content_root = layout.content_root().to_path_buf();
         let conn = session.conn;
@@ -231,6 +242,10 @@ impl RestrictedHost {
 
     pub fn node(&self) -> &MeshNode {
         &self.node
+    }
+
+    pub fn blob_router(&self) -> &BlobRouter {
+        self.node.blob_router()
     }
 
     pub fn layout(&self) -> &StateLayout {

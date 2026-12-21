@@ -432,7 +432,7 @@ impl SyncMode {
             | SyncMsg::Delete { path, .. }
             | SyncMsg::Restore { path, .. }
             | SyncMsg::WalFrames { path, .. }
-            | SyncMsg::Record { path, .. } => self.allows_inbound_path(path).then_some(msg),
+            | SyncMsg::Record { path, .. } | SyncMsg::BlobManifest { path, .. } => self.allows_inbound_path(path).then_some(msg),
         }
     }
 
@@ -461,7 +461,7 @@ impl SyncMode {
             | SyncMsg::Delete { path, .. }
             | SyncMsg::Restore { path, .. }
             | SyncMsg::WalFrames { path, .. }
-            | SyncMsg::Record { path, .. } => self.allows_outbound_path(path).then_some(msg),
+            | SyncMsg::Record { path, .. } | SyncMsg::BlobManifest { path, .. } => self.allows_outbound_path(path).then_some(msg),
         }
     }
 }

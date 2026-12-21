@@ -46,10 +46,10 @@
 //! outbound drain task. The push-decision and persist logic are the shared
 //! `TreePeer` methods, so link-sync and mesh-sync can't drift.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use iroh::protocol::Router;
@@ -61,7 +61,11 @@ use url::Url;
 
 use riftpipe_core::sync::antientropy::AE_TICK_MS;
 use riftpipe_core::security::crypto::{BoardSecret, MeshCipher};
-use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation};
+use riftpipe_core::security::epoch::AccessMode;
+use riftpipe_core::security::identity::{BoardBinding, ClaimDelegation, DeviceKey};
+use riftpipe_core::sync::blob::{
+    BlobHash, BlobManifest, BLOB_ALPN, LARGE_FILE_TRANSPORT_VERSION,
+};
 use riftpipe_core::sync::outqueue::{coalesce_key, OutQueue, Scope};
 use riftpipe_core::sync::pacer::PACE_TICK_MS;
 use riftpipe_core::network::reconnect::{PeerBook, REJOIN_LONELY_HOST_MAX_MS};
@@ -74,6 +78,11 @@ use riftpipe_core::sync::telemetry::{
 pub use riftpipe_core::sync::{
     CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
     PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
+};
+use crate::sync::blob_store::BlobStaging;
+pub use crate::sync::blob_transport::{
+    BlobFetchAuth, BlobFetchError, BlobRouter, BlobTransferCounters, BlobTransferStats,
+    BoardAuthSnapshot, BoardBlobContext, FetchSummary, MAX_CONCURRENT_BLOB_FETCHES,
 };
 pub use crate::sync::checkpoint::{read_checkpoint, write_checkpoint};
 pub use crate::sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
@@ -732,6 +741,8 @@ pub struct MeshConn {
     relay_only: bool,
     /// The allowlisted relay origins `relay_only` is constrained to (ignored otherwise).
     allowed_relays: Vec<Url>,
+    /// Shared or per-connection `BLOB_ALPN` protocol router.
+    blob_router: BlobRouter,
 }
 
 /// Inputs to [`MeshConn::join_with`].
@@ -817,8 +828,10 @@ impl MeshConn {
         // chunked (`core::sync::encode_mesh_frames`) so no peer — however old —
         // ever receives an over-limit frame.
         let gossip = Gossip::builder().spawn(endpoint.clone());
+        let blob_router = BlobRouter::new(endpoint.id());
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(BLOB_ALPN, blob_router.clone())
             .spawn();
         let topic = gossip
             .subscribe(topic_of(&board), vec![])
@@ -854,6 +867,7 @@ impl MeshConn {
             lookup,
             relay_only,
             allowed_relays,
+            blob_router,
         })
     }
 
@@ -867,6 +881,7 @@ impl MeshConn {
         let lookup = node.lookup().clone();
         let endpoint = node.endpoint().clone();
         let gossip = node.gossip().clone();
+        let blob_router = node.blob_router().clone();
         let my_id = endpoint.id();
 
         let mut boot = Vec::new();
@@ -930,6 +945,7 @@ impl MeshConn {
             lookup,
             relay_only,
             allowed_relays,
+            blob_router,
         })
     }
 
@@ -965,6 +981,11 @@ impl MeshConn {
     /// The underlying endpoint (for `online()` / address sharing in tests).
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    /// The [`BlobRouter`] serving `BLOB_ALPN` streams for this connection (shared on [`MeshNode`]).
+    pub fn blob_router(&self) -> &BlobRouter {
+        &self.blob_router
     }
 
     /// Test hook (simulated loss): while the flag is set, `run` discards every
@@ -1037,6 +1058,9 @@ pub struct RunOpts {
     /// Optional symmetric [`riftpipe_core::sync::PathFilter`] applied to local scanning,
     /// outbound changes, and inbound messages.
     pub path_filter: Option<riftpipe_core::sync::PathFilter>,
+    /// Optional override for the large-file blob threshold (bytes).
+    /// `None` uses [`riftpipe_core::sync::blob::DEFAULT_LARGE_FILE_THRESHOLD`].
+    pub large_file_threshold: Option<u64>,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1193,6 +1217,12 @@ impl RunOpts {
     /// [`TreePeer`] before initial tree seeding.
     pub fn with_path_filter(mut self, filter: riftpipe_core::sync::PathFilter) -> Self {
         self.path_filter = Some(filter);
+        self
+    }
+
+    /// Override the large-file blob threshold (bytes) on this session's [`TreePeer`].
+    pub fn with_large_file_threshold(mut self, bytes: u64) -> Self {
+        self.large_file_threshold = Some(bytes);
         self
     }
 }
@@ -1636,6 +1666,7 @@ pub async fn run(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1669,8 +1700,265 @@ pub async fn run_with(
         opts.shutdown_watch,
         opts.grant_rx.as_mut(),
         opts.path_filter,
+        opts.large_file_threshold,
     )
     .await
+}
+
+fn safe_content_path(dir: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\0') {
+        return None;
+    }
+    let mut out = dir.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(c) => out.push(c),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn build_board_auth_snapshot(
+    board: BoardSecret,
+    binding: BoardBinding,
+    peer: &TreePeer,
+    dir: &Path,
+) -> BoardAuthSnapshot {
+    let latest_slot = peer.epochs().and_then(|e| e.latest_known());
+    let is_restricted = peer.mode() == AccessMode::Restricted || latest_slot.is_some();
+    let authorized_devices = peer
+        .trust_log()
+        .devices()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let active_epoch_gen = latest_slot.map(|(seq, _)| seq);
+    let active_epoch_key = latest_slot
+        .and_then(|(_, eid)| peer.epochs().and_then(|e| e.epoch_key(eid).copied()));
+    let mut active_blobs = std::collections::HashMap::new();
+    for (rel, (_ver, manifest)) in peer.active_blob_manifests() {
+        if let Some(full) = safe_content_path(dir, rel) {
+            active_blobs.insert(manifest.file_hash, (full, manifest.clone()));
+        }
+    }
+    BoardAuthSnapshot {
+        board_secret: board,
+        board_binding: binding,
+        cipher: board.mesh_cipher(),
+        is_restricted,
+        authorized_devices,
+        active_epoch_gen,
+        active_epoch_key,
+        active_blobs,
+    }
+}
+
+fn build_blob_fetch_auth(
+    board: BoardSecret,
+    binding: BoardBinding,
+    peer: &TreePeer,
+) -> Option<BlobFetchAuth> {
+    let latest_slot = peer.epochs().and_then(|e| e.latest_known());
+    let is_restricted = peer.mode() == AccessMode::Restricted || latest_slot.is_some();
+    if is_restricted {
+        let device_key = peer.device_key().map(|k| DeviceKey::from_seed(&k.seed()))?;
+        let (active_epoch_gen, active_epoch_id) = latest_slot?;
+        let active_epoch_key = peer
+            .epochs()
+            .and_then(|e| e.epoch_key(active_epoch_id).copied())?;
+        Some(BlobFetchAuth {
+            board_secret: board,
+            board_binding: binding,
+            cipher: board.mesh_cipher(),
+            is_restricted: true,
+            device_key: Some(device_key),
+            active_epoch_gen: Some(active_epoch_gen),
+            active_epoch_key: Some(active_epoch_key),
+        })
+    } else {
+        Some(BlobFetchAuth {
+            board_secret: board,
+            board_binding: binding,
+            cipher: board.mesh_cipher(),
+            is_restricted: false,
+            device_key: None,
+            active_epoch_gen: None,
+            active_epoch_key: None,
+        })
+    }
+}
+
+const BLOB_RETRY_BASE_SECS: u64 = 1;
+const BLOB_RETRY_MAX_SECS: u64 = 15;
+
+/// Per-`BlobHash` exponential retry backoff (1s, 2s, 4s, 8s, capped at 15s) to prevent
+/// tight-loop respawning when a blob fetch persistently fails.
+#[derive(Debug, Default)]
+struct BlobRetryBackoff {
+    entries: HashMap<BlobHash, (u32, Instant)>,
+}
+
+impl BlobRetryBackoff {
+    fn delay_for_attempt(attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(4);
+        let secs = (BLOB_RETRY_BASE_SECS << shift).min(BLOB_RETRY_MAX_SECS);
+        Duration::from_secs(secs)
+    }
+
+    fn record_failure(&mut self, hash: BlobHash, now: Instant) -> Duration {
+        let attempts = self
+            .entries
+            .get(&hash)
+            .map_or(1, |(prev, _)| prev.saturating_add(1));
+        let delay = Self::delay_for_attempt(attempts);
+        self.entries.insert(hash, (attempts, now + delay));
+        delay
+    }
+
+    fn can_attempt(&self, hash: &BlobHash, now: Instant) -> bool {
+        self.entries
+            .get(hash)
+            .is_none_or(|(_, next_retry_at)| now >= *next_retry_at)
+    }
+
+    fn clear_hash(&mut self, hash: &BlobHash) {
+        self.entries.remove(hash);
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Commit a fully downloaded and BLAKE3-verified [`BlobStaging`] into `dir` ONLY if
+/// `(rel, version, manifest.file_hash)` is still the active pending blob in `peer`.
+///
+/// If a newer manifest, small LWW write, or tombstone superseded the pending entry while
+/// the background download was in flight, the staging files are discarded without touching
+/// `dir.join(rel)`.
+fn finalize_staged_blob(
+    peer: &mut TreePeer,
+    dir: &Path,
+    rel: &str,
+    version: u64,
+    manifest: BlobManifest,
+    staging: BlobStaging,
+) -> bool {
+    if !peer.is_blob_pending(rel, version, &manifest.file_hash) {
+        staging.discard();
+        return false;
+    }
+    let Some(target_path) = safe_content_path(dir, rel) else {
+        staging.discard();
+        return false;
+    };
+    if let Err(e) = staging.commit_to(&target_path) {
+        eprintln!("[mesh/blob] commit failed for {rel}: {e}");
+        return false;
+    }
+    peer.complete_blob_materialization(dir, rel, version, manifest)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_spawn_blob_fetches(
+    peer: &mut TreePeer,
+    endpoint: &Endpoint,
+    board: BoardSecret,
+    binding: BoardBinding,
+    dir: &Path,
+    state_dir: &Path,
+    receiver: &GossipReceiver,
+    blob_capable_peers: &HashSet<EndpointId>,
+    in_flight_blobs: &mut HashSet<BlobHash>,
+    retry_backoff: &mut BlobRetryBackoff,
+    blob_done_tx: &tokio::sync::mpsc::UnboundedSender<(
+        String,
+        u64,
+        BlobManifest,
+        std::result::Result<(BlobStaging, FetchSummary), BlobFetchError>,
+    )>,
+    counters: &Arc<BlobTransferCounters>,
+) {
+    for (_, _, manifest) in peer.drain_new_blob_requests() {
+        retry_backoff.clear_hash(&manifest.file_hash);
+    }
+    if peer.pending_blob_count() == 0 || in_flight_blobs.len() >= MAX_CONCURRENT_BLOB_FETCHES {
+        return;
+    }
+    let neighbors: Vec<EndpointId> = receiver.neighbors().collect();
+    if neighbors.is_empty() && blob_capable_peers.is_empty() {
+        return;
+    }
+    let mut candidates: Vec<EndpointId> = Vec::new();
+    for pid in &neighbors {
+        if blob_capable_peers.contains(pid) && !candidates.contains(pid) {
+            candidates.push(*pid);
+        }
+    }
+    for pid in blob_capable_peers {
+        if !candidates.contains(pid) {
+            candidates.push(*pid);
+        }
+    }
+    for pid in &neighbors {
+        if !candidates.contains(pid) {
+            candidates.push(*pid);
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let Some(auth) = build_blob_fetch_auth(board, binding, peer) else {
+        return;
+    };
+    let local_blobs: Vec<(PathBuf, BlobManifest)> = peer
+        .active_blob_manifests()
+        .iter()
+        .filter_map(|(rel, (_ver, m))| safe_content_path(dir, rel).map(|p| (p, m.clone())))
+        .collect();
+    let pending: Vec<(String, u64, BlobManifest)> = peer
+        .pending_blobs()
+        .iter()
+        .map(|(rel, (ver, m))| (rel.clone(), *ver, m.clone()))
+        .collect();
+    let now = Instant::now();
+    for (rel, version, manifest) in pending {
+        if in_flight_blobs.len() >= MAX_CONCURRENT_BLOB_FETCHES {
+            break;
+        }
+        if in_flight_blobs.contains(&manifest.file_hash) {
+            continue;
+        }
+        if !retry_backoff.can_attempt(&manifest.file_hash, now) {
+            continue;
+        }
+        let Some(target_path) = safe_content_path(dir, &rel) else {
+            continue;
+        };
+        in_flight_blobs.insert(manifest.file_hash);
+        let endpoint = endpoint.clone();
+        let candidates = candidates.clone();
+        let auth = auth.clone_auth();
+        let state_dir = state_dir.to_path_buf();
+        let local_blobs = local_blobs.clone();
+        let tx = blob_done_tx.clone();
+        let counters = Arc::clone(counters);
+        tokio::spawn(async move {
+            let res = crate::sync::blob_transport::fetch_blob_staged(
+                &endpoint,
+                &candidates,
+                &auth,
+                &state_dir,
+                Some(&target_path),
+                &manifest,
+                &local_blobs,
+                Some(&counters),
+            )
+            .await;
+            let _ = tx.send((rel, version, manifest, res));
+        });
+    }
 }
 
 fn publish_confirm(
@@ -1789,6 +2077,7 @@ async fn run_inner(
     shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
     mut grant_rx: Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
     path_filter: Option<riftpipe_core::sync::PathFilter>,
+    large_file_threshold: Option<u64>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1810,6 +2099,7 @@ async fn run_inner(
         lookup,
         relay_only,
         allowed_relays,
+        blob_router,
     } = conn;
     let cipher = Arc::new(cipher);
     let out = Out::new();
@@ -1839,6 +2129,9 @@ async fn run_inner(
     }
     if let Some(filter) = path_filter {
         peer.set_path_filter(filter);
+    }
+    if let Some(threshold) = large_file_threshold {
+        peer.set_large_file_threshold(threshold);
     }
     let strict_sink = !peer.sync_mode().has_outbound();
     if strict_sink {
@@ -1904,6 +2197,37 @@ async fn run_inner(
     // `startup` may have minted the key or restored this device's trust.
     sync.set_blocked(peer.write_block());
     sync.save();
+
+    // Register this board's live auth + active-blob context on the `BLOB_ALPN` router.
+    let board_blob_ctx = Arc::new(BoardBlobContext::new(build_board_auth_snapshot(
+        board,
+        binding,
+        peer,
+        dir,
+    )));
+    blob_router.register_board(binding.topic, Arc::clone(&board_blob_ctx));
+    struct BlobBoardGuard {
+        router: BlobRouter,
+        topic: [u8; 32],
+    }
+    impl Drop for BlobBoardGuard {
+        fn drop(&mut self) {
+            self.router.unregister_board(&self.topic);
+        }
+    }
+    let _blob_board_guard = BlobBoardGuard {
+        router: blob_router.clone(),
+        topic: binding.topic,
+    };
+    let mut blob_capable_peers: HashSet<EndpointId> = HashSet::new();
+    let mut in_flight_blobs: HashSet<BlobHash> = HashSet::new();
+    let mut blob_retry_backoff = BlobRetryBackoff::default();
+    let (blob_done_tx, mut blob_done_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        String,
+        u64,
+        BlobManifest,
+        std::result::Result<(BlobStaging, FetchSummary), BlobFetchError>,
+    )>();
 
     // Sans-I/O gossip session state machine: owns Rejoin, PeerBook, AntiEntropy,
     // MeshAssembler, VersionMonitor, AuthCompleteAnswers, and routing/neighbor sets.
@@ -2143,6 +2467,7 @@ async fn run_inner(
                     }
                 }
                 if peer.generation() != gen_before {
+                    board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                     publish_confirm(&confirm_tx, peer);
                     #[cfg(feature = "server")]
                     {
@@ -2187,6 +2512,7 @@ async fn run_inner(
                     }
                 }
                 if peer.generation() != gen_before {
+                    board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                     publish_confirm(&confirm_tx, peer);
                     #[cfg(feature = "server")]
                     {
@@ -2206,6 +2532,7 @@ async fn run_inner(
                     }
                 }
                 if peer.generation() != gen_before {
+                    board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                     publish_confirm(&confirm_tx, peer);
                     #[cfg(feature = "server")]
                     {
@@ -2251,6 +2578,7 @@ async fn run_inner(
                     }
                 }
                 peer.save_auth(dir);
+                board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                 sync_state(peer, state_dir, &mut last_state);
                 sync.set_blocked(peer.write_block());
                 sync.save();
@@ -2313,6 +2641,7 @@ async fn run_inner(
                 }
                 // Retry a failed auth.state save (cheap no-op when nothing changed).
                 peer.save_auth(dir);
+                board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                 sync_state(peer, state_dir, &mut last_state);
                 sync.set_blocked(peer.write_block());
                 sync.save();
@@ -2347,6 +2676,59 @@ async fn run_inner(
                         _ => {}
                     }
                 }
+                maybe_spawn_blob_fetches(
+                    peer,
+                    &endpoint,
+                    board,
+                    binding,
+                    dir,
+                    state_dir,
+                    &receiver,
+                    &blob_capable_peers,
+                    &mut in_flight_blobs,
+                    &mut blob_retry_backoff,
+                    &blob_done_tx,
+                    blob_router.counters(),
+                );
+            }
+            // Background `BLOB_ALPN` download completion: re-check liveness, commit, and advertise Hello.
+            Some((rel, version, manifest, fetch_res)) = blob_done_rx.recv() => {
+                in_flight_blobs.remove(&manifest.file_hash);
+                match fetch_res {
+                    Ok((staging, _summary)) => {
+                        blob_retry_backoff.clear_hash(&manifest.file_hash);
+                        if finalize_staged_blob(peer, dir, &rel, version, manifest, staging) {
+                            board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
+                            publish_confirm(&confirm_tx, peer);
+                            if let Some(hello) = peer.sign_local(peer.hello()) {
+                                session.record_hello_sent();
+                                out.push(Scope::Swarm, None, &hello);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let delay = blob_retry_backoff
+                            .record_failure(manifest.file_hash, Instant::now());
+                        eprintln!(
+                            "[mesh/blob] fetch failed for {rel}: {e} (retry in {}s)",
+                            delay.as_secs()
+                        );
+                    }
+                }
+                maybe_spawn_blob_fetches(
+                    peer,
+                    &endpoint,
+                    board,
+                    binding,
+                    dir,
+                    state_dir,
+                    &receiver,
+                    &blob_capable_peers,
+                    &mut in_flight_blobs,
+                    &mut blob_retry_backoff,
+                    &blob_done_tx,
+                    blob_router.counters(),
+                );
             }
             // Board-server wake completion: update backoff and persisted `last_server_sync_ms`.
             res = recv_wake_result(&mut wake_rx), if cfg!(feature = "server") && wake_rx.is_some() => {
@@ -2602,6 +2984,34 @@ async fn run_inner(
                                     }
                                 }
                                 MeshEffect::DeliverMessage { from, direct, msg, .. } => {
+                                    if let MeshMsg::Capabilities {
+                                        id,
+                                        large_file_transport,
+                                        ..
+                                    } = msg
+                                    {
+                                        if large_file_transport >= 1 {
+                                            if let Ok(eid) = EndpointId::from_bytes(&id) {
+                                                blob_capable_peers.insert(eid);
+                                            }
+                                            blob_retry_backoff.clear_all();
+                                            maybe_spawn_blob_fetches(
+                                                peer,
+                                                &endpoint,
+                                                board,
+                                                binding,
+                                                dir,
+                                                state_dir,
+                                                &receiver,
+                                                &blob_capable_peers,
+                                                &mut in_flight_blobs,
+                                                &mut blob_retry_backoff,
+                                                &blob_done_tx,
+                                                blob_router.counters(),
+                                            );
+                                        }
+                                        continue;
+                                    }
                                     let auth_msg = matches!(
                                         msg,
                                         MeshMsg::Trust(_)
@@ -2681,6 +3091,30 @@ async fn run_inner(
                                     for (key, r) in ob.keyed_swarm() {
                                         out.push(Scope::Swarm, key, &r);
                                     }
+                                    if auth_msg || peer.generation() != gen_before {
+                                        board_blob_ctx.update(build_board_auth_snapshot(
+                                            board, binding, peer, dir,
+                                        ));
+                                    }
+                                    if auth_msg {
+                                        blob_retry_backoff.clear_all();
+                                    }
+                                    if peer.pending_blob_count() > 0 {
+                                        maybe_spawn_blob_fetches(
+                                            peer,
+                                            &endpoint,
+                                            board,
+                                            binding,
+                                            dir,
+                                            state_dir,
+                                            &receiver,
+                                            &blob_capable_peers,
+                                            &mut in_flight_blobs,
+                                            &mut blob_retry_backoff,
+                                            &blob_done_tx,
+                                            blob_router.counters(),
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }
@@ -2705,6 +3139,14 @@ async fn run_inner(
                                         }
                                         out.push(scope, key, &m);
                                     }
+                                    out.push(
+                                        Scope::Neighbors,
+                                        None,
+                                        &MeshMsg::Capabilities {
+                                            id: my_id_bytes,
+                                            large_file_transport: LARGE_FILE_TRANSPORT_VERSION,
+                                        },
+                                    );
                                     if peer.founder().is_some() {
                                         active_delegation = None;
                                     } else if bootstrap.is_none() {
@@ -4505,5 +4947,183 @@ mod tests {
         }
         assert_eq!(restricted_session.telemetry_counters().hello_sent_total, 2);
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn stale_staged_blob_does_not_overwrite_newer_file_or_resurrect_delete() {
+        use riftpipe_core::sync::blob::DEFAULT_CHUNK_SIZE;
+        use riftpipe_core::sync::SyncMsg;
+
+        let root = dir("stale-blob-finalize");
+        let content_dir = root.join("content");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&content_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let make_staged = |bytes: &[u8]| -> (BlobManifest, BlobStaging) {
+            let chunk_hash = *blake3::hash(bytes).as_bytes();
+            let manifest = BlobManifest {
+                file_hash: chunk_hash,
+                total_len: bytes.len() as u64,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                chunk_hashes: vec![chunk_hash],
+            };
+            let mut staging = BlobStaging::open(&state_dir, &manifest).unwrap();
+            staging.write_verified_chunk(0, bytes).unwrap();
+            staging.verify_full_hash().unwrap();
+            (manifest, staging)
+        };
+
+        // Case 1: Newer small LWW write supersedes an in-flight BlobManifest download.
+        let mut peer = TreePeer::new();
+        let stale_bytes = b"stale-large-blob-v10".to_vec();
+        let (stale_manifest, stale_staging) = make_staged(&stale_bytes);
+        let _ = peer.authorize_and_apply_paced(
+            MeshMsg::Sync(SyncMsg::BlobManifest {
+                path: "asset.bin".into(),
+                version: 10,
+                manifest: stale_manifest.clone(),
+            }),
+            &content_dir,
+        );
+        assert!(peer.is_blob_pending("asset.bin", 10, &stale_manifest.file_hash));
+
+        // While the background download is in flight, a newer small LWW write (v11) arrives.
+        let newer_bytes = b"fresh-v11-content".to_vec();
+        let _ = peer.authorize_and_apply_paced(
+            MeshMsg::Sync(SyncMsg::Lww {
+                path: "asset.bin".into(),
+                version: 11,
+                bytes: newer_bytes.clone(),
+            }),
+            &content_dir,
+        );
+        assert_eq!(std::fs::read(content_dir.join("asset.bin")).unwrap(), newer_bytes);
+        assert!(!peer.is_blob_pending("asset.bin", 10, &stale_manifest.file_hash));
+
+        // Stale staging completes: finalize_staged_blob must NOT overwrite disk and must discard staging.
+        assert!(!finalize_staged_blob(
+            &mut peer,
+            &content_dir,
+            "asset.bin",
+            10,
+            stale_manifest.clone(),
+            stale_staging,
+        ));
+        assert_eq!(
+            std::fs::read(content_dir.join("asset.bin")).unwrap(),
+            newer_bytes,
+            "stale blob commit must not overwrite newer on-disk LWW file"
+        );
+        let stale_hex = data_encoding::HEXLOWER.encode(&stale_manifest.file_hash);
+        assert!(!state_dir.join("blob-staging").join(format!("{stale_hex}.part")).exists());
+        assert!(!state_dir.join("blob-staging").join(format!("{stale_hex}.meta")).exists());
+
+        // Case 2: Delete supersedes an in-flight BlobManifest download (must not resurrect deleted file).
+        let del_bytes = b"stale-blob-before-delete-v20".to_vec();
+        let (del_manifest, del_staging) = make_staged(&del_bytes);
+        let _ = peer.authorize_and_apply_paced(
+            MeshMsg::Sync(SyncMsg::BlobManifest {
+                path: "removed.bin".into(),
+                version: 20,
+                manifest: del_manifest.clone(),
+            }),
+            &content_dir,
+        );
+        assert!(peer.is_blob_pending("removed.bin", 20, &del_manifest.file_hash));
+
+        let _ = peer.authorize_and_apply_paced(
+            MeshMsg::Sync(SyncMsg::Delete {
+                path: "removed.bin".into(),
+                ids: vec![42],
+                seen: vec![del_manifest.file_hash],
+                origin: Default::default(),
+                vv: Default::default(),
+                version: 21,
+            }),
+            &content_dir,
+        );
+        assert!(!peer.is_blob_pending("removed.bin", 20, &del_manifest.file_hash));
+
+        assert!(!finalize_staged_blob(
+            &mut peer,
+            &content_dir,
+            "removed.bin",
+            20,
+            del_manifest.clone(),
+            del_staging,
+        ));
+        assert!(
+            !content_dir.join("removed.bin").exists(),
+            "stale blob commit must not resurrect a deleted file"
+        );
+
+        // Case 3: Matching pending blob commits cleanly and updates TreePeer.
+        let live_bytes = b"live-blob-v30".to_vec();
+        let (live_manifest, live_staging) = make_staged(&live_bytes);
+        let _ = peer.authorize_and_apply_paced(
+            MeshMsg::Sync(SyncMsg::BlobManifest {
+                path: "live.bin".into(),
+                version: 30,
+                manifest: live_manifest.clone(),
+            }),
+            &content_dir,
+        );
+        assert!(finalize_staged_blob(
+            &mut peer,
+            &content_dir,
+            "live.bin",
+            30,
+            live_manifest,
+            live_staging,
+        ));
+        assert_eq!(std::fs::read(content_dir.join("live.bin")).unwrap(), live_bytes);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn blob_retry_backoff_exponential_schedule_and_resets() {
+        let mut backoff = BlobRetryBackoff::default();
+        let h1 = [1u8; 32];
+        let h2 = [2u8; 32];
+        let t0 = Instant::now();
+
+        assert!(backoff.can_attempt(&h1, t0));
+
+        // Exponential backoff: 1s, 2s, 4s, 8s, capped at 15s.
+        assert_eq!(backoff.record_failure(h1, t0), Duration::from_secs(1));
+        assert!(!backoff.can_attempt(&h1, t0 + Duration::from_millis(999)));
+        assert!(backoff.can_attempt(&h1, t0 + Duration::from_secs(1)));
+
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(backoff.record_failure(h1, t1), Duration::from_secs(2));
+        assert!(!backoff.can_attempt(&h1, t1 + Duration::from_secs(1)));
+        assert!(backoff.can_attempt(&h1, t1 + Duration::from_secs(2)));
+
+        let t2 = t1 + Duration::from_secs(2);
+        assert_eq!(backoff.record_failure(h1, t2), Duration::from_secs(4));
+        let t3 = t2 + Duration::from_secs(4);
+        assert_eq!(backoff.record_failure(h1, t3), Duration::from_secs(8));
+        let t4 = t3 + Duration::from_secs(8);
+        assert_eq!(backoff.record_failure(h1, t4), Duration::from_secs(15));
+        let t5 = t4 + Duration::from_secs(15);
+        assert_eq!(backoff.record_failure(h1, t5), Duration::from_secs(15));
+
+        // Independent hash is unaffected by h1's backoff.
+        assert!(backoff.can_attempt(&h2, t5));
+
+        // Reset single hash (on success or new BlobManifest).
+        backoff.clear_hash(&h1);
+        assert!(backoff.can_attempt(&h1, t5));
+        assert_eq!(backoff.record_failure(h1, t5), Duration::from_secs(1));
+
+        // Reset all (on new Capabilities peer or auth/epoch update).
+        backoff.record_failure(h2, t5);
+        assert!(!backoff.can_attempt(&h1, t5));
+        assert!(!backoff.can_attempt(&h2, t5));
+        backoff.clear_all();
+        assert!(backoff.can_attempt(&h1, t5));
+        assert!(backoff.can_attempt(&h2, t5));
     }
 }
