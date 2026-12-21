@@ -269,6 +269,14 @@ fn is_denied_ipv6(ip: Ipv6Addr) -> bool {
     }
     false
 }
+/// Whether an IP address falls in the SSRF deny-list (loopback, private, link-local,
+/// unspecified, multicast, broadcast, ULA, NAT64, or IPv4-mapped/translated private).
+pub fn is_denied_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_denied_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_denied_ipv6(v6),
+    }
+}
 
 fn is_valid_dns_label(label: &str) -> bool {
     !label.is_empty()

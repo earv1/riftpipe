@@ -6,10 +6,12 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use serde::{Deserialize, Serialize};
 
 use crate::security::crypto::BoardSecret;
-use crate::security::identity::{verify, DeviceId, DeviceKey};
+use crate::security::identity::{verify, DeviceId, DeviceKey, TrustEntry, TrustLog};
+use crate::security::ticket::ServerHint;
 
 /// Maximum allowed clock skew between client `ts` and server wall-clock time (seconds).
 pub const WAKE_MAX_SKEW_SECS: u64 = 60;
@@ -211,6 +213,298 @@ impl WakeReplayCache {
         true
     }
 }
+/// Default minimum cooldown between wakes (30 s).
+pub const DEFAULT_WAKE_COOLDOWN_MS: u64 = 30_000;
+/// Exponential backoff schedule on HTTP 429/5xx (`30 s -> 60 s -> 5 min`).
+pub const WAKE_BACKOFF_SCHEDULE_MS: [u64; 3] = [30_000, 60_000, 300_000];
+/// Default local-edit debounce before waking the server (10 s).
+pub const DEFAULT_WAKE_EDIT_SECS: u64 = 10;
+/// Default missing-peer delay before waking the server (5 s).
+pub const DEFAULT_WAKE_MISSING_SECS: u64 = 5;
+
+/// Resolved board server endpoint for client head checks and wake requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveServer {
+    pub wake_url: String,
+    pub head_base_url: Option<String>,
+    pub endpoint_id: [u8; 32],
+    pub device_id: Option<DeviceId>,
+    /// `true` when resolved from authenticated `TrustLog::server()`,
+    /// `false` when resolved from an untrusted `ServerHint` (must use `"link"` auth only).
+    pub trusted: bool,
+}
+
+/// Resolve the active board server with strict trust precedence:
+/// - If `TrustLog::server()` is present (and passes URL validation), always use it (`trusted = true`).
+/// - On a claimed board (`claimed == true` or `trust.founder().is_some()`), `TrustLog::server()`
+///   always overrides `hint`, including `None` suppressing a stale `ServerHint`.
+/// - On unclaimed boards or before `TrustLog` arrives, falls back to `hint` (if valid) with
+///   `trusted = false` (forcing `"link"` auth only, never `"device"`).
+pub fn resolve_active_server(
+    claimed: bool,
+    trust: &TrustLog,
+    hint: Option<&ServerHint>,
+    allow_dev: bool,
+) -> Option<ActiveServer> {
+    if let Some(spec) = trust.server() {
+        return spec.validate_urls(allow_dev).then(|| ActiveServer {
+            wake_url: spec.wake_url.clone(),
+            head_base_url: spec.head_base_url.clone(),
+            endpoint_id: spec.endpoint_id,
+            device_id: Some(spec.device_id),
+            trusted: true,
+        });
+    }
+    if claimed || trust.founder().is_some() {
+        return None;
+    }
+    let h = hint?;
+    h.validate_urls(allow_dev).then(|| ActiveServer {
+        wake_url: h.wake_url.clone(),
+        head_base_url: h.head_base_url.clone(),
+        endpoint_id: h.endpoint_id,
+        device_id: None,
+        trusted: false,
+    })
+}
+
+/// Client-side wake cooldown and exponential backoff state (`30 s -> 60 s -> 5 min`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeBackoff {
+    cooldown_ms: u64,
+    next_allowed_ms: u64,
+    consecutive_failures: u32,
+}
+
+impl Default for WakeBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeBackoff {
+    pub fn new() -> Self {
+        Self::with_cooldown_ms(DEFAULT_WAKE_COOLDOWN_MS)
+    }
+
+    pub fn with_cooldown_ms(cooldown_ms: u64) -> Self {
+        Self {
+            cooldown_ms,
+            next_allowed_ms: 0,
+            consecutive_failures: 0,
+        }
+    }
+
+    /// Whether a wake attempt is permitted at `now_ms`.
+    pub fn can_wake(&self, now_ms: u64) -> bool {
+        now_ms >= self.next_allowed_ms
+    }
+
+    /// Milliseconds remaining until the next wake attempt is allowed (0 if ready).
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.next_allowed_ms.saturating_sub(now_ms)
+    }
+
+    /// Record a completed wake: resets failure streak and starts the normal cooldown.
+    pub fn record_success(&mut self, now_ms: u64) {
+        self.consecutive_failures = 0;
+        self.next_allowed_ms = now_ms.saturating_add(self.cooldown_ms);
+    }
+
+    /// Record a `429` / `5xx` / transport failure: advances the `30 s -> 60 s -> 5 min`
+    /// backoff schedule and honors `Retry-After` when larger.
+    pub fn record_backoff(&mut self, now_ms: u64, retry_after_secs: Option<u64>) {
+        let idx = (self.consecutive_failures as usize).min(WAKE_BACKOFF_SCHEDULE_MS.len() - 1);
+        let step_ms = WAKE_BACKOFF_SCHEDULE_MS[idx];
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let retry_ms = retry_after_secs.map_or(0, |s| s.saturating_mul(1000));
+        self.next_allowed_ms = now_ms.saturating_add(step_ms.max(retry_ms));
+    }
+
+    /// Clear any active cooldown/backoff (e.g. when the configured server changes).
+    pub fn reset(&mut self) {
+        self.next_allowed_ms = 0;
+        self.consecutive_failures = 0;
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
+/// Parse an integer `Retry-After` HTTP header value (seconds).
+pub fn parse_retry_after_secs(val: &str) -> Option<u64> {
+    val.trim().parse::<u64>().ok()
+}
+
+/// Terminal outcome of a streaming `POST /wake` NDJSON session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeOutcome {
+    Settled { head: Option<String>, saved: bool },
+    Timeout { head: Option<String>, saved: bool },
+    NoPeer { saved: bool },
+}
+
+/// Public identity JSON returned by `GET /info`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub protocol_version: u32,
+    pub endpoint_id: String,
+    pub device_id: String,
+    pub enc_pubkey: String,
+    #[serde(default)]
+    pub head_base_url: Option<String>,
+}
+
+/// Request JSON sent to `POST /admin/boards`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EnrollBoardRequest {
+    pub ticket: String,
+    pub claimed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_entries: Option<Vec<TrustEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed_device_id: Option<String>,
+}
+
+/// Response JSON returned by `POST /admin/boards`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollBoardResponse {
+    pub topic: String,
+    pub head_id: String,
+    #[serde(default)]
+    pub head_url: Option<String>,
+}
+
+/// JSON auth object inside `POST /wake`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum WakeAuthJson {
+    Device { device_id: String, sig: String },
+    Link { mac: String },
+}
+
+/// JSON body sent to `POST /wake`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeRequestJson {
+    pub topic: String,
+    pub ts: u64,
+    pub nonce: String,
+    pub peer_addr: String,
+    pub reason: String,
+    pub auth: WakeAuthJson,
+}
+
+/// Single NDJSON line streamed by `POST /wake`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeStreamLine {
+    pub status: String,
+    #[serde(default)]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub saved: Option<bool>,
+}
+
+impl WakeStreamLine {
+    /// Convert a terminal status line (`settled`, `timeout`, `no_peer`) into a [`WakeOutcome`].
+    pub fn into_outcome(self) -> Option<WakeOutcome> {
+        match self.status.as_str() {
+            "settled" => Some(WakeOutcome::Settled {
+                head: self.head,
+                saved: self.saved.unwrap_or(false),
+            }),
+            "timeout" => Some(WakeOutcome::Timeout {
+                head: self.head,
+                saved: self.saved.unwrap_or(false),
+            }),
+            "no_peer" => Some(WakeOutcome::NoPeer {
+                saved: self.saved.unwrap_or(false),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Build and authenticate a `POST /wake` request body.
+///
+/// Signs with `"device"` **only** when `server.trusted && device_key.is_some()`, else uses a
+/// `"link"` MAC derived from `BoardSecret::wake_key()`.
+pub fn build_wake_request(
+    server: &ActiveServer,
+    board: &BoardSecret,
+    device_key: Option<&DeviceKey>,
+    peer_addr_bytes: &[u8],
+    reason: WakeReason,
+    ts: u64,
+    nonce: [u8; 16],
+) -> WakeRequestJson {
+    let topic = board.topic();
+    let auth = match (server.trusted, device_key) {
+        (true, Some(key)) => match sign_wake_device(
+            key,
+            &topic,
+            &server.endpoint_id,
+            ts,
+            nonce,
+            peer_addr_bytes,
+            reason,
+        ) {
+            WakeAuth::Device { device_id, sig } => WakeAuthJson::Device {
+                device_id: HEXLOWER.encode(&device_id),
+                sig: HEXLOWER.encode(&sig),
+            },
+            WakeAuth::Link { .. } => unreachable!(),
+        },
+        _ => match mac_wake_link(
+            board,
+            &topic,
+            &server.endpoint_id,
+            ts,
+            &nonce,
+            peer_addr_bytes,
+            reason,
+        ) {
+            WakeAuth::Link { mac } => WakeAuthJson::Link {
+                mac: HEXLOWER.encode(&mac),
+            },
+            WakeAuth::Device { .. } => unreachable!(),
+        },
+    };
+    WakeRequestJson {
+        topic: HEXLOWER.encode(&topic),
+        ts,
+        nonce: HEXLOWER.encode(&nonce),
+        peer_addr: BASE64URL_NOPAD.encode(peer_addr_bytes),
+        reason: reason.as_str().to_string(),
+        auth,
+    }
+}
+
+/// Derive a server's `GET /info` URL from its `wake_url` (replacing a trailing `/wake` path
+/// with `/info`, or appending `/info`).
+pub fn server_info_url(wake_url: &str) -> String {
+    let trimmed = wake_url.trim_end_matches('/');
+    if let Some(base) = trimmed.strip_suffix("/wake") {
+        format!("{base}/info")
+    } else {
+        format!("{trimmed}/info")
+    }
+}
+
+/// Derive a server's `POST /admin/boards` URL from its `wake_url`.
+pub fn server_admin_boards_url(wake_url: &str) -> String {
+    let trimmed = wake_url.trim_end_matches('/');
+    if let Some(base) = trimmed.strip_suffix("/wake") {
+        format!("{base}/admin/boards")
+    } else {
+        format!("{trimmed}/admin/boards")
+    }
+}
+
+/// Derive a server's `DELETE /admin/boards/{topic_hex}` URL from its `wake_url`.
+pub fn server_admin_board_url(wake_url: &str, topic: &[u8; 32]) -> String {
+    format!("{}/{}", server_admin_boards_url(wake_url), HEXLOWER.encode(topic))
+}
 
 #[cfg(test)]
 mod tests {
@@ -332,5 +626,106 @@ mod tests {
         // Once the TTL expires, expired entries drain and new inserts succeed again.
         assert!(capped.insert(topic, extra_nonce, 2000 + WAKE_REPLAY_TTL_SECS + 1));
         assert_eq!(capped.len(), 1);
+    }
+    #[test]
+    fn resolve_active_server_precedence_and_trust() {
+        use crate::security::identity::{BoardBinding, ServerSpec};
+
+        let admin = DeviceKey::from_seed(&[10; 32]);
+        let server_dev = DeviceKey::from_seed(&[11; 32]);
+        let board = BoardSecret::CreatorBound { nonce: [0x22; 32], creator: admin.id() };
+        let hint = ServerHint {
+            wake_url: "https://hint.example.com/wake".into(),
+            head_base_url: Some("https://heads.example.com/heads".into()),
+            endpoint_id: [0x33; 32],
+        };
+
+        // Unclaimed / before TrustLog arrives -> hint is used with trusted = false.
+        let empty_trust = TrustLog::new();
+        let resolved = resolve_active_server(false, &empty_trust, Some(&hint), false).expect("hint");
+        assert!(!resolved.trusted);
+        assert_eq!(resolved.wake_url, hint.wake_url);
+        assert_eq!(resolved.device_id, None);
+
+        // Claimed board with TrustLog having no server -> suppresses stale hint (returns None).
+        let mut trust = TrustLog::new();
+        trust.set_board(BoardBinding::from_secret(&board));
+        assert!(trust.apply(admin.bound_genesis(&board.topic(), None)));
+        assert_eq!(resolve_active_server(true, &trust, Some(&hint), false), None);
+        // Even if caller passes claimed=false, trust.founder().is_some() still suppresses stale hint.
+        assert_eq!(resolve_active_server(false, &trust, Some(&hint), false), None);
+
+        // TrustLog::server() requires server device_id to be authorized.
+        let spec = ServerSpec {
+            wake_url: "https://real.example.com/wake".into(),
+            head_base_url: Some("https://real-heads.example.com/heads".into()),
+            endpoint_id: [0x44; 32],
+            device_id: server_dev.id(),
+        };
+        assert!(trust.apply(admin.set_server(&board.topic(), Some(spec.clone()), 1, [7; 16])));
+        assert_eq!(resolve_active_server(true, &trust, Some(&hint), false), None);
+
+        // Once server device_id is admitted, TrustLog::server() overrides hint with trusted = true.
+        assert!(trust.apply(admin.grant(server_dev.id(), crate::security::identity::Role::Member, [6; 16])));
+        let active = resolve_active_server(true, &trust, Some(&hint), false).expect("trust server");
+        assert!(active.trusted);
+        assert_eq!(active.wake_url, spec.wake_url);
+        assert_eq!(active.endpoint_id, spec.endpoint_id);
+        assert_eq!(active.device_id, Some(server_dev.id()));
+
+        // Clearing server via TrustEntry::Server { server: None } again suppresses hint.
+        assert!(trust.apply(admin.set_server(&board.topic(), None, 2, [8; 16])));
+        assert_eq!(resolve_active_server(true, &trust, Some(&hint), false), None);
+    }
+
+    #[test]
+    fn wake_backoff_cooldown_exponential_and_retry_after() {
+        let mut b = WakeBackoff::new();
+        assert!(b.can_wake(1_000));
+
+        // Success starts 30 s cooldown.
+        b.record_success(1_000);
+        assert!(!b.can_wake(30_999));
+        assert_eq!(b.remaining_ms(20_000), 11_000);
+        assert!(b.can_wake(31_000));
+
+        // 429/5xx backoff: 30 s -> 60 s -> 5 min -> 5 min.
+        b.record_backoff(100_000, None);
+        assert_eq!(b.remaining_ms(100_000), 30_000);
+        b.record_backoff(200_000, None);
+        assert_eq!(b.remaining_ms(200_000), 60_000);
+        b.record_backoff(300_000, None);
+        assert_eq!(b.remaining_ms(300_000), 300_000);
+        b.record_backoff(700_000, None);
+        assert_eq!(b.remaining_ms(700_000), 300_000);
+
+        // Retry-After larger than backoff step is honored.
+        b.record_success(1_000_000);
+        b.record_backoff(1_050_000, Some(120));
+        assert_eq!(b.remaining_ms(1_050_000), 120_000);
+        assert_eq!(parse_retry_after_secs(" 45 "), Some(45));
+        assert_eq!(parse_retry_after_secs("invalid"), None);
+    }
+
+    #[test]
+    fn build_wake_request_uses_device_only_when_trusted() {
+        let key = DeviceKey::from_seed(&[21; 32]);
+        let board = BoardSecret::Legacy([0x66; 32]);
+        let untrusted = ActiveServer {
+            wake_url: "https://hint.example.com/wake".into(),
+            head_base_url: None,
+            endpoint_id: [0x77; 32],
+            device_id: None,
+            trusted: false,
+        };
+        let req_hint = build_wake_request(&untrusted, &board, Some(&key), b"addr", WakeReason::Invite, 1000, [1; 16]);
+        assert!(matches!(req_hint.auth, WakeAuthJson::Link { .. }), "untrusted hint must never send device auth");
+
+        let trusted = ActiveServer { trusted: true, device_id: Some([0x88; 32]), ..untrusted };
+        let req_dev = build_wake_request(&trusted, &board, Some(&key), b"addr", WakeReason::Edit, 1000, [2; 16]);
+        assert!(matches!(req_dev.auth, WakeAuthJson::Device { .. }));
+
+        let req_no_key = build_wake_request(&trusted, &board, None, b"addr", WakeReason::Catchup, 1000, [3; 16]);
+        assert!(matches!(req_no_key.auth, WakeAuthJson::Link { .. }));
     }
 }
