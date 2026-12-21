@@ -1885,6 +1885,41 @@ fn finalize_staged_blob(
     peer.complete_blob_materialization(dir, rel, version, manifest)
 }
 
+fn apply_blob_progress_event(
+    progress: &mut ProgressTracker,
+    in_flight_blobs: &HashSet<BlobHash>,
+    peer: &TreePeer,
+    ev: BlobProgressEvent,
+) {
+    // `blob_progress_rx` and `blob_done_rx` are separate channels in `tokio::select!`.
+    // If `blob_done_rx` already completed/failed and removed `ev.file_hash` from
+    // `in_flight_blobs`, ignore stale `Receiving` progress events so they cannot
+    // re-populate `progress.in_flight` and hang `wait_converged()`.
+    if ev.direction == riftpipe_core::sync::progress::TransferDirection::Receiving
+        && !in_flight_blobs.contains(&ev.file_hash)
+    {
+        return;
+    }
+    let path = ev.path.unwrap_or_else(|| {
+        peer.active_blob_manifests()
+            .iter()
+            .find(|(_, (_, m))| m.file_hash == ev.file_hash)
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default()
+    });
+    progress.record_blob_progress(
+        ev.peer_id,
+        ev.file_hash,
+        path,
+        ev.direction,
+        ev.total_bytes,
+        ev.transferred_bytes,
+        ev.chunks_done,
+        ev.chunks_total,
+        ev.finished,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_spawn_blob_fetches(
     peer: &mut TreePeer,
@@ -2808,24 +2843,7 @@ async fn run_inner(
                     batch.push(ev);
                 }
                 for ev in batch {
-                    let path = ev.path.unwrap_or_else(|| {
-                        peer.active_blob_manifests()
-                            .iter()
-                            .find(|(_, (_, m))| m.file_hash == ev.file_hash)
-                            .map(|(p, _)| p.clone())
-                            .unwrap_or_default()
-                    });
-                    progress.record_blob_progress(
-                        ev.peer_id,
-                        ev.file_hash,
-                        path,
-                        ev.direction,
-                        ev.total_bytes,
-                        ev.transferred_bytes,
-                        ev.chunks_done,
-                        ev.chunks_total,
-                        ev.finished,
-                    );
+                    apply_blob_progress_event(&mut progress, &in_flight_blobs, peer, ev);
                 }
                 let nb: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
                 publish_progress(&progress_tx, &progress, peer, &out, &net_counters, blob_router.counters(), &nb);
@@ -2839,6 +2857,11 @@ async fn run_inner(
             }
             // Background `BLOB_ALPN` download completion: re-check liveness, commit, and advertise Hello.
             Some((rel, version, manifest, fetch_res)) = blob_done_rx.recv() => {
+                // Drain any queued progress updates before clearing so bytes_received deltas
+                // from the completed fetch are preserved without re-inserting into in_flight.
+                while let Ok(ev) = blob_progress_rx.try_recv() {
+                    apply_blob_progress_event(&mut progress, &in_flight_blobs, peer, ev);
+                }
                 in_flight_blobs.remove(&manifest.file_hash);
                 progress.clear_in_flight_receive(&manifest.file_hash);
                 match fetch_res {
@@ -5299,5 +5322,125 @@ mod tests {
         backoff.clear_all();
         assert!(backoff.can_attempt(&h1, t5));
         assert!(backoff.can_attempt(&h2, t5));
+    }
+
+    #[test]
+    fn stale_receiving_blob_progress_after_completion_does_not_hang_convergence() {
+        use riftpipe_core::sync::confirm::{PeerSyncConfirm, SyncConfirmSnapshot};
+        use riftpipe_core::sync::progress::TransferDirection;
+        use std::collections::BTreeMap;
+
+        let peer_id = [9u8; 32];
+        let file_hash = [42u8; 32];
+        let peer = TreePeer::new();
+        let mut progress = ProgressTracker::new();
+        let mut in_flight_blobs = HashSet::new();
+        in_flight_blobs.insert(file_hash);
+
+        let mut confirm_peers = BTreeMap::new();
+        confirm_peers.insert(
+            peer_id,
+            PeerSyncConfirm {
+                peer: peer_id,
+                observed_at_ms: 100,
+                paths: BTreeMap::new(),
+                all_local_synced: true,
+                peer_ahead: false,
+            },
+        );
+        let confirm = SyncConfirmSnapshot {
+            local_wal_writer: "local".to_string(),
+            local_generation: 1,
+            peers: confirm_peers,
+            relayed: None,
+        };
+
+        // While in_flight_blobs tracks the fetch, progress populates in_flight and blocks convergence.
+        apply_blob_progress_event(
+            &mut progress,
+            &in_flight_blobs,
+            &peer,
+            BlobProgressEvent {
+                peer_id,
+                file_hash,
+                path: Some("bin/archive.bin".to_string()),
+                direction: TransferDirection::Receiving,
+                total_bytes: 1024,
+                transferred_bytes: 512,
+                chunks_done: 1,
+                chunks_total: 2,
+                finished: false,
+            },
+        );
+        let snap = progress.snapshot(&confirm, 0, 0, 0, 512, 0, 0, &[peer_id], 101);
+        assert_eq!(snap.in_flight.len(), 1);
+        assert!(!crate::sync::progress::is_converged(&confirm, &snap, 1));
+
+        // Simulate blob_done_rx winning the select! race (completion or failure).
+        in_flight_blobs.remove(&file_hash);
+        progress.clear_in_flight_receive(&file_hash);
+
+        // A stale queued Receiving event with finished: false arrives afterward and MUST be ignored.
+        apply_blob_progress_event(
+            &mut progress,
+            &in_flight_blobs,
+            &peer,
+            BlobProgressEvent {
+                peer_id,
+                file_hash,
+                path: Some("bin/archive.bin".to_string()),
+                direction: TransferDirection::Receiving,
+                total_bytes: 1024,
+                transferred_bytes: 768,
+                chunks_done: 1,
+                chunks_total: 2,
+                finished: false,
+            },
+        );
+        let snap_after = progress.snapshot(&confirm, 0, 0, 0, 1024, 0, 0, &[peer_id], 102);
+        assert!(
+            snap_after.in_flight.is_empty(),
+            "stale Receiving event must not re-populate in_flight"
+        );
+        assert!(crate::sync::progress::is_converged(&confirm, &snap_after, 1));
+
+        // Sending events are not gated by in_flight_blobs and clear cleanly when finished: true arrives.
+        apply_blob_progress_event(
+            &mut progress,
+            &in_flight_blobs,
+            &peer,
+            BlobProgressEvent {
+                peer_id,
+                file_hash,
+                path: Some("bin/archive.bin".to_string()),
+                direction: TransferDirection::Sending,
+                total_bytes: 1024,
+                transferred_bytes: 512,
+                chunks_done: 1,
+                chunks_total: 2,
+                finished: false,
+            },
+        );
+        let snap_sending = progress.snapshot(&confirm, 0, 0, 512, 1024, 0, 0, &[peer_id], 103);
+        assert_eq!(snap_sending.in_flight.len(), 1);
+        apply_blob_progress_event(
+            &mut progress,
+            &in_flight_blobs,
+            &peer,
+            BlobProgressEvent {
+                peer_id,
+                file_hash,
+                path: Some("bin/archive.bin".to_string()),
+                direction: TransferDirection::Sending,
+                total_bytes: 1024,
+                transferred_bytes: 512,
+                chunks_done: 1,
+                chunks_total: 2,
+                finished: true,
+            },
+        );
+        let snap_sent = progress.snapshot(&confirm, 0, 0, 512, 1024, 0, 0, &[peer_id], 104);
+        assert!(snap_sent.in_flight.is_empty());
+        assert!(crate::sync::progress::is_converged(&confirm, &snap_sent, 1));
     }
 }
