@@ -71,6 +71,7 @@ pub struct ServerConfig {
     pub head_base_url: Option<String>,
     pub max_boards: usize,
     pub allowed_relays: Vec<Url>,
+    pub admin_cors_origins: Vec<String>,
     pub allow_dev_urls: bool,
     pub wake_grace_secs: u64,
     pub wake_cap_secs: u64,
@@ -87,6 +88,7 @@ impl fmt::Debug for ServerConfig {
             .field("head_base_url", &self.head_base_url)
             .field("max_boards", &self.max_boards)
             .field("allowed_relays", &self.allowed_relays)
+            .field("admin_cors_origins", &self.admin_cors_origins)
             .field("allow_dev_urls", &self.allow_dev_urls)
             .field("wake_grace_secs", &self.wake_grace_secs)
             .field("wake_cap_secs", &self.wake_cap_secs)
@@ -115,6 +117,7 @@ impl ServerConfig {
             head_base_url: None,
             max_boards: DEFAULT_MAX_BOARDS,
             allowed_relays: default_allowed_relays(),
+            admin_cors_origins: Vec::new(),
             allow_dev_urls: false,
             wake_grace_secs: DEFAULT_WAKE_GRACE_SECS,
             wake_cap_secs: DEFAULT_WAKE_CAP_SECS,
@@ -154,6 +157,10 @@ impl ServerConfig {
             }
         }
 
+        if let Ok(raw) = std::env::var("ADMIN_CORS_ORIGINS") {
+            cfg.admin_cors_origins = parse_origin_list(&raw, cfg.allow_dev_urls)?;
+        }
+
         cfg.wake_grace_secs = parse_u64_env("WAKE_GRACE_SECS", DEFAULT_WAKE_GRACE_SECS)?;
         cfg.wake_cap_secs = parse_u64_env("WAKE_CAP_SECS", DEFAULT_WAKE_CAP_SECS)?;
         if cfg.wake_cap_secs == 0 || cfg.wake_cap_secs > MAX_WAKE_CAP_SECS {
@@ -183,6 +190,30 @@ impl ServerConfig {
         self.head_base_url
             .as_deref()
             .map(|base| format!("{}/{head_id}", base.trim_end_matches('/')))
+    }
+
+    /// Whether `origin` is explicitly allowed for cross-origin `/admin/*` requests.
+    ///
+    /// Never matches wildcard `*`: requires either an exact match in `admin_cors_origins`
+    /// or, when `allow_dev_urls` is enabled, a loopback `http://` origin.
+    pub fn is_allowed_admin_origin(&self, origin: &str) -> bool {
+        let Some(normalized) = normalize_origin(origin) else {
+            return false;
+        };
+        if self.admin_cors_origins.iter().any(|allowed| allowed == &normalized) {
+            return true;
+        }
+        if self.allow_dev_urls {
+            if let Ok(parsed) = Url::parse(&normalized) {
+                if parsed.scheme() == "http" {
+                    return matches!(
+                        parsed.host_str(),
+                        Some("localhost" | "127.0.0.1" | "[::1]")
+                    );
+                }
+            }
+        }
+        false
     }
 }
 
@@ -220,6 +251,55 @@ fn parse_relay_list(raw: &str) -> Result<Vec<Url>, String> {
             ));
         }
         out.push(url);
+    }
+    Ok(out)
+}
+
+fn normalize_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    match parsed.port() {
+        Some(port) => Some(format!("{}://{host}:{port}", parsed.scheme())),
+        None => Some(format!("{}://{host}", parsed.scheme())),
+    }
+}
+
+fn parse_origin_list(raw: &str, allow_dev_urls: bool) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let normalized = normalize_origin(part)
+            .ok_or_else(|| format!("invalid ADMIN_CORS_ORIGINS origin {part:?}"))?;
+        let parsed = Url::parse(&normalized)
+            .map_err(|e| format!("invalid ADMIN_CORS_ORIGINS origin {part:?}: {e}"))?;
+        let scheme_ok = parsed.scheme() == "https"
+            || (allow_dev_urls
+                && parsed.scheme() == "http"
+                && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+        if !scheme_ok {
+            return Err(format!(
+                "ADMIN_CORS_ORIGINS origin must use https:// (or loopback http:// with ALLOW_DEV_URLS): {part:?}"
+            ));
+        }
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
     }
     Ok(out)
 }
@@ -516,7 +596,19 @@ async fn load_registry_from_store(store: &BoardStore) -> Result<CachedRegistry, 
 
 /// Build the `axum::Router` for the board server.
 pub fn router(state: Arc<ServerState>) -> Router {
-    let admin_enroll = post(handle_enroll_board).layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));
+    let admin_enroll = post(handle_enroll_board)
+        .options(handle_admin_options)
+        .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            add_admin_cors_headers,
+        ));
+    let admin_delete = delete(handle_delete_board)
+        .options(handle_admin_options)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            add_admin_cors_headers,
+        ));
     let wake_route = post(handle_wake)
         .options(handle_wake_options)
         .layer(DefaultBodyLimit::max(WAKE_BODY_LIMIT))
@@ -527,7 +619,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/healthz", get(handle_healthz))
         .route("/info", info_route)
         .route("/admin/boards", admin_enroll)
-        .route("/admin/boards/{topic_hex}", delete(handle_delete_board))
+        .route("/admin/boards/{topic_hex}", admin_delete)
         .route("/wake", wake_route)
         .with_state(state)
 }
@@ -546,6 +638,54 @@ async fn add_public_cors_headers(mut resp: Response) -> Response {
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("Content-Type"),
     );
+    resp
+}
+
+async fn handle_admin_options(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    let allowed = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|origin| state.config.is_allowed_admin_origin(origin));
+    if allowed {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
+async fn add_admin_cors_headers(
+    State(state): State<Arc<ServerState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let allowed_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|origin| state.config.is_allowed_admin_origin(origin))
+        .and_then(|origin| HeaderValue::from_str(origin).ok());
+
+    let mut resp = next.run(req).await;
+    if let Some(origin_val) = allowed_origin {
+        let headers = resp.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("POST, DELETE, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+    }
     resp
 }
 
@@ -1249,10 +1389,19 @@ mod tests {
         sessions: Arc<dyn WakeSessionManager>,
     ) -> (String, Arc<ServerState>, tokio::task::JoinHandle<()>) {
         config.allow_dev_urls = true;
+        spawn_test_server_raw(dir, config, sessions).await
+    }
+
+    async fn spawn_test_server_raw(
+        dir: &std::path::Path,
+        config: ServerConfig,
+        sessions: Arc<dyn WakeSessionManager>,
+    ) -> (String, Arc<ServerState>, tokio::task::JoinHandle<()>) {
         let storage: Arc<dyn crate::server::storage::Storage> =
             Arc::new(LocalDirStorage::new(dir).unwrap());
         let crypto = StorageCrypto::new([0x5a; 32], None);
-        let store = Arc::new(BoardStore::new(storage, crypto).with_allow_dev_urls(true));
+        let store =
+            Arc::new(BoardStore::new(storage, crypto).with_allow_dev_urls(config.allow_dev_urls));
         let (identity, _) =
             crate::server::bundle::load_or_create_identity(store.storage(), store.crypto())
                 .await
@@ -1922,6 +2071,91 @@ mod tests {
         );
 
         handle2.abort();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[tokio::test]
+    async fn admin_cors_exact_origin_allowlist_and_no_wildcard() {
+        let d = temp_dir("admin-cors");
+        let mut cfg = ServerConfig::new(TEST_ADMIN_TOKEN.to_string()).unwrap();
+        cfg.admin_cors_origins = vec!["https://riftboard.example.com".to_string()];
+        cfg.allow_dev_urls = false;
+        let (base, _state, handle) =
+            spawn_test_server_raw(&d, cfg, Arc::new(StubWakeManager)).await;
+        let client = reqwest::Client::new();
+
+        // Allowlisted origin gets exact ACAO + Vary: Origin + Authorization header on preflight
+        let resp = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/admin/boards"))
+            .header("Origin", "https://riftboard.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 204);
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://riftboard.example.com")
+        );
+        assert_eq!(
+            resp.headers().get("vary").and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-headers")
+                .and_then(|v| v.to_str().ok()),
+            Some("Authorization, Content-Type")
+        );
+
+        // Unlisted origin (including loopback when allow_dev_urls=false) gets 403 and NO CORS header
+        for bad_origin in ["https://evil.example.com", "http://127.0.0.1:8141"] {
+            let resp = client
+                .request(reqwest::Method::OPTIONS, format!("{base}/admin/boards"))
+                .header("Origin", bad_origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403);
+            assert!(resp.headers().get("access-control-allow-origin").is_none());
+        }
+
+        // POST /admin/boards with unlisted origin returns 401 and NO CORS header
+        let resp = client
+            .post(format!("{base}/admin/boards"))
+            .header("Origin", "https://evil.example.com")
+            .json(&serde_json::json!({ "ticket": "bad", "claimed": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+
+        handle.abort();
+
+        // When allow_dev_urls=true, loopback http:// origins are allowed on /admin/*
+        let mut dev_cfg = ServerConfig::new(TEST_ADMIN_TOKEN.to_string()).unwrap();
+        dev_cfg.allow_dev_urls = true;
+        let (dev_base, _dev_state, dev_handle) =
+            spawn_test_server(&d, dev_cfg, Arc::new(StubWakeManager)).await;
+        let resp = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{dev_base}/admin/boards/{}", "aa".repeat(32)),
+            )
+            .header("Origin", "http://127.0.0.1:8145")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 204);
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:8145")
+        );
+        dev_handle.abort();
         std::fs::remove_dir_all(&d).ok();
     }
 }

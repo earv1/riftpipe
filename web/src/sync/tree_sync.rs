@@ -323,6 +323,7 @@ pub async fn iroh_connect(ticket: String, on_change: js_sys::Function) -> Result
         Some(board),
         server_hint,
         fresh_invite,
+        is_host,
     ));
     // Listen for requests on the board's invite links while the board is open.
     wasm_bindgen_futures::spawn_local(crate::security::invite::listen(node.clone(), board, exts, topic));
