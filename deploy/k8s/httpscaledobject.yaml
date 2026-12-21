@@ -1,0 +1,26 @@
+apiVersion: http.keda.sh/v1alpha1
+kind: HTTPScaledObject
+metadata:
+  name: riftpipe-server
+spec:
+  hosts:
+    - riftpipe-server.example.com
+  # Only wakeable endpoints are routed through KEDA. The kubelet probe path is
+  # intentionally excluded so health probes never trigger 0->1 wakes.
+  pathPrefixes:
+    - /wake
+    - /info
+    - /admin
+  scaleTargetRef:
+    name: riftpipe-server
+    kind: Deployment
+    apiVersion: apps/v1
+    service: riftpipe-server
+    port: 8080
+  # Hard-cap compute to one small pod (250m CPU / 256 MiB RAM) for cost bounding.
+  replicas:
+    min: 0
+    max: 1
+  scaledownPeriod: 60
+  timeouts:
+    responseHeader: 20s

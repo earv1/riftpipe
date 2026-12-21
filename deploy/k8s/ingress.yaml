@@ -1,0 +1,85 @@
+# Public Ingress for wakeable riftpipe-server endpoints (/wake, /info).
+# Routes through the KEDA HTTP Add-on interceptor proxy with per-IP rate limiting
+# to bound 0->1 wake floods. Do NOT route /healthz or /admin here.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: riftpipe-server
+  annotations:
+    # Example ingress-nginx per-IP rate limiting (10 req/min, burst 5) and
+    # unbuffered NDJSON streaming for held-open POST /wake responses.
+    # For Traefik or another controller, replace with equivalent Middleware.
+    nginx.ingress.kubernetes.io/limit-rpm: "10"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "1"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "90"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "90"
+spec:
+  rules:
+    - host: riftpipe-server.example.com
+      http:
+        paths:
+          - path: /wake
+            pathType: Exact
+            backend:
+              service:
+                name: keda-add-ons-http-interceptor-proxy
+                port:
+                  number: 8080
+          - path: /info
+            pathType: Exact
+            backend:
+              service:
+                name: keda-add-ons-http-interceptor-proxy
+                port:
+                  number: 8080
+---
+# Public read-only Ingress for /heads/* routed directly to S3/MinIO, bypassing
+# KEDA so head checks never wake the riftpipe-server pod.
+# Configure your bucket policy to allow anonymous s3:GetObject ONLY on heads/*
+# (keeping server/*, meta/*, and bundles/* strictly private).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: riftpipe-server-heads
+  annotations:
+    nginx.ingress.kubernetes.io/enable-cors: "true"
+    nginx.ingress.kubernetes.io/cors-allow-origin: "*"
+    nginx.ingress.kubernetes.io/cors-allow-methods: "GET, HEAD, OPTIONS"
+    nginx.ingress.kubernetes.io/rewrite-target: /riftpipe/heads/$2
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      limit_except GET HEAD OPTIONS { deny all; }
+spec:
+  rules:
+    - host: riftpipe-server.example.com
+      http:
+        paths:
+          - path: /heads(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: minio
+                port:
+                  number: 9000
+---
+# Optional internal/tailnet-only Ingress for /admin/* enrollment endpoints.
+# Restrict source IPs or attach a tailnet/VPN ingress class before exposing.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: riftpipe-server-admin
+  annotations:
+    # Example: restrict /admin to RFC1918 / Tailscale CGNAT ranges.
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8,100.64.0.0/10,192.168.0.0/16"
+spec:
+  rules:
+    - host: riftpipe-server.example.com
+      http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service:
+                name: keda-add-ons-http-interceptor-proxy
+                port:
+                  number: 8080
