@@ -56,6 +56,7 @@ pending requests / approve by safety code or id / member list) ·
 `riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]`
 (rows — `<table>/<id>/row.toml` — as JSON lines, typed by `[[table]]` hints) ·
 `riftpipe signal [--port]` ·
+`riftpipe server [add|status|remove]` (on-demand scale-to-zero board server and enrollment) ·
 `riftpipe pkarr-relay [--port 0] [--bind 127.0.0.1]` (in-memory pkarr relay
 for tests / self-hosted board discovery). The kanban app has **no server** — its board
 domain is TypeScript in the page over riftpipe's wasm file API;
@@ -105,8 +106,9 @@ src/:
   protocol: event-driven session, reconciliation, reconnection), mirror
   (file-mirror loop), folder (multiplexed reconnecting folder session), tree
   (the riftpipe_core::sync file-tree driver — wire-compatible with browser peers),
-  mesh (the iroh-gossip mesh driver — joins browser share links)
+  mesh (the iroh-gossip mesh driver — joins browser share links), wake_client (head check + wake)
   - `manifest`/`workspace` — riftpipe.toml glob→Kind rules; a folder of resources
+- `server/` — on-demand board server (`storage.rs`, `bundle.rs`, `http.rs`, `wake_loop.rs`)
 - `boards/` — local board list (`~/.config/riftpipe/boards.toml`), `riftpipe-board.toml`
   name helper, and `riftpipe boards` CLI + `boards run` multi-board runner
 - `monitor/` — metrics (one-line status to a file for tmux; connection-kind detection), process (the in-memory `process` sidecar: size+hash for all RAM resources, §17.6)
@@ -121,6 +123,12 @@ any file API: row.toml codec, query + equality index, ordered deletes) that the
 kanban board uses in the browser.
 
 ## What's done
+- **On-demand board server (`PROTOCOL_VERSION` 9, `docs/server.md`):** scale-to-zero
+  sync relay (`riftpipe server`) enrolled as a revocable `Role::Member`
+  (`TrustEntry::Server`), with `RPB1` at-rest encrypted bundles, 161-byte epoch-keyed
+  head objects (`core::sync::head`), wake/head clients (`src/sync/wake_client.rs`,
+  `web/src/wake.rs`), SSRF & rollback guards, K8s/KEDA manifests (`deploy/k8s/`), and
+  hermetic E2E suite (`cli/tests/server_e2e.rs`).
 - **DB rows as documents (roadmap item 7):** `<table>/<id>/row.toml` merges per
   field over the core record channel (`is_record_path`, `SyncMsg::Record` = index
   11, folded into protocol v7; `DurableKind::Record`/`RecordReborn` = 5/6; row
