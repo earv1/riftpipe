@@ -38,8 +38,8 @@ use riftpipe_core::security::auth_session::{AuthConfig, AuthSession};
 use riftpipe_core::security::identity::DeviceId;
 use riftpipe_core::sync::recovery::RebirthCounter;
 use riftpipe_core::sync::{
-    BlobManifest, HelloCmp, MeshMsg, PathFilter, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode,
-    SyncMsg, Syncer,
+    BlobHash, BlobManifest, HelloCmp, MeshMsg, PathFilter, SyncConfirmSnapshot, SyncConfirmTracker,
+    SyncMode, SyncMsg, Syncer,
 };
 
 use crate::sync::recovery::TextRecovery;
@@ -464,6 +464,12 @@ impl TreePeer {
     /// All currently active materialized large-file manifests indexed by relative path.
     pub fn active_blob_manifests(&self) -> &BTreeMap<String, (u64, BlobManifest)> {
         self.syncer.blob_manifests()
+    }
+
+    /// Whether `(rel, version, file_hash)` is still the active pending blob download
+    /// (not superseded by a newer manifest, LWW write, or tombstone).
+    pub fn is_blob_pending(&self, rel: &str, version: u64, file_hash: &BlobHash) -> bool {
+        self.syncer.is_blob_pending(rel, version, file_hash)
     }
 
     /// Finalize a pending blob AFTER its chunks + full-file BLAKE3 have been verified and

@@ -436,6 +436,16 @@ impl BlobStaging {
         let _ = std::fs::remove_file(&self.meta_path);
         Ok(())
     }
+
+    /// Drop the open staging handle and remove its `.part` and `.meta` files
+    /// without touching any target path on disk.
+    pub fn discard(self) {
+        let part_path = self.part_path;
+        let meta_path = self.meta_path;
+        drop(self.file);
+        let _ = std::fs::remove_file(&part_path);
+        let _ = std::fs::remove_file(&meta_path);
+    }
 }
 
 /// Remove any leftover `.part` and `.meta` staging files for `file_hash`.

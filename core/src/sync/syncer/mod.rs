@@ -357,6 +357,24 @@ impl Syncer {
         true
     }
 
+    /// Whether `(path, version, file_hash)` is still the active pending blob download
+    /// and has not been superseded by a newer manifest, LWW write, or tombstone.
+    pub fn is_blob_pending(&self, path: &str, version: u64, file_hash: &BlobHash) -> bool {
+        let matches = self
+            .pending_blobs
+            .get(path)
+            .is_some_and(|(pv, pm)| *pv == version && pm.file_hash == *file_hash);
+        if !matches {
+            return false;
+        }
+        if let Some(tomb) = self.tombs.get(path) {
+            if version <= tomb.t.version {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Pending inbound blob manifests awaiting out-of-band chunk download.
     pub fn pending_blobs(&self) -> &BTreeMap<String, (u64, BlobManifest)> {
         &self.pending_blobs

@@ -808,27 +808,30 @@ pub async fn fetch_blob_from_peer(
     Ok((chunks_fetched, bytes_fetched))
 }
 
-/// High-level resumable + deduplicated blob fetch across ordered `candidates`.
+/// High-level resumable + deduplicated blob fetch into `<state_dir>/blob-staging/`.
 ///
 /// 1. Opens `<state_dir>/blob-staging/<hash>.{part,meta}` (resuming any verified chunks).
-/// 2. Seeds matching chunks from `existing_target` and `local_blobs` (O(chunk) RAM).
+/// 2. Seeds matching chunks from `seed_target` (read-only) and `local_blobs` (O(chunk) RAM).
 /// 3. Fetches only remaining missing chunks across `candidates`, failing over on error or
 ///    tampered chunks.
-/// 4. Verifies full-file BLAKE3 and atomically commits to `target_path`.
+/// 4. Verifies the full-file BLAKE3 hash inside staging and returns `(BlobStaging, FetchSummary)`
+///    WITHOUT touching `seed_target` on disk, so the caller can re-check liveness before commit.
 #[allow(clippy::too_many_arguments)]
-pub async fn fetch_blob(
+pub async fn fetch_blob_staged(
     endpoint: &Endpoint,
     candidates: &[EndpointId],
     auth: &BlobFetchAuth,
     state_dir: &Path,
-    target_path: &Path,
+    seed_target: Option<&Path>,
     manifest: &BlobManifest,
     local_blobs: &[(PathBuf, BlobManifest)],
     counters: Option<&BlobTransferCounters>,
-) -> Result<FetchSummary, BlobFetchError> {
+) -> Result<(BlobStaging, FetchSummary), BlobFetchError> {
     let mut staging = BlobStaging::open(state_dir, manifest).map_err(BlobFetchError::Io)?;
 
-    let mut chunks_reused_local = staging.seed_from_existing_file(target_path);
+    let mut chunks_reused_local = seed_target
+        .map(|p| staging.seed_from_existing_file(p))
+        .unwrap_or(0);
     chunks_reused_local += staging.seed_from_local_blobs(local_blobs);
     if chunks_reused_local > 0 {
         if let Some(c) = counters {
@@ -864,12 +867,43 @@ pub async fn fetch_blob(
         }
     }
 
+    staging.verify_full_hash().map_err(BlobFetchError::Verify)?;
+    Ok((
+        staging,
+        FetchSummary {
+            chunks_fetched: total_fetched,
+            chunks_reused_local,
+            bytes_fetched: total_bytes,
+        },
+    ))
+}
+
+/// High-level resumable + deduplicated blob fetch across ordered `candidates`,
+/// verifying full-file BLAKE3 and atomically committing to `target_path`.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_blob(
+    endpoint: &Endpoint,
+    candidates: &[EndpointId],
+    auth: &BlobFetchAuth,
+    state_dir: &Path,
+    target_path: &Path,
+    manifest: &BlobManifest,
+    local_blobs: &[(PathBuf, BlobManifest)],
+    counters: Option<&BlobTransferCounters>,
+) -> Result<FetchSummary, BlobFetchError> {
+    let (staging, summary) = fetch_blob_staged(
+        endpoint,
+        candidates,
+        auth,
+        state_dir,
+        Some(target_path),
+        manifest,
+        local_blobs,
+        counters,
+    )
+    .await?;
     staging.commit_to(target_path).map_err(BlobFetchError::Io)?;
-    Ok(FetchSummary {
-        chunks_fetched: total_fetched,
-        chunks_reused_local,
-        bytes_fetched: total_bytes,
-    })
+    Ok(summary)
 }
 
 async fn client_handshake(
