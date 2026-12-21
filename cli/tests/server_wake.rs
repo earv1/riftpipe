@@ -1806,3 +1806,718 @@ async fn always_on_mode_syncs_and_flushes() {
     let status = server.stop_gracefully().await;
     assert!(status.success(), "--always-on server must exit cleanly on SIGTERM");
 }
+
+
+/// Counting HTTP proxy + static head-object server for client-driven wake tests.
+///
+/// Serves `GET /heads/<id>` directly from `<data_dir>/heads/<id>` (counting `head_gets`),
+/// and forwards `/info`, `/wake`, and `/admin/boards*` to `upstream_base_url` while counting
+/// `POST /wake` calls in `wake_posts`.
+struct CountingServerProxy {
+    base_url: String,
+    wake_posts: Arc<AtomicUsize>,
+    head_gets: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CountingServerProxy {
+    fn start(data_dir: PathBuf, upstream_base: String) -> Self {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind proxy tiny_http");
+        let addr = server.server_addr().to_ip().expect("proxy socket addr");
+        let base_url = format!("http://{addr}");
+        let wake_posts = Arc::new(AtomicUsize::new(0));
+        let head_gets = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let wp = wake_posts.clone();
+        let hg = head_gets.clone();
+        let st = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(35))
+                .build()
+                .expect("proxy reqwest client");
+            while !st.load(Ordering::Relaxed) {
+                let req = match server.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                let method = req.method().as_str().to_string();
+                let url_path = req.url().to_string();
+
+                if method == "GET" && url_path.starts_with("/heads/") {
+                    hg.fetch_add(1, Ordering::SeqCst);
+                    let id = url_path.trim_start_matches("/heads/");
+                    let head_file = data_dir.join("heads").join(id);
+                    match std::fs::read(&head_file) {
+                        Ok(bytes) => {
+                            let resp = tiny_http::Response::from_data(bytes).with_status_code(200);
+                            let _ = req.respond(resp);
+                        }
+                        Err(_) => {
+                            let resp = tiny_http::Response::from_string("not found")
+                                .with_status_code(404);
+                            let _ = req.respond(resp);
+                        }
+                    }
+                    continue;
+                }
+
+                if method == "POST" && url_path == "/wake" {
+                    wp.fetch_add(1, Ordering::SeqCst);
+                }
+
+                // Forward to upstream server on a background thread so concurrent requests don't block.
+                let client_c = client.clone();
+                let upstream_c = upstream_base.clone();
+                let rt_c = rt_handle.clone();
+                std::thread::spawn(move || {
+                    let mut req = req;
+                    let mut body = Vec::new();
+                    let _ = req.as_reader().read_to_end(&mut body);
+                    let auth_hdr = req
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization"))
+                        .map(|h| h.value.as_str().to_string());
+                    let ct_hdr = req
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("content-type"))
+                        .map(|h| h.value.as_str().to_string());
+
+                    let target = format!("{upstream_c}{url_path}");
+                    let res = rt_c.block_on(async move {
+                        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+                        let mut rb = client_c.request(m, &target);
+                        if let Some(a) = auth_hdr {
+                            rb = rb.header("authorization", a);
+                        }
+                        if let Some(ct) = ct_hdr {
+                            rb = rb.header("content-type", ct);
+                        }
+                        if !body.is_empty() {
+                            rb = rb.body(body);
+                        }
+                        match rb.send().await {
+                            Ok(r) => {
+                                let status = r.status().as_u16();
+                                let bytes = r.bytes().await.unwrap_or_default().to_vec();
+                                (status, bytes)
+                            }
+                            Err(e) => (502, format!("proxy error: {e}").into_bytes()),
+                        }
+                    });
+                    let resp =
+                        tiny_http::Response::from_data(res.1).with_status_code(res.0);
+                    let _ = req.respond(resp);
+                });
+            }
+        });
+
+        Self {
+            base_url,
+            wake_posts,
+            head_gets,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn heads_url(&self) -> String {
+        format!("{}/heads", self.base_url)
+    }
+
+    fn wake_url(&self) -> String {
+        format!("{}/wake", self.base_url)
+    }
+
+    fn wake_posts(&self) -> usize {
+        self.wake_posts.load(Ordering::SeqCst)
+    }
+
+    fn head_gets(&self) -> usize {
+        self.head_gets.load(Ordering::SeqCst)
+    }
+
+    fn reset_counters(&self) {
+        self.wake_posts.store(0, Ordering::SeqCst);
+        self.head_gets.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CountingServerProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl LivePeer {
+    async fn start_with_wake_opts(
+        dir: &Path,
+        board: BoardSecret,
+        relay_url: &Url,
+        device_key: DeviceKey,
+        restricted: bool,
+        initial_trust: &[TrustEntry],
+        server_hint: Option<ticket::ServerHint>,
+        fresh_invite: bool,
+    ) -> Self {
+        let binding = BoardBinding::from_secret(&board);
+        let mut peer = TreePeer::new();
+        peer.set_board(binding);
+        peer.set_allow_dev_urls(true);
+        peer.set_identity(device_key, restricted);
+        let _ = peer.restore_auth(dir);
+        for entry in initial_trust {
+            let _ = peer.add_trust(entry.clone());
+        }
+        if !initial_trust.is_empty() {
+            peer.save_auth(dir);
+        }
+
+        let conn = MeshConn::join_with(JoinOpts {
+            board,
+            bootstrap: None,
+            secret_key: None,
+            peers: PeerBook::new(board.topic()),
+            discovery: DiscoveryConfig {
+                mode: DiscoveryMode::Dht,
+                pkarr_relays: Some(Vec::new()),
+                direct_dht: false,
+            },
+            relay_only: true,
+            allowed_relays: vec![relay_url.clone()],
+        })
+        .await
+        .expect("MeshConn::join_with");
+        let _ = tokio::time::timeout(Duration::from_secs(10), conn.endpoint().online()).await;
+        let addr = EndpointAddr::from_parts(
+            conn.endpoint().id(),
+            vec![TransportAddr::Relay(RelayUrl::from(relay_url.clone()))],
+        );
+        let (tx, rx) = mpsc::unbounded_channel::<PathBuf>();
+        let mut opts = riftpipe::sync::mesh::RunOpts::default().with_watch(rx);
+        if let Some(hint) = server_hint {
+            opts = opts.with_server_hint(hint);
+        }
+        if fresh_invite {
+            opts = opts.with_fresh_invite(true);
+        }
+        let dir_owned = dir.to_path_buf();
+        let task = tokio::spawn(async move {
+            let _ = riftpipe::sync::mesh::run_with(conn, &dir_owned, &mut peer, opts).await;
+        });
+        Self {
+            dir: dir.to_path_buf(),
+            addr,
+            tx,
+            task,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_head_match_skips_wake() {
+    // Configure short wake timers for deterministic testing (nextest isolates each test process).
+    unsafe {
+        std::env::set_var("ALLOW_DEV_URLS", "1");
+        std::env::set_var("RIFTPIPE_WAKE_EDIT_SECS", "2");
+        std::env::set_var("RIFTPIPE_WAKE_MISSING_SECS", "2");
+    }
+
+    let relay = HermeticRelay::init().await;
+    let data = TempDirGuard::new("head-match-data");
+    let admin_dir = TempDirGuard::new("head-match-admin");
+
+    // Start proxy first with placeholder upstream? No, we need proxy's heads_url for server HEAD_BASE_URL.
+    // Start a dedicated static heads server + proxy: actually ServerProcess reads HEAD_BASE_URL at startup,
+    // so bind the server first, then start the proxy pointing to it, and put the proxy's heads_url in ServerSpec!
+    let server = ServerProcess::spawn(
+        data.path(),
+        &relay,
+        ServerSpawnOpts {
+            wake_grace_secs: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let proxy = CountingServerProxy::start(data.path().to_path_buf(), server.base_url().to_string());
+    let client = reqwest::Client::new();
+    let (_, info) = fetch_info(&client, proxy.base_url()).await;
+
+    let admin = DeviceKey::from_seed(&[0x61; 32]);
+    let board = BoardSecret::CreatorBound {
+        nonce: [0x62; 32],
+        creator: admin.id(),
+    };
+    let spec = riftpipe_core::security::identity::ServerSpec {
+        wake_url: proxy.wake_url(),
+        head_base_url: Some(proxy.heads_url()),
+        endpoint_id: info.endpoint_id,
+        device_id: info.device_id,
+    };
+    let trust_entries = vec![
+        admin.bound_genesis(&board.topic(), None),
+        admin.grant(info.device_id, Role::Member, [1; 16]),
+        admin.set_server(&board.topic(), Some(spec.clone()), 1, [2; 16]),
+    ];
+
+    std::fs::write(admin_dir.path().join("notes.md"), b"synced state\n").unwrap();
+
+    // Seed the server with Admin's initial state via a first live peer + explicit wake.
+    let admin_peer = LivePeer::start(
+        admin_dir.path(),
+        board,
+        &relay.relay_url,
+        DeviceKey::from_seed(&admin.seed()),
+        true,
+        &trust_entries,
+        None,
+    )
+    .await;
+    enroll_claimed_board(&client, proxy.base_url(), &board, &admin_peer.addr, &trust_entries).await;
+
+    let wake_body = build_device_wake_body(
+        &board.topic(),
+        &info.endpoint_id,
+        &admin,
+        &admin_peer.addr,
+        WakeReason::Edit,
+        now_secs(),
+        [0x11; 16],
+    );
+    let resp = client
+        .post(proxy.wake_url())
+        .json(&wake_body)
+        .send()
+        .await
+        .expect("seed wake");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let lines = parse_ndjson(&resp.text().await.unwrap());
+    assert!(
+        lines.iter().any(|l| l["status"] == "settled"),
+        "seed wake must settle: {lines:?}"
+    );
+    admin_peer.stop();
+
+    // Reset counters and start a fresh client peer with the exact same synced state.
+    // Its missing-peer timer (2s) should fire, GET the head object, observe UpToDate,
+    // and skip POST /wake completely (wake_posts stays 0).
+    proxy.reset_counters();
+    let reader_peer = LivePeer::start_with_wake_opts(
+        admin_dir.path(),
+        board,
+        &relay.relay_url,
+        DeviceKey::from_seed(&admin.seed()),
+        true,
+        &trust_entries,
+        None,
+        false,
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if proxy.head_gets() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("client must perform head check when missing-peer timer fires");
+
+    // Wait a bit more to confirm no POST /wake is sent after the head match.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        proxy.wake_posts(),
+        0,
+        "matching head object must skip POST /wake (head_gets={})",
+        proxy.head_gets()
+    );
+
+    reader_peer.stop();
+    let _ = server.stop_gracefully().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_edit_debounce_and_invite_immediate_wake() {
+    unsafe {
+        std::env::set_var("ALLOW_DEV_URLS", "1");
+        std::env::set_var("RIFTPIPE_WAKE_EDIT_SECS", "2");
+        std::env::set_var("RIFTPIPE_WAKE_MISSING_SECS", "15");
+    }
+
+    let relay = HermeticRelay::init().await;
+    let data = TempDirGuard::new("debounce-invite-data");
+    let admin_dir = TempDirGuard::new("debounce-invite-admin");
+    let joiner_dir = TempDirGuard::new("debounce-invite-joiner");
+
+    let server = ServerProcess::spawn(
+        data.path(),
+        &relay,
+        ServerSpawnOpts {
+            wake_grace_secs: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let proxy = CountingServerProxy::start(data.path().to_path_buf(), server.base_url().to_string());
+    let client = reqwest::Client::new();
+    let (_, info) = fetch_info(&client, proxy.base_url()).await;
+
+    let admin = DeviceKey::from_seed(&[0x71; 32]);
+    let board = BoardSecret::Legacy([0x72; 32]);
+    let spec = riftpipe_core::security::identity::ServerSpec {
+        wake_url: proxy.wake_url(),
+        head_base_url: Some(proxy.heads_url()),
+        endpoint_id: info.endpoint_id,
+        device_id: info.device_id,
+    };
+    let hint = ticket::ServerHint {
+        wake_url: spec.wake_url.clone(),
+        head_base_url: spec.head_base_url.clone(),
+        endpoint_id: spec.endpoint_id,
+    };
+
+    // Enroll unclaimed Open board on server with seed_device_id and perform initial seed wake
+    // so the board transitions past the pre-seed gate (`auth_caught_up = true`).
+    let admin_peer = LivePeer::start_with_wake_opts(
+        admin_dir.path(),
+        board,
+        &relay.relay_url,
+        DeviceKey::from_seed(&admin.seed()),
+        false,
+        &[],
+        Some(hint.clone()),
+        false,
+    )
+    .await;
+    let enroll_body = json!({
+        "ticket": make_ticket(&board, &admin_peer.addr),
+        "claimed": false,
+        "seed_device_id": HEXLOWER.encode(&admin.id()),
+    });
+    let eresp = client
+        .post(format!("{}/admin/boards", proxy.base_url()))
+        .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+        .json(&enroll_body)
+        .send()
+        .await
+        .expect("enroll open board");
+    assert_eq!(eresp.status(), StatusCode::OK);
+    let seed_wake = build_device_wake_body(
+        &board.topic(),
+        &info.endpoint_id,
+        &admin,
+        &admin_peer.addr,
+        WakeReason::Edit,
+        now_secs(),
+        [0x21; 16],
+    );
+    let sresp = client
+        .post(proxy.wake_url())
+        .json(&seed_wake)
+        .send()
+        .await
+        .expect("seed open board");
+    assert_eq!(sresp.status(), StatusCode::OK);
+    let seed_lines = parse_ndjson(&sresp.text().await.unwrap());
+    assert!(
+        seed_lines.iter().any(|l| l["status"] == "settled"),
+        "open board seed wake must settle: {seed_lines:?}"
+    );
+
+    // 1. Offline local edit on Admin triggers wake after the 2s edit debounce.
+    proxy.reset_counters();
+    admin_peer.write_and_notify("draft.md", b"debounced edit payload\n");
+
+    let store = open_test_store(data.path());
+    let (identity, _) = load_or_create_identity(store.storage(), store.crypto())
+        .await
+        .expect("server identity");
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            if let Ok((m, _)) = store.load_meta(&board).await {
+                if let Ok((b, _)) = store.load_bundle(&board, &m, &identity.enc_key()).await {
+                    if extract_text_file(&b, "draft.md").as_deref()
+                        == Some(b"debounced edit payload\n".as_slice())
+                    {
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "edit debounce wake did not persist draft.md (head_gets={}, wake_posts={})\nserver logs:\n{}",
+            proxy.head_gets(),
+            proxy.wake_posts(),
+            server.stderr_logs()
+        )
+    });
+    assert!(proxy.head_gets() >= 1, "head check must run before edit wake");
+    assert!(proxy.wake_posts() >= 1, "edit debounce must trigger POST /wake");
+
+    // Stop Admin so Joiner can ONLY get `draft.md` by waking the server.
+    admin_peer.stop();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // 2. Fresh t2. invite carrying ServerHint wakes immediately (0s, well before 15s missing-peer timer).
+    proxy.reset_counters();
+    let invite_started = Instant::now();
+    let joiner_key = DeviceKey::from_seed(&[0x73; 32]);
+    let joiner = LivePeer::start_with_wake_opts(
+        joiner_dir.path(),
+        board,
+        &relay.relay_url,
+        joiner_key,
+        false,
+        &[],
+        Some(hint),
+        true,
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(joiner_dir.path().join("draft.md")) {
+                if bytes == b"debounced edit payload\n" {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "fresh invite did not wake server and sync draft.md (elapsed={:?}, head_gets={}, wake_posts={})\nserver logs:\n{}",
+            invite_started.elapsed(),
+            proxy.head_gets(),
+            proxy.wake_posts(),
+            server.stderr_logs()
+        )
+    });
+    assert!(
+        invite_started.elapsed() < Duration::from_secs(12),
+        "fresh invite wake should beat 15s missing-peer delay"
+    );
+    assert!(proxy.head_gets() >= 1, "invite wake must still check head first");
+    assert!(proxy.wake_posts() >= 1, "invite mismatch must trigger POST /wake");
+
+    joiner.stop();
+    let _ = server.stop_gracefully().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_server_add_status_remove() {
+    let relay = HermeticRelay::init().await;
+    let data = TempDirGuard::new("cli-srv-data");
+    let board_dir = TempDirGuard::new("cli-srv-board");
+
+    // Bind proxy first? We need ServerProcess's base_url for proxy, and proxy's heads_url for ServerProcess.
+    // Run a tiny static head server on its own port? Even simpler: bind a TcpListener? No, CountingServerProxy
+    // only needs `data_dir` for `/heads/` and `upstream` for `/wake`, `/info`, `/admin/*`.
+    // Start a tiny static head-file server first, OR start ServerProcess with HEAD_BASE_URL set to a
+    // second tiny_http server — actually, we can just start ServerProcess with a proxy whose upstream
+    // is filled in via OnceLock! Even simpler: just start a tiny static `/heads/` server + counting proxy
+    // OR let `HEAD_BASE_URL` point directly to `heads_server` and `--url` point to `proxy/wake`.
+    let server = ServerProcess::spawn(
+        data.path(),
+        &relay,
+        ServerSpawnOpts {
+            wake_grace_secs: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    // Start a separate tiny server? No, CountingServerProxy already serves `/heads/` AND forwards `/info`!
+    // Wait: `/info` from ServerProcess returns `head_base_url: null` if `HEAD_BASE_URL` wasn't set.
+    // Let's start a tiny static `/heads/` server first, then spawn ServerProcess with `HEAD_BASE_URL`!
+    drop(server);
+
+    let heads_server = tiny_http::Server::http("127.0.0.1:0").expect("bind heads tiny_http");
+    let heads_addr = heads_server.server_addr().to_ip().expect("heads addr");
+    let heads_base_url = format!("http://{heads_addr}/heads");
+    let heads_stop = Arc::new(AtomicBool::new(false));
+    let heads_gets = Arc::new(AtomicUsize::new(0));
+    let hs_stop = heads_stop.clone();
+    let hs_gets = heads_gets.clone();
+    let hs_data = data.path().to_path_buf();
+    let heads_thread = std::thread::spawn(move || {
+        while !hs_stop.load(Ordering::Relaxed) {
+            let req = match heads_server.recv_timeout(Duration::from_millis(50)) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            hs_gets.fetch_add(1, Ordering::SeqCst);
+            let id = req.url().trim_start_matches("/heads/");
+            match std::fs::read(hs_data.join("heads").join(id)) {
+                Ok(bytes) => {
+                    let _ = req.respond(tiny_http::Response::from_data(bytes).with_status_code(200));
+                }
+                Err(_) => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string("not found").with_status_code(404),
+                    );
+                }
+            }
+        }
+    });
+
+    let server = ServerProcess::spawn(
+        data.path(),
+        &relay,
+        ServerSpawnOpts {
+            wake_grace_secs: 1,
+            head_base_url: Some(heads_base_url.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let proxy = CountingServerProxy::start(data.path().to_path_buf(), server.base_url().to_string());
+
+    // Initialize a claimed board directory with host identity + persisted .device admin + a file.
+    let admin = riftpipe::sync::mesh::load_or_create_device(board_dir.path())
+        .expect("load_or_create_device");
+    let board = BoardSecret::CreatorBound {
+        nonce: [0x82; 32],
+        creator: admin.id(),
+    };
+    let host_sk = SecretKey::generate();
+    riftpipe::sync::mesh::write_host(
+        board_dir.path(),
+        &riftpipe::sync::mesh::HostFile {
+            version: 2,
+            sk: host_sk.to_bytes(),
+            board,
+            auth_mark: 0,
+            delegated: None,
+        },
+    )
+    .expect("write_host");
+    let mut peer = TreePeer::new();
+    peer.set_board(BoardBinding::from_secret(&board));
+    peer.set_allow_dev_urls(true);
+    peer.set_identity(DeviceKey::from_seed(&admin.seed()), true);
+    assert!(!peer.claim_self(board_dir.path()).is_empty());
+    peer.save_auth(board_dir.path());
+    std::fs::write(board_dir.path().join("README.md"), b"cli server lifecycle\n").unwrap();
+
+    let run_cli = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_riftpipe"));
+        cmd.args(args)
+            .env("ALLOW_DEV_URLS", "1")
+            .env("RIFTPIPE_IROH_RELAY", relay.relay_url.as_str())
+            .env("RIFTPIPE_PORTMAPPER", "off");
+        if let Some(pkarr) = &relay.pkarr_url {
+            cmd.env("RIFTPIPE_IROH_PKARR", pkarr);
+        } else {
+            cmd.env_remove("RIFTPIPE_IROH_PKARR");
+        }
+        cmd.output().expect("run riftpipe cli")
+    };
+
+    // 1. `riftpipe server add <dir> --url <proxy/wake> --token <ADMIN_TOKEN>`
+    let add_out = run_cli(&[
+        "server",
+        "add",
+        board_dir.path().to_str().unwrap(),
+        "--url",
+        &proxy.wake_url(),
+        "--token",
+        TEST_ADMIN_TOKEN,
+    ]);
+    assert!(
+        add_out.status.success(),
+        "riftpipe server add failed:\nstdout: {}\nstderr: {}\nserver logs:\n{}",
+        String::from_utf8_lossy(&add_out.stdout),
+        String::from_utf8_lossy(&add_out.stderr),
+        server.stderr_logs()
+    );
+    assert!(
+        proxy.wake_posts() >= 1,
+        "server add must perform initial seed wake"
+    );
+
+    // 2. `riftpipe server status <dir>` reads updated_ms from head object WITHOUT waking.
+    proxy.reset_counters();
+    heads_gets.store(0, Ordering::SeqCst);
+    let status_out = run_cli(&["server", "status", board_dir.path().to_str().unwrap()]);
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_out.status.success(),
+        "riftpipe server status failed:\nstdout: {status_stdout}\nstderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    assert_eq!(
+        proxy.wake_posts(),
+        0,
+        "riftpipe server status must NEVER call POST /wake"
+    );
+    assert!(
+        heads_gets.load(Ordering::SeqCst) >= 1,
+        "riftpipe server status must GET the head object"
+    );
+    assert!(
+        status_stdout.contains("up-to-date") || status_stdout.contains("up_to_date"),
+        "expected up-to-date in server status output, got:\n{status_stdout}"
+    );
+
+    // 3. `riftpipe server remove <dir> --token <ADMIN_TOKEN>` revokes server, rotates epoch, deletes board.
+    let remove_out = run_cli(&[
+        "server",
+        "remove",
+        board_dir.path().to_str().unwrap(),
+        "--token",
+        TEST_ADMIN_TOKEN,
+    ]);
+    assert!(
+        remove_out.status.success(),
+        "riftpipe server remove failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&remove_out.stdout),
+        String::from_utf8_lossy(&remove_out.stderr)
+    );
+
+    // Verify local trust log no longer has a configured server and server device was revoked.
+    let mut verify_peer = TreePeer::new();
+    verify_peer.set_board(BoardBinding::from_secret(&board));
+    verify_peer.set_allow_dev_urls(true);
+    verify_peer.set_identity(DeviceKey::from_seed(&admin.seed()), true);
+    let _ = verify_peer.restore_auth(board_dir.path());
+    assert!(
+        verify_peer.trust_log().server().is_none(),
+        "server must be cleared from TrustLog after remove"
+    );
+
+    // Verify server deleted the board's metadata and head object.
+    let store = open_test_store(data.path());
+    assert!(
+        store.load_meta(&board).await.is_err(),
+        "board metadata must be deleted on server after `riftpipe server remove`"
+    );
+    assert!(
+        store.storage().get(&head_key(&board), 1024).await.is_err(),
+        "board head object must be deleted on server after `riftpipe server remove`"
+    );
+
+    heads_stop.store(true, Ordering::Relaxed);
+    let _ = heads_thread.join();
+    let _ = server.stop_gracefully().await;
+}

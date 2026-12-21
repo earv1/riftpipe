@@ -502,4 +502,40 @@ mod tests {
         assert!(!b.can_wake(1_099_999));
         assert!(b.can_wake(1_100_000));
     }
+
+    #[wasm_bindgen_test]
+    fn inbox_overflow_propagates_and_clears_when_drained() {
+        use riftpipe_core::security::auth_session::{AuthConfig, AuthSession};
+        use riftpipe_core::security::onboard::JoinRequest;
+        use riftpipe_core::sync::{sign_inbox_overflow, MeshMsg};
+
+        let founder = DeviceKey::from_seed(&[21; 32]);
+        let server_key = DeviceKey::from_seed(&[22; 32]);
+        let requester = DeviceKey::from_seed(&[23; 32]);
+        let board = BoardSecret::CreatorBound {
+            nonce: [0x44; 32],
+            creator: founder.id(),
+        };
+        let binding = BoardBinding::from_secret(&board);
+
+        let mut admin_sess = AuthSession::new(AuthConfig::browser());
+        admin_sess.set_board(binding);
+        admin_sess.set_identity(DeviceKey::from_seed(&founder.seed()), false, None);
+        assert!(admin_sess.claim(None).is_some());
+        let _ = admin_sess.grant(server_key.id(), Role::Member, [9; 16]);
+        assert!(!admin_sess.inbox_overflow());
+
+        // Receive a pending join request and an authenticated InboxOverflow from an authorized peer.
+        let req = JoinRequest::create(&requester, "bob");
+        let _ = admin_sess.accept(MeshMsg::Request(req), 1_000);
+        let overflow_msg = sign_inbox_overflow(&server_key, &board.topic());
+        let fx = admin_sess.accept(overflow_msg, 1_100);
+        assert!(fx.auth_changed);
+        assert!(admin_sess.inbox_overflow());
+
+        // Draining the pending inbox clears inbox_overflow.
+        let _ = admin_sess.grant(requester.id(), Role::Member, [10; 16]);
+        assert!(admin_sess.pending_requests().is_empty());
+        assert!(!admin_sess.inbox_overflow());
+    }
 }

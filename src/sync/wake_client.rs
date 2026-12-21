@@ -509,6 +509,7 @@ pub async fn server_add_board(
     ));
     peer.set_allow_dev_urls(allow_dev);
     peer.set_identity(DeviceKey::from_seed(&device_key.seed()), false);
+    let _ = peer.restore_auth(dir);
     peer.recover_auth(dir)
         .map_err(|e| format!("failed to recover auth state in {}: {e}", dir.display()))?;
     peer.seed(dir);
@@ -651,6 +652,7 @@ pub async fn server_remove_board(
     ));
     peer.set_allow_dev_urls(allow_dev);
     peer.set_identity(DeviceKey::from_seed(&device_key.seed()), false);
+    let _ = peer.restore_auth(dir);
     peer.recover_auth(dir)
         .map_err(|e| format!("failed to recover auth state in {}: {e}", dir.display()))?;
 
@@ -689,6 +691,7 @@ pub async fn server_status_board(
     if let Ok(key) = crate::sync::mesh::load_or_create_device(dir) {
         peer.set_identity(DeviceKey::from_seed(&key.seed()), false);
     }
+    let _ = peer.restore_auth(dir);
     peer.recover_auth(dir)
         .map_err(|e| format!("failed to recover auth state in {}: {e}", dir.display()))?;
     peer.seed(dir);
