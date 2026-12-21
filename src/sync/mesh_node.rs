@@ -243,8 +243,10 @@ mod tests {
     }
 
     fn hermetic_net(relay_url: &RelayUrl, pkarr_url: &str) -> (DiscoveryConfig, IrohNet) {
-        let mut discovery = DiscoveryConfig::default();
-        discovery.pkarr_relays = Some(vec![pkarr_url.to_string()]);
+        let discovery = DiscoveryConfig {
+            pkarr_relays: Some(vec![pkarr_url.to_string()]),
+            ..Default::default()
+        };
         let iroh_net = IrohNet {
             relay: Some(relay_url.clone()),
             pkarr: Some(pkarr_url.parse().expect("pkarr url")),
@@ -263,7 +265,7 @@ mod tests {
     async fn mesh_node_multiplexes_two_boards_and_invite_hosts_on_one_endpoint() {
         let (_relay, relay_url) = local_relay().await;
         let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
-        let (discovery, iroh_net) = hermetic_net(&relay_url, &pkarr.url());
+        let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
 
         let dir1 = temp_dir("share1");
         let dir2 = temp_dir("share2");

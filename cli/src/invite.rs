@@ -8,18 +8,19 @@ use std::path::{Path, PathBuf};
 use riftpipe::net::rendezvous::DiscoveryConfig;
 use riftpipe::net::transport::IrohNet;
 use riftpipe::security::invite::{
-    create_invite_on_disk, hex_encode, list_live_invites, load_auth_session, now_ms, parse_hex,
-    revoke_invite_on_disk, InviteHost, InviteHostConfig, InviteJoinConfig, InviteJoiner,
+    create_invite_with_opts, hex_encode, list_live_invites, load_auth_session, now_ms, parse_hex,
+    revoke_invite_on_disk, CreateInviteOpts, InviteHost, InviteHostConfig, InviteJoinConfig,
+    InviteJoiner,
 };
 use riftpipe::sync::mesh::{load_or_create_device, read_host, HostFile};
 use riftpipe_core::security::identity::{DeviceId, DeviceKey};
-use riftpipe_core::security::invite::{InviteId, InviteOutcome, INVITE_TTL_MS};
+use riftpipe_core::security::invite::{ApprovalPolicy, InviteId, InviteOutcome, INVITE_TTL_MS};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use url::Url;
 
 pub async fn run(args: &[String]) -> i32 {
     match args.get(2).map(String::as_str) {
-        Some("create") => cmd_create(&args[3..]),
+        Some("create" | "add") => cmd_create(&args[3..]),
         Some("list") => cmd_list(&args[3..]),
         Some("revoke") => cmd_revoke(&args[3..]),
         Some("serve") => cmd_serve(&args[3..]).await,
@@ -38,10 +39,10 @@ pub async fn run(args: &[String]) -> i32 {
 
 fn print_usage() {
     eprintln!("usage:");
-    eprintln!("  riftpipe invite create <dir> [--ttl <dur>] [--target <name>] [--title <text>] [--by <name>]");
-    eprintln!("  riftpipe invite list <dir> [--json]");
-    eprintln!("  riftpipe invite revoke <dir> <invite-id>");
-    eprintln!("  riftpipe invite serve <dir> [--by <name>] [--approve <device-hex>]... [--deny <device-hex>]... [--relay <url>] [--pkarr-relay <url>]...");
+    eprintln!("  riftpipe invite create|add [<dir>] [--state-dir <path>] [--ttl <dur>] [--max-uses <N|unlimited>] [--auto-approve] [--target <name>] [--title <text>] [--by <name>]");
+    eprintln!("  riftpipe invite list [<dir>] [--state-dir <path>] [--json]");
+    eprintln!("  riftpipe invite revoke [<dir>] <invite-id> [--state-dir <path>]");
+    eprintln!("  riftpipe invite serve [<dir>] [--state-dir <path>] [--by <name>] [--approve <device-hex>]... [--deny <device-hex>]... [--relay <url>] [--pkarr-relay <url>]...");
     eprintln!("  riftpipe invite join <inv1-link> [--dir <dir>] [--name <text>] [--relay <url>] [--pkarr-relay <url>]...");
     eprintln!();
     eprintln!("  --ttl <dur>  duration like 30s, 15m, 2h, 7d (or plain seconds); default 24h");
@@ -134,14 +135,25 @@ fn build_net_config(
 
 fn cmd_create(args: &[String]) -> i32 {
     let mut dir: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
     let mut ttl_ms = INVITE_TTL_MS;
     let mut target: Option<String> = None;
     let mut title = String::new();
     let mut by_name = String::new();
+    let mut max_uses: Option<u32> = None;
+    let mut approval = ApprovalPolicy::Manual;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] invite create: --state-dir requires a path");
+                    return 2;
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--ttl" => {
                 let Some(v) = args.get(i + 1) else {
                     eprintln!("[riftpipe] invite create: --ttl requires a value");
@@ -155,6 +167,28 @@ fn cmd_create(args: &[String]) -> i32 {
                     }
                 }
                 i += 2;
+            }
+            "--max-uses" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] invite create: --max-uses requires <N|unlimited>");
+                    return 2;
+                };
+                if v.eq_ignore_ascii_case("unlimited") {
+                    max_uses = None;
+                } else {
+                    match v.parse::<u32>() {
+                        Ok(n) if n > 0 => max_uses = Some(n),
+                        _ => {
+                            eprintln!("[riftpipe] invite create: invalid --max-uses {v:?} (expected positive integer or `unlimited`)");
+                            return 2;
+                        }
+                    }
+                }
+                i += 2;
+            }
+            "--auto-approve" => {
+                approval = ApprovalPolicy::Auto;
+                i += 1;
             }
             "--target" => {
                 let Some(v) = args.get(i + 1) else {
@@ -199,8 +233,8 @@ fn cmd_create(args: &[String]) -> i32 {
         }
     }
 
-    let Some(dir) = dir else {
-        eprintln!("[riftpipe] invite create: <dir> is required");
+    let Some(dir) = state_dir.or(dir) else {
+        eprintln!("[riftpipe] invite create: <dir> or --state-dir is required");
         print_usage();
         return 2;
     };
@@ -227,17 +261,16 @@ fn cmd_create(args: &[String]) -> i32 {
         }
     };
 
-    match create_invite_on_disk(
-        &dir,
-        &host.board,
-        &auth,
-        &key,
+    let opts = CreateInviteOpts {
         ttl_ms,
-        target.as_deref(),
-        (!title.is_empty()).then_some(title.as_str()),
-        (!by_name.is_empty()).then_some(by_name.as_str()),
-        now_ms(),
-    ) {
+        target: target.as_deref(),
+        title: (!title.is_empty()).then_some(title.as_str()),
+        by_name: (!by_name.is_empty()).then_some(by_name.as_str()),
+        max_uses,
+        approval,
+    };
+
+    match create_invite_with_opts(&dir, &host.board, &auth, &key, opts, now_ms()) {
         Ok((link, _rec)) => {
             println!("{}", link.encode());
             0
@@ -251,11 +284,24 @@ fn cmd_create(args: &[String]) -> i32 {
 
 fn cmd_list(args: &[String]) -> i32 {
     let mut dir: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
     let mut json = false;
 
-    for a in args {
-        match a.as_str() {
-            "--json" => json = true,
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] invite list: --state-dir requires a path");
+                    return 2;
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
             "-h" | "--help" => {
                 print_usage();
                 return 0;
@@ -264,7 +310,10 @@ fn cmd_list(args: &[String]) -> i32 {
                 eprintln!("[riftpipe] invite list: unknown flag {s:?}");
                 return 2;
             }
-            s if dir.is_none() => dir = Some(PathBuf::from(s)),
+            s if dir.is_none() => {
+                dir = Some(PathBuf::from(s));
+                i += 1;
+            }
             s => {
                 eprintln!("[riftpipe] invite list: unexpected argument {s:?}");
                 return 2;
@@ -272,8 +321,8 @@ fn cmd_list(args: &[String]) -> i32 {
         }
     }
 
-    let Some(dir) = dir else {
-        eprintln!("[riftpipe] invite list: <dir> is required");
+    let Some(dir) = state_dir.or(dir) else {
+        eprintln!("[riftpipe] invite list: <dir> or --state-dir is required");
         print_usage();
         return 2;
     };
@@ -327,18 +376,33 @@ fn cmd_list(args: &[String]) -> i32 {
             inv.by_name.as_str()
         };
         let title = if inv.title.is_empty() { "-" } else { inv.title.as_str() };
+        let max_label = inv
+            .max_uses
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "unlimited".to_string());
+        let approval_label = if inv.auto_approve { "auto" } else { "manual" };
         println!(
-            "{}  expires={}s  by={}  target={}  title={}",
-            inv.id, rem_s, by, target, title
+            "{}  expires={}s  uses={}/{}  approval={}  by={}  target={}  title={}",
+            inv.id, rem_s, inv.uses, max_label, approval_label, by, target, title
         );
     }
     0
 }
 
 fn cmd_revoke(args: &[String]) -> i32 {
+    let mut state_dir: Option<PathBuf> = None;
     let mut pos: Vec<&str> = Vec::new();
-    for a in args {
-        match a.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] invite revoke: --state-dir requires a path");
+                    return 2;
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
             "-h" | "--help" => {
                 print_usage();
                 return 0;
@@ -347,17 +411,25 @@ fn cmd_revoke(args: &[String]) -> i32 {
                 eprintln!("[riftpipe] invite revoke: unknown flag {s:?}");
                 return 2;
             }
-            s => pos.push(s),
+            s => {
+                pos.push(s);
+                i += 1;
+            }
         }
     }
 
-    let [dir_s, id_s] = pos.as_slice() else {
-        eprintln!("[riftpipe] invite revoke: expected <dir> <invite-id>");
-        print_usage();
-        return 2;
+    let (dir_buf, id_s): (PathBuf, &str) = match (state_dir, pos.as_slice()) {
+        (Some(sd), [id]) => (sd, *id),
+        (Some(sd), [_dir, id]) => (sd, *id),
+        (None, [dir_s, id]) => (PathBuf::from(dir_s), *id),
+        _ => {
+            eprintln!("[riftpipe] invite revoke: expected [<dir>] <invite-id> [--state-dir <path>]");
+            print_usage();
+            return 2;
+        }
     };
 
-    let dir = Path::new(dir_s);
+    let dir = dir_buf.as_path();
     let Some(invite_id): Option<InviteId> = parse_hex::<16>(id_s) else {
         eprintln!("[riftpipe] invite revoke: invalid invite-id {id_s:?} (expected 32 hex chars)");
         return 2;
@@ -402,6 +474,7 @@ fn cmd_revoke(args: &[String]) -> i32 {
 
 async fn cmd_serve(args: &[String]) -> i32 {
     let mut dir: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
     let mut by_name = String::new();
     let mut auto_approve: HashSet<DeviceId> = HashSet::new();
     let mut auto_deny: HashSet<DeviceId> = HashSet::new();
@@ -411,6 +484,14 @@ async fn cmd_serve(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] invite serve: --state-dir requires a path");
+                    return 2;
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--by" => {
                 let Some(v) = args.get(i + 1) else {
                     eprintln!("[riftpipe] invite serve: --by requires a value");
@@ -478,8 +559,8 @@ async fn cmd_serve(args: &[String]) -> i32 {
         }
     }
 
-    let Some(dir) = dir else {
-        eprintln!("[riftpipe] invite serve: <dir> is required");
+    let Some(dir) = state_dir.or(dir) else {
+        eprintln!("[riftpipe] invite serve: <dir> or --state-dir is required");
         print_usage();
         return 2;
     };

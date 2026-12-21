@@ -1295,12 +1295,13 @@ pub async fn join_and_run_with_opts(
     peer: &mut TreePeer,
     mut opts: RunOpts,
 ) -> Result<()> {
+    let state_dir = opts.state_dir.as_deref().unwrap_or(dir);
     let conn = match opts.shutdown.as_mut() {
         Some(stop) => tokio::select! {
-            r = join_mesh_conn(board, host_addr, discovery, dir) => r?,
+            r = join_mesh_conn(board, host_addr, discovery, state_dir) => r?,
             _ = stop => return Ok(()),
         },
-        None => join_mesh_conn(board, host_addr, discovery, dir).await?,
+        None => join_mesh_conn(board, host_addr, discovery, state_dir).await?,
     };
     run_with(conn, dir, peer, opts).await
 }

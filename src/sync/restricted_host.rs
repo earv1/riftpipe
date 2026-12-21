@@ -169,7 +169,7 @@ impl RestrictedHost {
 
         let invite_cfg = InviteHostConfig {
             dir: layout.state_dir().to_path_buf(),
-            board: host.board.clone(),
+            board: host.board,
             exts: cfg.exts,
             discovery: node.discovery().clone(),
             iroh_net: None,
@@ -230,7 +230,7 @@ impl RestrictedHost {
     }
 
     pub fn board_secret(&self) -> BoardSecret {
-        self.host.board.clone()
+        self.host.board
     }
 
     pub fn device_id(&self) -> DeviceId {
@@ -389,8 +389,10 @@ mod tests {
     }
 
     fn hermetic_net(relay_url: &RelayUrl, pkarr_url: &str) -> (DiscoveryConfig, IrohNet) {
-        let mut discovery = DiscoveryConfig::default();
-        discovery.pkarr_relays = Some(vec![pkarr_url.to_string()]);
+        let discovery = DiscoveryConfig {
+            pkarr_relays: Some(vec![pkarr_url.to_string()]),
+            ..Default::default()
+        };
         let iroh_net = IrohNet {
             relay: Some(relay_url.clone()),
             pkarr: Some(pkarr_url.parse().expect("pkarr url")),
