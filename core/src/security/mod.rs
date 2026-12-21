@@ -11,5 +11,6 @@ pub mod invite;
 pub mod keywrap;
 pub mod onboard;
 pub mod passkey;
+pub mod pickup;
 pub mod provenance;
 pub mod ticket;
