@@ -76,6 +76,7 @@ pub use riftpipe_core::sync::{
     PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
 };
 pub use crate::sync::checkpoint::{read_checkpoint, write_checkpoint};
+pub use crate::sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
 use riftpipe_core::sync::{MeshMsg, PeerVersion, PROTOCOL_VERSION};
 
 use crate::net::mesh_address_lookup::MeshAddressLookup;
@@ -690,11 +691,16 @@ pub(crate) async fn note_addr(endpoint: &Endpoint, book: &mut PeerBook, id: Endp
     book.set_addr(*id.as_bytes(), rendezvous::encode_addrs(addrs.iter()))
 }
 
+enum EndpointOwner {
+    Owned(Router),
+    Shared(#[allow(dead_code)] MeshNode),
+}
+
 /// A joined gossip mesh for one shared tree: our endpoint (persisted or fresh identity),
-/// the spawned router, the split topic handles, and the frame cipher.
+/// the spawned or shared router, the split topic handles, and the frame cipher.
 pub struct MeshConn {
     endpoint: Endpoint,
-    _router: Router,
+    owner: EndpointOwner,
     _gossip: Gossip,
     sender: GossipSender,
     receiver: GossipReceiver,
@@ -833,7 +839,83 @@ impl MeshConn {
         let cipher = board.mesh_cipher();
         Ok(MeshConn {
             endpoint,
-            _router: router,
+            owner: EndpointOwner::Owned(router),
+            _gossip: gossip,
+            sender,
+            receiver,
+            my_id,
+            bootstrap: bootstrap_id,
+            cipher,
+            peers,
+            board,
+            binding: BoardBinding::from_secret(&board),
+            blackout: Arc::default(),
+            rendezvous,
+            lookup,
+            relay_only,
+            allowed_relays,
+        })
+    }
+
+    /// Attach a single board topic to an existing shared [`MeshNode`] without binding
+    /// a new endpoint or router. Dropping or shutting down the resulting [`MeshConn`]
+    /// unsubscribes this topic while leaving `node` running for sibling topics.
+    pub(crate) async fn attach_to_node(node: MeshNode, opts: TopicJoinOpts) -> Result<MeshConn> {
+        let TopicJoinOpts { board, bootstrap, peers, discovery } = opts;
+        let relay_only = node.relay_only();
+        let allowed_relays = node.allowed_relays().to_vec();
+        let lookup = node.lookup().clone();
+        let endpoint = node.endpoint().clone();
+        let gossip = node.gossip().clone();
+        let my_id = endpoint.id();
+
+        let mut boot = Vec::new();
+        if let Some(addr) = &bootstrap {
+            boot.push(addr.id);
+            if relay_only {
+                let clean = sanitize_peer_addr(addr, &allowed_relays);
+                if !clean.addrs.is_empty() {
+                    lookup.add_endpoint_addr(clean);
+                }
+            } else {
+                lookup.add_endpoint_addr(addr.clone());
+            }
+        }
+        let bootstrap_id = bootstrap.map(|a| a.id);
+
+        seed_lookup(&lookup, &peers, *my_id.as_bytes(), relay_only, &allowed_relays);
+        for id in peers.ids() {
+            if let Ok(pid) = EndpointId::from_bytes(id) {
+                if pid != my_id && !boot.contains(&pid) {
+                    boot.push(pid);
+                }
+            }
+        }
+
+        let topic = gossip
+            .subscribe(topic_of(&board), vec![])
+            .await
+            .map_err(anyerr)?;
+        let (sender, receiver) = topic.split();
+        let effective_discovery = discovery.as_ref().unwrap_or(node.discovery());
+        let rendezvous = if relay_only {
+            None
+        } else {
+            Rendezvous::spawn_for(
+                endpoint.clone(),
+                lookup.clone(),
+                sender.clone(),
+                board,
+                effective_discovery,
+            )
+        };
+        if !boot.is_empty() {
+            sender.join_peers(boot).await.map_err(anyerr)?;
+        }
+        let cipher = board.mesh_cipher();
+        Ok(MeshConn {
+            endpoint,
+            owner: EndpointOwner::Shared(node),
             _gossip: gossip,
             sender,
             receiver,
@@ -1646,7 +1728,7 @@ async fn run_inner(
     // drop them here). Underscore-named bindings live to end of scope.
     let MeshConn {
         endpoint,
-        _router,
+        owner,
         _gossip,
         sender,
         mut receiver,
@@ -1950,7 +2032,7 @@ async fn run_inner(
                 if !out.flush(SHUTDOWN_FLUSH).await {
                     eprintln!("[mesh] shutdown: queued messages not all sent within {SHUTDOWN_FLUSH:?}");
                 }
-                return Ok(());
+                break;
             }
             // Local edits → broadcast (the watcher feeds paths into `watch_rx`).
             ev = recv_watch(&mut watch_rx), if rx_open => {
@@ -2378,7 +2460,7 @@ async fn run_inner(
                 let ev = match ev {
                     None | Some(Err(_)) => {
                         eprintln!("[mesh] gossip stream ended");
-                        return Ok(());
+                        break;
                     }
                     Some(Ok(ev)) => ev,
                 };
@@ -2635,6 +2717,18 @@ async fn run_inner(
             }
         }
     }
+
+    // Drop topic handles first so this topic unsubscribes from Gossip cleanly.
+    drop(_drain);
+    drop(rendezvous);
+    drop(receiver);
+    drop(sender);
+    drop(_gossip);
+    if let EndpointOwner::Owned(router) = owner {
+        let _ = router.shutdown().await;
+        endpoint.close().await;
+    }
+    Ok(())
 }
 
 /// What we send when a neighbor comes up, in send order (delegates to

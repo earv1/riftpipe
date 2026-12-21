@@ -34,6 +34,8 @@ pub mod server;
 pub mod sync;
 #[cfg(feature = "tree")]
 pub use sync::layout::{ContentTarget, StateLayout};
+#[cfg(feature = "mesh")]
+pub use sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
 
 /// Unit tests that set RIFTPIPE_CONFIG_DIR or RIFTPIPE_KEYSTORE (process-wide) hold this.
 #[cfg(test)]

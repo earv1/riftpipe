@@ -47,6 +47,10 @@ pub use layout::{ContentTarget, StateLayout};
 pub mod manifest;
 #[cfg(feature = "mesh")]
 pub mod mesh;
+#[cfg(feature = "mesh")]
+pub mod mesh_node;
+#[cfg(feature = "mesh")]
+pub use mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
 pub mod mirror;
 pub mod pipe;
 #[cfg(feature = "tree")]
