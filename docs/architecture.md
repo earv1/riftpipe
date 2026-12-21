@@ -15,7 +15,7 @@ riftpipe/
                         passkey, provenance, ticket
     src/network/        reconnect, rendezvous, wake
     src/sync/           the tree sync protocol + antientropy, head, outqueue,
-                        recovery
+                        progress, recovery, share_mode
   src/                  the native `riftpipe` library crate (transport, storage, drivers):
     boards/             local board list (`boards.toml`), `riftpipe-board.toml`
                         name helper, `boards run` state + status report primitives
@@ -30,15 +30,18 @@ riftpipe/
                         (eg-walker, re-exports riftpipe_core::file_types::text),
                         binary/ (rsync, image), record/ (lww_record, rows —
                         `riftpipe query` read helpers), wal/
-    sync/               every sync driver: --pipe, mirror, folder, tree, mesh, wake_client.rs
+    sync/               every sync driver & Share 5/7 lifecycle: --pipe, mirror, folder,
+                        tree, mesh, restricted_host, wake_client.rs, control.rs (`Command::Stop`),
+                        share_registry.rs, share_format.rs, service.rs, share_session.rs,
+                        share_control.rs
     monitor/            metrics + in-memory `process` sidecar
     server/             on-demand board server: storage.rs, bundle.rs, http.rs, wake_loop.rs
     app/                generic runnables: host (static + SSE), signal relay
   cli/                  `riftpipe-cli` — thin binary crate (`riftpipe`) over public `riftpipe`
                         and `riftpipe-core` APIs; generic verbs only:
-                        share · join · connect · serve · signal · query · boards · server
-    src/                CLI entrypoint + `riftpipe boards` arg parsing/formatting
-    tests/              CLI-binary integration tests (`CARGO_BIN_EXE_riftpipe`)
+                        share · join · shares · invite · peers · pipe · connect · serve · signal · query · boards · server
+    src/                CLI entrypoint + `share.rs`, `invite.rs`, `boards.rs`, `server.rs`
+    tests/              CLI-binary integration tests (`CARGO_BIN_EXE_riftpipe`, including `share_ux.rs`)
   web/                  riftpipe-web — app-generic wasm crate (workspace-excluded,
                         own lockfile): links, gossip mesh, OPFS, tree sync,
                         auth, sealed IndexedDB (`secrets.rs`), the file API
