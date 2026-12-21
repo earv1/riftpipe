@@ -202,7 +202,7 @@ impl BlobStaging {
             } else {
                 // Recover any already-written verified chunks from `.part`.
                 let mut buf = vec![0u8; manifest.chunk_size as usize];
-                for idx in 0..chunk_count {
+                for (idx, slot) in have.iter_mut().enumerate() {
                     let Some(expected_len) = manifest.expected_chunk_len(idx as u32) else {
                         break;
                     };
@@ -211,7 +211,7 @@ impl BlobStaging {
                         && file.read_exact(&mut buf[..expected_len]).is_ok()
                         && manifest.verify_chunk(idx as u32, &buf[..expected_len]).is_ok()
                     {
-                        have[idx] = true;
+                        *slot = true;
                     }
                 }
             }
