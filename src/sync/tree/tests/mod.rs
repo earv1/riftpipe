@@ -1,3 +1,4 @@
+mod atomic_write;
 mod auth_inbox;
 mod auth_persist;
 #[cfg(feature = "server")]
