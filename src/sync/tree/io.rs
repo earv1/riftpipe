@@ -5,7 +5,8 @@ use std::path::Path;
 
 use riftpipe_core::sync::recovery::valid_text_path;
 use riftpipe_core::sync::{
-    is_record_path, is_text_path, is_wal_path, Applied, Change, DurablePath, Restored, SyncMsg,
+    is_record_path, is_text_path, is_wal_path, Applied, BlobManifest, Change, DurableKind,
+    DurablePath, Restored, SyncMsg, DEFAULT_CHUNK_SIZE,
 };
 
 use crate::sync::recovery;
@@ -90,6 +91,37 @@ impl TreePeer {
                     return Vec::new();
                 }
             }
+        }
+        if !is_wal_path(&rel)
+            && !is_record_path(&rel)
+            && !riftpipe_core::sync::is_image_path(&rel)
+            && meta.len() > self.syncer.large_file_threshold()
+        {
+            let Ok(manifest) = hash_file_streaming(path, DEFAULT_CHUNK_SIZE) else {
+                return Vec::new();
+            };
+            let hash = manifest.file_hash;
+            if self.seen.get(&rel) == Some(&hash) {
+                if meta.len() == manifest.total_len {
+                    self.set_seen_stat(&rel, Some(&meta));
+                } else {
+                    self.seen_stat.remove(&rel);
+                }
+                return Vec::new();
+            }
+            self.failed_removes.remove(&rel);
+            self.failed_writes.remove(&rel);
+            let total_len = manifest.total_len;
+            let msgs: Vec<SyncMsg> =
+                self.syncer.record_local_blob(&rel, manifest, now_ms()).into_iter().collect();
+            self.seen.insert(rel.clone(), hash);
+            if meta.len() == total_len {
+                self.set_seen_stat(&rel, Some(&meta));
+            } else {
+                self.seen_stat.remove(&rel);
+            }
+            self.save_record(dir, &rel);
+            return msgs;
         }
         let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
         let hash = *blake3::hash(&bytes).as_bytes();
@@ -193,7 +225,7 @@ impl TreePeer {
     /// `Deleted` record with no tombstone doc is still a record — only a dropped
     /// tombstone, which can't happen here, has none). Call after every local change or
     /// persisted merge.
-    fn save_record(&mut self, dir: &Path, rel: &str) {
+    pub(super) fn save_record(&mut self, dir: &Path, rel: &str) {
         debug_assert!(!is_text_path(rel), "managed text records go through recovery");
         let records = self.records_dir(dir);
         let path = record_path(&records, rel);
@@ -258,7 +290,7 @@ impl TreePeer {
         if let Some(path) = &pre {
             let full = dir.join(path);
             if !escapes(path) && self.allows_path(path) && self.seen.contains_key(path) && self.mode.allows_outbound_path(path) {
-                let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
+                let on_disk = hash_file_full(&full);
                 if on_disk.is_some() && on_disk.as_ref() != self.seen.get(path) {
                     replies.extend(self.local_changes(&full, dir));
                 }
@@ -475,7 +507,7 @@ impl TreePeer {
     fn remove_merged_or_recreate(&mut self, dir: &Path, path: String) -> Option<Vec<SyncMsg>> {
         if self.mode.allows_outbound_path(&path) {
             let full = dir.join(&path);
-            let on_disk = std::fs::read(&full).ok().map(|b| *blake3::hash(&b).as_bytes());
+            let on_disk = hash_file_full(&full);
             if on_disk.is_some() && on_disk.as_ref() != self.seen.get(&path) {
                 // Edited locally but not pushed yet: that edit beats the delete — re-create it.
                 self.seen.remove(&path);
@@ -830,6 +862,56 @@ impl TreePeer {
                 continue;
             }
             let meta = std::fs::metadata(&p).ok();
+            let is_large_lww = meta
+                .as_ref()
+                .is_some_and(|m| m.is_file() && m.len() > self.syncer.large_file_threshold())
+                && !is_record_path(&rel)
+                && !riftpipe_core::sync::is_image_path(&rel);
+            if is_large_lww {
+                let Ok(manifest) = hash_file_streaming(&p, DEFAULT_CHUNK_SIZE) else { continue };
+                let valid_meta = meta.as_ref().filter(|m| m.len() == manifest.total_len);
+                let hash = manifest.file_hash;
+                if self.mode.allows_outbound_path(&rel) {
+                    let restored = match recs.remove(&rel) {
+                        Some(rec) if rec.disk == hash => match rec.kind {
+                            DurableKind::Lww { version } => {
+                                self.syncer.restore_blob_manifest(&rel, version, Vec::new(), manifest.clone())
+                            }
+                            DurableKind::LwwReborn { version, superseded } => {
+                                self.syncer.restore_blob_manifest(&rel, version, superseded, manifest.clone())
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if restored {
+                        self.set_seen_stat(&rel, valid_meta);
+                        self.seen.insert(rel, hash);
+                    } else {
+                        let _ = self.syncer.record_local_blob(&rel, manifest, now);
+                        self.set_seen_stat(&rel, valid_meta);
+                        self.seen.insert(rel.clone(), hash);
+                        self.save_record(dir, &rel);
+                    }
+                } else if let Some(rec) = recs.remove(&rel) {
+                    if rec.disk == hash {
+                        let restored = match rec.kind {
+                            DurableKind::Lww { version } => {
+                                self.syncer.restore_blob_manifest(&rel, version, Vec::new(), manifest)
+                            }
+                            DurableKind::LwwReborn { version, superseded } => {
+                                self.syncer.restore_blob_manifest(&rel, version, superseded, manifest)
+                            }
+                            _ => false,
+                        };
+                        if restored {
+                            self.set_seen_stat(&rel, valid_meta);
+                            self.seen.insert(rel, hash);
+                        }
+                    }
+                }
+                continue;
+            }
             let Ok(bytes) = std::fs::read(&p) else { continue };
             let valid_meta = verified_read_meta(meta.as_ref(), bytes.len());
             let hash = *blake3::hash(&bytes).as_bytes();
@@ -919,6 +1001,58 @@ impl TreePeer {
         }
         self.parked_reported = now;
     }
+}
+
+/// Stream-hash a file in `chunk_size`-byte slices using O(chunk) RAM to build a [`BlobManifest`].
+pub(crate) fn hash_file_streaming(path: &Path, chunk_size: u32) -> std::io::Result<BlobManifest> {
+    let mut file = std::fs::File::open(path)?;
+    let mut full_hasher = blake3::Hasher::new();
+    let mut chunk_hashes = Vec::new();
+    let mut buf = vec![0u8; chunk_size as usize];
+    let mut total_len: u64 = 0;
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        total_len = total_len.saturating_add(filled as u64);
+        full_hasher.update(&buf[..filled]);
+        chunk_hashes.push(*blake3::hash(&buf[..filled]).as_bytes());
+        if filled < buf.len() {
+            break;
+        }
+    }
+    let manifest = BlobManifest {
+        file_hash: *full_hasher.finalize().as_bytes(),
+        total_len,
+        chunk_size,
+        chunk_hashes,
+    };
+    manifest
+        .validate()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(manifest)
+}
+
+/// Stream-hash a file's full BLAKE3 digest using a bounded 64 KiB buffer (never loads the file into RAM).
+pub(crate) fn hash_file_full(path: &Path) -> Option<[u8; 32]> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(*hasher.finalize().as_bytes())
 }
 
 /// Attempt an in-place tail append on an existing `.wal` file, verifying fd metadata

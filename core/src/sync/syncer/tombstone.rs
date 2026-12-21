@@ -2,6 +2,7 @@ use crate::file_types::binary::image::{ImageSv, TileImage};
 use crate::file_types::record::{self, Field, Fields};
 use crate::file_types::text::EgWalkerText;
 
+use super::super::blob::BlobManifest;
 use super::super::paths::{deletable_path, fingerprint, is_record_path, is_wal_path};
 use super::super::tombstone::{
     delete_msg, hash16_of, push_absent, seen_by, tree_deletion_id, union_tips, PastTomb, Tomb,
@@ -27,6 +28,7 @@ impl Syncer {
         }
         if !self.docs.contains_key(path)
             && !self.lww.contains_key(path)
+            && !self.blob_manifests.contains_key(path)
             && !self.images.contains_key(path)
             && !self.records.contains_key(path)
         {
@@ -37,6 +39,9 @@ impl Syncer {
         // `vv: []`, `version` = the max field version.
         let (fp, origin, vv, version, doc, img) = if let Some(r) = self.records.remove(path) {
             (fingerprint(&record::materialize(&r)), None, Vec::new(), record::max_version(&r), None, None)
+        } else if let Some((version, manifest)) = self.blob_manifests.remove(path) {
+            let _ = self.drop_live(path);
+            (manifest.file_hash, None, Vec::new(), version, None, None)
         } else {
             match self.drop_live(path) {
                 (Some(d), _, _) => {
@@ -103,6 +108,8 @@ impl Syncer {
         self.peer_vv.remove(path);
         self.resync.remove(path);
         self.parked.remove(path);
+        self.blob_manifests.remove(path);
+        self.pending_blobs.remove(path);
         (self.docs.remove(path), self.lww.remove(path), self.images.remove(path))
     }
 
@@ -180,6 +187,13 @@ impl Syncer {
         }
         if let Some(r) = self.records.get(path) {
             return Some(SyncMsg::Record { path: path.to_string(), fields: record::to_vec(r) });
+        }
+        if let Some((version, manifest)) = self.blob_manifests.get(path) {
+            return Some(SyncMsg::BlobManifest {
+                path: path.to_string(),
+                version: *version,
+                manifest: manifest.clone(),
+            });
         }
         let (version, bytes) = self.lww.get(path)?;
         Some(SyncMsg::Lww { path: path.to_string(), version: *version, bytes: bytes.clone() })
@@ -271,6 +285,7 @@ impl Syncer {
         // would cancel this delete everywhere, leaving no copy and no tombstone.
         let live = self.docs.contains_key(&path)
             || self.lww.contains_key(&path)
+            || self.blob_manifests.contains_key(&path)
             || self.images.contains_key(&path)
             || self.records.contains_key(&path);
         if live {
@@ -283,6 +298,7 @@ impl Syncer {
 
         // Never held (or no longer): remember the tombstone, leave the disk alone.
         if !live {
+            self.pending_blobs.remove(&path);
             let prior = self.superseded.remove(&path).unwrap_or_default();
             self.bury(&path, TreeTombstone { ids, seen, origin, vv, version, prior }, None);
             return Applied { save: Some(path), ..Default::default() };
@@ -298,6 +314,8 @@ impl Syncer {
             record::max_version(r) <= version || seen.contains(&fingerprint(&record::materialize(r)))
         } else if let Some((mine, bytes)) = self.lww.get(&path) {
             *mine <= version || seen.contains(&fingerprint(bytes))
+        } else if let Some((mine, manifest)) = self.blob_manifests.get(&path) {
+            *mine <= version || seen.contains(&manifest.file_hash)
         } else {
             // An image is judged by its pixels only: its tile clock says nothing about what the
             // deleter saw (a stale holder answers with its state and the deleter re-asserts).
@@ -593,6 +611,25 @@ impl Syncer {
         self.untomb(&path);
         self.lww.insert(path.clone(), (version, bytes.clone()));
         Applied { change: Some(Change::Write { path: path.clone(), bytes }), replies: Vec::new(), save: Some(path) }
+    }
+
+    /// Large-file `BlobManifest` for a tombstoned path: re-assert unless newer than the delete
+    /// and unseen; otherwise queue in `pending_blobs` (untomb happens only upon materialization).
+    pub(super) fn blob_manifest_for_tomb(
+        &mut self,
+        path: String,
+        version: u64,
+        manifest: BlobManifest,
+    ) -> Applied {
+        if manifest.validate().is_err() {
+            return Applied::default();
+        }
+        let t = &self.tombs[&path].t;
+        if version <= t.version || t.seen.contains(&manifest.file_hash) {
+            return self.reassert(&path);
+        }
+        self.register_inbound_blob_manifest(path, version, manifest);
+        Applied::default()
     }
 
     /// A row for a tombstoned record path: re-assert unless some field is newer than the delete

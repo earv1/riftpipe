@@ -40,6 +40,12 @@ impl Syncer {
             .map(|(path, (v, _))| (path.clone(), *v))
             .collect();
         lww_versions.extend(
+            self.blob_manifests
+                .iter()
+                .filter(|(path, _)| self.path_filter.allows_file(path))
+                .map(|(path, (v, _))| (path.clone(), *v)),
+        );
+        lww_versions.extend(
             self.records
                 .iter()
                 .filter(|(p, _)| self.path_filter.allows_file(p))
@@ -197,12 +203,17 @@ impl Syncer {
                 }
                 continue;
             }
-            if mode.allows_inbound_path(path) && self.lww.get(path).is_none_or(|(mine, _)| v > mine) {
+            if mode.allows_inbound_path(path) && self.lww_version_of(path).is_none_or(|mine| *v > mine) {
                 cmp.they_ahead = true;
             }
         }
-        // LWW, our side.
+        // LWW, our side (both inline small LWW and materialized large-file manifests).
         for (path, (mine, _)) in self.lww.iter().filter(|(p, _)| !excluded(p) && can_send(p)) {
+            if their_lww.get(path).is_none_or(|t| mine > t) {
+                cmp.we_ahead = true;
+            }
+        }
+        for (path, (mine, _)) in self.blob_manifests.iter().filter(|(p, _)| !excluded(p) && can_send(p)) {
             if their_lww.get(path).is_none_or(|t| mine > t) {
                 cmp.we_ahead = true;
             }
@@ -263,6 +274,17 @@ impl Syncer {
             .map(|(path, _)| path)
             .collect();
         lww_paths.sort();
+        let mut blob_paths: Vec<&String> = self
+            .blob_manifests
+            .iter()
+            .filter(|(path, (version, _))| {
+                inbound.allows(path)
+                    && self.path_filter.allows_file(path)
+                    && their.get(*path).is_none_or(|tv| *version > *tv)
+            })
+            .map(|(path, _)| path)
+            .collect();
+        blob_paths.sort();
         let mut record_paths: Vec<&String> = self
             .records
             .iter()
@@ -280,6 +302,10 @@ impl Syncer {
                 let (version, bytes) = &self.lww[path];
                 SyncMsg::Lww { path: path.clone(), version: *version, bytes: bytes.clone() }
             })
+            .chain(blob_paths.into_iter().map(|path| {
+                let (version, manifest) = &self.blob_manifests[path];
+                SyncMsg::BlobManifest { path: path.clone(), version: *version, manifest: manifest.clone() }
+            }))
             .chain(record_paths.into_iter().map(|p| SyncMsg::Record {
                 path: p.clone(),
                 fields: record::to_vec(&self.records[p]),
@@ -393,6 +419,11 @@ impl Syncer {
             .lww
             .iter()
             .map(|(path, (version, bytes))| (path.clone(), *version, *blake3::hash(bytes).as_bytes()))
+            .chain(
+                self.blob_manifests
+                    .iter()
+                    .map(|(path, (version, manifest))| (path.clone(), *version, manifest.file_hash)),
+            )
             .collect();
         lww.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -598,5 +629,78 @@ mod tests {
         assert!(!spoke.materialize_files().iter().any(|(p, _)| p == "other/secret.bin"));
         assert!(hub.materialize_files().iter().any(|(p, _)| p == "out/metrics.wal"));
         assert!(!hub.materialize_files().iter().any(|(p, _)| p == "private/local.bin"));
+    }
+
+    #[test]
+    fn blob_manifest_lifecycle_gates_convergence_and_clears_on_delete_or_small_overwrite() {
+        use crate::sync::blob::{BlobManifest, DEFAULT_CHUNK_SIZE};
+
+        let chunk_size = DEFAULT_CHUNK_SIZE;
+        let data = vec![0xABu8; (chunk_size as usize) + 123];
+        let manifest = BlobManifest {
+            file_hash: *blake3::hash(&data).as_bytes(),
+            total_len: data.len() as u64,
+            chunk_size,
+            chunk_hashes: vec![
+                *blake3::hash(&data[..chunk_size as usize]).as_bytes(),
+                *blake3::hash(&data[chunk_size as usize..]).as_bytes(),
+            ],
+        };
+        assert!(manifest.validate().is_ok());
+
+        let mut a = Syncer::new("peer-a");
+        let mut b = Syncer::new("peer-b");
+
+        let msg = a.record_local_blob("big.bin", manifest.clone(), 100).expect("manifest msg");
+        assert!(matches!(msg, SyncMsg::BlobManifest { ref path, version: 100, .. } if path == "big.bin"));
+        assert!(a.active_blob_manifest_by_hash(&manifest.file_hash).is_some());
+
+        // Hello from B elicits SyncMsg::BlobManifest from A (never inline bytes).
+        let replies = a.receive(b.hello()).replies;
+        assert!(replies.iter().any(|m| matches!(m, SyncMsg::BlobManifest { path, version: 100, .. } if path == "big.bin")));
+
+        // B receives manifest -> queued in pending_blobs, NOT yet converged.
+        for r in replies {
+            let _ = b.receive(r);
+        }
+        assert_eq!(b.pending_blob_count(), 1);
+        assert!(b.active_blob_manifest_by_hash(&manifest.file_hash).is_none());
+        let cmp_pending = b.compare_hello(&a.hello()).unwrap();
+        assert!(cmp_pending.they_ahead, "pending blob must keep they_ahead=true until materialized");
+        assert_ne!(a.sync_digest(), b.sync_digest());
+
+        let reqs = b.drain_new_blob_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].0, "big.bin");
+        assert_eq!(reqs[0].1, 100);
+
+        // Stale materialization with wrong version is rejected.
+        assert!(!b.complete_blob_materialization("big.bin", 99, manifest.clone()));
+        assert_eq!(b.pending_blob_count(), 1);
+
+        // Completing materialization advances state and converges both peers.
+        assert!(b.complete_blob_materialization("big.bin", 100, manifest.clone()));
+        assert_eq!(b.pending_blob_count(), 0);
+        assert!(b.active_blob_manifest_by_hash(&manifest.file_hash).is_some());
+        let cmp_done = b.compare_hello(&a.hello()).unwrap();
+        assert!(!cmp_done.they_ahead && !cmp_done.we_ahead);
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // Newer small LWW overwrites and clears active blob_manifests immediately.
+        let small = a.local_lww("big.bin", b"tiny".to_vec(), 200);
+        assert!(a.active_blob_manifest_by_hash(&manifest.file_hash).is_none());
+        let _ = b.receive(small);
+        assert!(b.active_blob_manifest_by_hash(&manifest.file_hash).is_none());
+        assert_eq!(a.sync_digest(), b.sync_digest());
+
+        // Re-create large blob, then delete -> clears active blob_manifests on both peers.
+        let m2 = a.record_local_blob("big.bin", manifest.clone(), 300).unwrap();
+        let _ = b.receive(m2);
+        assert_eq!(b.pending_blob_count(), 1);
+        let del = a.local_delete("big.bin").unwrap();
+        assert!(a.active_blob_manifest_by_hash(&manifest.file_hash).is_none());
+        let _ = b.receive(del);
+        assert_eq!(b.pending_blob_count(), 0);
+        assert!(b.active_blob_manifest_by_hash(&manifest.file_hash).is_none());
     }
 }
