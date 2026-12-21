@@ -188,6 +188,9 @@ pub struct PeerSyncConfirm {
     pub paths: BTreeMap<String, PathConfirm>,
     /// True when every outbound-permitted local path in our syncer is caught up on this peer.
     pub all_local_synced: bool,
+    /// True when this peer's latest `Hello` advertises inbound-permitted state that our local
+    /// syncer has not yet received.
+    pub peer_ahead: bool,
 }
 
 impl PeerSyncConfirm {
@@ -209,6 +212,11 @@ impl PeerSyncConfirm {
     /// True when this peer has confirmed our current local state for `path`.
     pub fn is_path_synced(&self, path: &str) -> bool {
         self.paths.get(path).is_some_and(PathConfirm::is_caught_up)
+    }
+
+    /// True when both sides are mutually in sync for this peer (`all_local_synced && !peer_ahead`).
+    pub fn is_mutually_synced(&self) -> bool {
+        self.all_local_synced && !self.peer_ahead
     }
 }
 
@@ -300,6 +308,12 @@ impl SyncConfirmSnapshot {
     pub fn is_all_synced_to_any(&self) -> bool {
         self.all_views().any(|p| p.all_local_synced)
     }
+
+    /// Number of direct/signed peers that are mutually in sync with our local state
+    /// (`all_local_synced && !peer_ahead`).
+    pub fn peer_count_confirmed(&self) -> usize {
+        self.peers.values().filter(|p| p.is_mutually_synced()).count()
+    }
 }
 
 /// Pure, sans-I/O tracker of per-peer `SyncMsg::Hello` digests for Layer 1 sync confirmation.
@@ -371,6 +385,7 @@ fn project_peer(
 ) -> PeerSyncConfirm {
     let mut paths = BTreeMap::new();
     let mut all_local_synced = true;
+    let mut peer_ahead = false;
 
     // Collect every path held locally or mentioned in the peer's digest.
     let mut wal_paths: BTreeSet<&str> = syncer.wals.keys().map(String::as_str).collect();
@@ -402,20 +417,34 @@ fn project_peer(
         if !local_watermarks.is_empty() && mode.allows_outbound_path(path) && !caught_up {
             all_local_synced = false;
         }
+        if mode.allows_inbound_path(path) {
+            if let Some(their_entries) = digest.wals.get(path) {
+                if their_entries.iter().any(|(w, &(their_seq, _))| {
+                    local_watermarks.get(w).is_none_or(|&loc| their_seq > loc)
+                }) {
+                    peer_ahead = true;
+                }
+            }
+        }
         paths.insert(
             path.to_string(),
             PathConfirm::Wal { confirmed_watermarks, local_watermarks, caught_up },
         );
     }
 
-    // LWW paths (including events/*.jsonl).
+    // LWW paths (including events/*.jsonl and committed large-file blob manifests).
     let mut lww_paths: BTreeSet<&str> = syncer.lww.keys().map(String::as_str).collect();
+    lww_paths.extend(syncer.blob_manifests.keys().map(String::as_str));
     lww_paths.extend(digest.lww.keys().map(String::as_str));
     for path in lww_paths {
         if !syncer.path_filter.allows_file(path) || syncer.tombs.contains_key(path) {
             continue; // handled in tombstones below
         }
-        let local_version = syncer.lww.get(path).map(|(v, _)| *v);
+        let local_version = syncer
+            .lww
+            .get(path)
+            .map(|(v, _)| *v)
+            .or_else(|| syncer.blob_manifests.get(path).map(|(v, _)| *v));
         let confirmed_version = digest.lww.get(path).copied();
         let caught_up = match (local_version, confirmed_version) {
             (Some(loc), Some(conf)) => conf >= loc,
@@ -424,6 +453,11 @@ fn project_peer(
         };
         if local_version.is_some() && mode.allows_outbound_path(path) && !caught_up {
             all_local_synced = false;
+        }
+        if mode.allows_inbound_path(path)
+            && confirmed_version.is_some_and(|conf| local_version.is_none_or(|loc| conf > loc))
+        {
+            peer_ahead = true;
         }
         paths.insert(
             path.to_string(),
@@ -448,6 +482,11 @@ fn project_peer(
         if local_digest.is_some() && mode.allows_outbound_path(path) && !caught_up {
             all_local_synced = false;
         }
+        if mode.allows_inbound_path(path)
+            && peer_digest.is_some_and(|conf| local_digest != Some(conf))
+        {
+            peer_ahead = true;
+        }
         paths.insert(path.to_string(), PathConfirm::Record { caught_up });
     }
 
@@ -468,6 +507,19 @@ fn project_peer(
         if syncer.docs.contains_key(path) && mode.allows_outbound_path(path) && !caught_up {
             all_local_synced = false;
         }
+        if mode.allows_inbound_path(path) {
+            if let Some(their_vv) = digest.text.get(path) {
+                if !their_vv.is_empty() {
+                    let missing_ops = match syncer.docs.get(path) {
+                        None => true,
+                        Some(doc) => their_vv.iter().any(|(a, s)| !doc.knows(a, *s)),
+                    };
+                    if missing_ops {
+                        peer_ahead = true;
+                    }
+                }
+            }
+        }
         paths.insert(path.to_string(), PathConfirm::Text { caught_up });
     }
 
@@ -486,7 +538,13 @@ fn project_peer(
         paths.insert(path.clone(), PathConfirm::Deleted { caught_up });
     }
 
-    PeerSyncConfirm { peer, observed_at_ms: digest.observed_at_ms, paths, all_local_synced }
+    PeerSyncConfirm {
+        peer,
+        observed_at_ms: digest.observed_at_ms,
+        paths,
+        all_local_synced,
+        peer_ahead,
+    }
 }
 
 #[cfg(test)]

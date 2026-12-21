@@ -16,6 +16,7 @@ use riftpipe_core::security::invite::{
 use riftpipe_core::sync::confirm::SyncConfirmSnapshot;
 use riftpipe_core::sync::filter::PathFilter;
 use riftpipe_core::sync::mode::SyncMode;
+use riftpipe_core::sync::progress::SyncProgressSnapshot;
 use riftpipe_core::sync::telemetry::SyncTelemetrySnapshot;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -63,6 +64,8 @@ pub struct RestrictedHostConfig {
     pub confirm_tx: Option<watch::Sender<SyncConfirmSnapshot>>,
     /// Optional reactive watch channel for structured sync telemetry snapshots.
     pub telemetry_tx: Option<watch::Sender<SyncTelemetrySnapshot>>,
+    /// Optional reactive watch channel for live sync progress snapshots.
+    pub progress_tx: Option<watch::Sender<SyncProgressSnapshot>>,
     /// Optional symmetric [`PathFilter`] for ignoring/including paths (`None` uses
     /// [`PathFilter::allow_all`]).
     pub path_filter: Option<PathFilter>,
@@ -85,6 +88,7 @@ impl RestrictedHostConfig {
             allow_dev_urls: false,
             confirm_tx: None,
             telemetry_tx: None,
+            progress_tx: None,
             path_filter: None,
             large_file_threshold: None,
         }
@@ -211,6 +215,9 @@ impl RestrictedHost {
         }
         if let Some(tx) = cfg.telemetry_tx {
             run_opts = run_opts.with_telemetry(tx);
+        }
+        if let Some(tx) = cfg.progress_tx {
+            run_opts = run_opts.with_progress(tx);
         }
         if let Some(filter) = cfg.path_filter {
             run_opts = run_opts.with_path_filter(filter);

@@ -71,6 +71,7 @@ use riftpipe_core::sync::pacer::PACE_TICK_MS;
 use riftpipe_core::network::reconnect::{PeerBook, REJOIN_LONELY_HOST_MAX_MS};
 use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, MeshSession, MeshSessionConfig};
 use riftpipe_core::sync::status::{sync_health, SyncHealthInputs};
+use riftpipe_core::sync::progress::SyncProgressSnapshot;
 use riftpipe_core::sync::telemetry::{
     confirm_lag_stats, NetTelemetryStats, OutQueueStats, SyncStateSnapshot, SyncTelemetrySnapshot,
     TelemetryClient, TelemetryKind, TELEMETRY_SCHEMA_VERSION,
@@ -81,9 +82,11 @@ pub use riftpipe_core::sync::{
 };
 use crate::sync::blob_store::BlobStaging;
 pub use crate::sync::blob_transport::{
-    BlobFetchAuth, BlobFetchError, BlobRouter, BlobTransferCounters, BlobTransferStats,
-    BoardAuthSnapshot, BoardBlobContext, FetchSummary, MAX_CONCURRENT_BLOB_FETCHES,
+    BlobFetchAuth, BlobFetchError, BlobProgressEvent, BlobRouter, BlobTransferCounters,
+    BlobTransferStats, BoardAuthSnapshot, BoardBlobContext, FetchSummary,
+    MAX_CONCURRENT_BLOB_FETCHES,
 };
+use crate::sync::progress::{snapshot_changed, ProgressTracker};
 pub use crate::sync::checkpoint::{read_checkpoint, write_checkpoint};
 pub use crate::sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
 use riftpipe_core::sync::{MeshMsg, PeerVersion, PROTOCOL_VERSION};
@@ -1034,6 +1037,9 @@ pub struct RunOpts {
     /// Optional reactive watch channel updated with structured [`SyncTelemetrySnapshot`]s
     /// on periodic anti-entropy ticks, link transitions, and backpressure/resync anomalies.
     pub telemetry_tx: Option<tokio::sync::watch::Sender<SyncTelemetrySnapshot>>,
+    /// Optional reactive watch channel updated with live [`SyncProgressSnapshot`]s
+    /// (file/byte counters, in-flight `BLOB_ALPN` chunk progress, per-peer routing, and convergence).
+    pub progress_tx: Option<tokio::sync::watch::Sender<SyncProgressSnapshot>>,
     /// Optional channel of relative `.wal` paths to evict locally via [`TreePeer::evict_local_wal`]
     /// without emitting network `Delete` tombstones (used by bounded telemetry WAL retention).
     pub wal_evict_rx: Option<UnboundedReceiver<String>>,
@@ -1081,6 +1087,17 @@ pub fn telemetry_channel(
     tokio::sync::watch::Receiver<SyncTelemetrySnapshot>,
 ) {
     tokio::sync::watch::channel(SyncTelemetrySnapshot::default())
+}
+
+/// Create a reactive watch channel pair for live [`SyncProgressSnapshot`] updates.
+/// Pass the sender to [`RunOpts::with_progress`] to observe live progress or pass the receiver
+/// to [`crate::sync::wait_converged`].
+pub fn progress_channel(
+) -> (
+    tokio::sync::watch::Sender<SyncProgressSnapshot>,
+    tokio::sync::watch::Receiver<SyncProgressSnapshot>,
+) {
+    tokio::sync::watch::channel(SyncProgressSnapshot::default())
 }
 
 impl RunOpts {
@@ -1174,6 +1191,12 @@ impl RunOpts {
     /// Attach a structured telemetry snapshot watch sender (see [`telemetry_channel`]).
     pub fn with_telemetry(mut self, tx: tokio::sync::watch::Sender<SyncTelemetrySnapshot>) -> Self {
         self.telemetry_tx = Some(tx);
+        self
+    }
+
+    /// Attach a live sync progress snapshot watch sender (see [`progress_channel`]).
+    pub fn with_progress(mut self, tx: tokio::sync::watch::Sender<SyncProgressSnapshot>) -> Self {
+        self.progress_tx = Some(tx);
         self
     }
 
@@ -1658,6 +1681,7 @@ pub async fn run(
         None,
         None,
         None,
+        None,
         false,
         None,
         None,
@@ -1690,6 +1714,7 @@ pub async fn run_with(
         opts.shutdown,
         opts.confirm_tx,
         opts.telemetry_tx,
+        opts.progress_tx,
         opts.wal_evict_rx.as_mut(),
         opts.server_hint,
         opts.fresh_invite,
@@ -1879,6 +1904,7 @@ fn maybe_spawn_blob_fetches(
         std::result::Result<(BlobStaging, FetchSummary), BlobFetchError>,
     )>,
     counters: &Arc<BlobTransferCounters>,
+    blob_progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<BlobProgressEvent>>,
 ) {
     for (_, _, manifest) in peer.drain_new_blob_requests() {
         retry_backoff.clear_hash(&manifest.file_hash);
@@ -1944,8 +1970,9 @@ fn maybe_spawn_blob_fetches(
         let local_blobs = local_blobs.clone();
         let tx = blob_done_tx.clone();
         let counters = Arc::clone(counters);
+        let blob_progress_tx = blob_progress_tx.cloned();
         tokio::spawn(async move {
-            let res = crate::sync::blob_transport::fetch_blob_staged(
+            let res = crate::sync::blob_transport::fetch_blob_staged_with_progress(
                 &endpoint,
                 &candidates,
                 &auth,
@@ -1954,6 +1981,8 @@ fn maybe_spawn_blob_fetches(
                 &manifest,
                 &local_blobs,
                 Some(&counters),
+                Some(&rel),
+                blob_progress_tx.as_ref(),
             )
             .await;
             let _ = tx.send((rel, version, manifest, res));
@@ -2056,6 +2085,57 @@ fn publish_telemetry(
     let _ = tx.send(snap);
 }
 
+async fn refresh_peer_conn_kinds(
+    progress_tx: &Option<tokio::sync::watch::Sender<SyncProgressSnapshot>>,
+    progress: &mut ProgressTracker,
+    endpoint: &Endpoint,
+    neighbor_ids: &[EndpointId],
+) {
+    if progress_tx.is_none() {
+        return;
+    }
+    for &eid in neighbor_ids {
+        let kind = crate::monitor::metrics::connection_kind(endpoint, eid).await;
+        progress.set_peer_conn_kind(*eid.as_bytes(), kind);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_progress(
+    progress_tx: &Option<tokio::sync::watch::Sender<SyncProgressSnapshot>>,
+    progress: &ProgressTracker,
+    peer: &TreePeer,
+    out: &Out,
+    net_counters: &Counters,
+    blob_counters: &BlobTransferCounters,
+    neighbors: &[[u8; 32]],
+) {
+    let Some(tx) = progress_tx else { return };
+    let confirm = peer.confirm_snapshot();
+    let net_sent = net_counters.sent.load(std::sync::atomic::Ordering::Relaxed);
+    let net_recv = net_counters.recv.load(std::sync::atomic::Ordering::Relaxed);
+    let blob_stats = blob_counters.snapshot();
+    let next = progress.snapshot(
+        &confirm,
+        net_sent,
+        net_recv,
+        blob_stats.bytes_sent,
+        blob_stats.bytes_recv,
+        peer.pending_blob_count(),
+        out.queued_bytes(),
+        neighbors,
+        unix_now_ms(),
+    );
+    tx.send_if_modified(|cur| {
+        if snapshot_changed(cur, &next) {
+            *cur = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     conn: MeshConn,
@@ -2067,6 +2147,7 @@ async fn run_inner(
     shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
     telemetry_tx: Option<tokio::sync::watch::Sender<SyncTelemetrySnapshot>>,
+    progress_tx: Option<tokio::sync::watch::Sender<SyncProgressSnapshot>>,
     mut wal_evict_rx: Option<&mut UnboundedReceiver<String>>,
     server_hint: Option<riftpipe_core::security::ticket::ServerHint>,
     fresh_invite: bool,
@@ -2206,6 +2287,11 @@ async fn run_inner(
         dir,
     )));
     blob_router.register_board(binding.topic, Arc::clone(&board_blob_ctx));
+    let mut progress = ProgressTracker::new();
+    let (blob_progress_tx, mut blob_progress_rx) =
+        tokio::sync::mpsc::unbounded_channel::<BlobProgressEvent>();
+    let active_blob_progress_tx = progress_tx.as_ref().map(|_| blob_progress_tx.clone());
+    board_blob_ctx.set_progress_tx(active_blob_progress_tx.clone());
     struct BlobBoardGuard {
         router: BlobRouter,
         topic: [u8; 32],
@@ -2253,6 +2339,17 @@ async fn run_inner(
     let device_id_hex = data_encoding::HEXLOWER.encode(&device_id_bytes[..8]);
     let init_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
     let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &init_neighbors).await;
+    refresh_peer_conn_kinds(&progress_tx, &mut progress, &endpoint, &init_neighbors).await;
+    let init_neighbor_bytes: Vec<[u8; 32]> = init_neighbors.iter().map(|n| *n.as_bytes()).collect();
+    publish_progress(
+        &progress_tx,
+        &progress,
+        peer,
+        &out,
+        &net_counters,
+        blob_router.counters(),
+        &init_neighbor_bytes,
+    );
     publish_telemetry(
         &telemetry_tx,
         TelemetryKind::Periodic,
@@ -2276,6 +2373,9 @@ async fn run_inner(
     // A quiet mesh may only ever see ONE presence from a pre-versioning peer —
     // this tick fires the grace-expiry path.
     let mut version_tick = interval(Duration::from_secs(5));
+    version_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut progress_tick = interval(Duration::from_millis(250));
+    progress_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     version_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
 
@@ -2469,6 +2569,9 @@ async fn run_inner(
                 if peer.generation() != gen_before {
                     board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                     publish_confirm(&confirm_tx, peer);
+                    progress.record_file_sent();
+                    let nb: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                    publish_progress(&progress_tx, &progress, peer, &out, &net_counters, blob_router.counters(), &nb);
                     #[cfg(feature = "server")]
                     {
                         wake_edit_due_ms = Some(clock_ms().saturating_add(wake_edit_ms));
@@ -2514,6 +2617,9 @@ async fn run_inner(
                 if peer.generation() != gen_before {
                     board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                     publish_confirm(&confirm_tx, peer);
+                    progress.record_file_sent();
+                    let nb: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                    publish_progress(&progress_tx, &progress, peer, &out, &net_counters, blob_router.counters(), &nb);
                     #[cfg(feature = "server")]
                     {
                         wake_edit_due_ms = Some(clock_ms().saturating_add(wake_edit_ms));
@@ -2534,6 +2640,9 @@ async fn run_inner(
                 if peer.generation() != gen_before {
                     board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                     publish_confirm(&confirm_tx, peer);
+                    progress.record_file_sent();
+                    let nb: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                    publish_progress(&progress_tx, &progress, peer, &out, &net_counters, blob_router.counters(), &nb);
                     #[cfg(feature = "server")]
                     {
                         wake_edit_due_ms = Some(clock_ms().saturating_add(wake_edit_ms));
@@ -2689,17 +2798,56 @@ async fn run_inner(
                     &mut blob_retry_backoff,
                     &blob_done_tx,
                     blob_router.counters(),
+                    active_blob_progress_tx.as_ref(),
                 );
+            }
+            // Background `BLOB_ALPN` chunk progress events (serving & fetching).
+            Some(first) = blob_progress_rx.recv(), if progress_tx.is_some() => {
+                let mut batch = vec![first];
+                while let Ok(ev) = blob_progress_rx.try_recv() {
+                    batch.push(ev);
+                }
+                for ev in batch {
+                    let path = ev.path.unwrap_or_else(|| {
+                        peer.active_blob_manifests()
+                            .iter()
+                            .find(|(_, (_, m))| m.file_hash == ev.file_hash)
+                            .map(|(p, _)| p.clone())
+                            .unwrap_or_default()
+                    });
+                    progress.record_blob_progress(
+                        ev.peer_id,
+                        ev.file_hash,
+                        path,
+                        ev.direction,
+                        ev.total_bytes,
+                        ev.transferred_bytes,
+                        ev.chunks_done,
+                        ev.chunks_total,
+                        ev.finished,
+                    );
+                }
+                let nb: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                publish_progress(&progress_tx, &progress, peer, &out, &net_counters, blob_router.counters(), &nb);
+            }
+            // Periodic progress refresh (250ms while subscribed) for conn_kind + queue drain.
+            _ = progress_tick.tick(), if progress_tx.is_some() => {
+                let nb_ids: Vec<EndpointId> = receiver.neighbors().collect();
+                refresh_peer_conn_kinds(&progress_tx, &mut progress, &endpoint, &nb_ids).await;
+                let nb: Vec<[u8; 32]> = nb_ids.iter().map(|n| *n.as_bytes()).collect();
+                publish_progress(&progress_tx, &progress, peer, &out, &net_counters, blob_router.counters(), &nb);
             }
             // Background `BLOB_ALPN` download completion: re-check liveness, commit, and advertise Hello.
             Some((rel, version, manifest, fetch_res)) = blob_done_rx.recv() => {
                 in_flight_blobs.remove(&manifest.file_hash);
+                progress.clear_in_flight_receive(&manifest.file_hash);
                 match fetch_res {
                     Ok((staging, _summary)) => {
                         blob_retry_backoff.clear_hash(&manifest.file_hash);
                         if finalize_staged_blob(peer, dir, &rel, version, manifest, staging) {
                             board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
                             publish_confirm(&confirm_tx, peer);
+                            progress.record_file_received();
                             if let Some(hello) = peer.sign_local(peer.hello()) {
                                 session.record_hello_sent();
                                 out.push(Scope::Swarm, None, &hello);
@@ -2715,6 +2863,8 @@ async fn run_inner(
                         );
                     }
                 }
+                let nb: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                publish_progress(&progress_tx, &progress, peer, &out, &net_counters, blob_router.counters(), &nb);
                 maybe_spawn_blob_fetches(
                     peer,
                     &endpoint,
@@ -2728,6 +2878,7 @@ async fn run_inner(
                     &mut blob_retry_backoff,
                     &blob_done_tx,
                     blob_router.counters(),
+                    active_blob_progress_tx.as_ref(),
                 );
             }
             // Board-server wake completion: update backoff and persisted `last_server_sync_ms`.
@@ -2956,6 +3107,7 @@ async fn run_inner(
                             continue;
                         }
                         let from = *m.delivered_from.as_bytes();
+                        progress.record_peer_bytes_received(from, m.content.len() as u64);
                         net_counters
                             .recv
                             .fetch_add(m.content.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -3008,6 +3160,7 @@ async fn run_inner(
                                                 &mut blob_retry_backoff,
                                                 &blob_done_tx,
                                                 blob_router.counters(),
+                                                active_blob_progress_tx.as_ref(),
                                             );
                                         }
                                         continue;
@@ -3064,7 +3217,21 @@ async fn run_inner(
                                         }
                                     }
                                     if confirm_dirty {
+                                        if peer.generation() != gen_before && !auth_msg {
+                                            progress.record_file_received();
+                                        }
                                         publish_confirm(&confirm_tx, peer);
+                                        let nb: Vec<[u8; 32]> =
+                                            receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                                        publish_progress(
+                                            &progress_tx,
+                                            &progress,
+                                            peer,
+                                            &out,
+                                            &net_counters,
+                                            blob_router.counters(),
+                                            &nb,
+                                        );
                                     }
                                     let bulk = std::mem::take(&mut ob.bulk);
                                     if !bulk.is_empty() {
@@ -3113,6 +3280,7 @@ async fn run_inner(
                                             &mut blob_retry_backoff,
                                             &blob_done_tx,
                                             blob_router.counters(),
+                                            active_blob_progress_tx.as_ref(),
                                         );
                                     }
                                 }
@@ -3175,6 +3343,9 @@ async fn run_inner(
                         }
                         sync.save();
                         let up_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
+                        refresh_peer_conn_kinds(&progress_tx, &mut progress, &endpoint, &up_neighbors).await;
+                        let up_nb: Vec<[u8; 32]> = up_neighbors.iter().map(|n| *n.as_bytes()).collect();
+                        publish_progress(&progress_tx, &progress, peer, &out, &net_counters, blob_router.counters(), &up_nb);
                         let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &up_neighbors).await;
                         publish_telemetry(
                             &telemetry_tx,
@@ -3220,6 +3391,9 @@ async fn run_inner(
                             wake_missing_due_ms = Some(clock_ms().saturating_add(wake_missing_ms));
                         }
                         let down_neighbors: Vec<EndpointId> = receiver.neighbors().collect();
+                        refresh_peer_conn_kinds(&progress_tx, &mut progress, &endpoint, &down_neighbors).await;
+                        let down_nb: Vec<[u8; 32]> = down_neighbors.iter().map(|n| *n.as_bytes()).collect();
+                        publish_progress(&progress_tx, &progress, peer, &out, &net_counters, blob_router.counters(), &down_nb);
                         let conn_kind = sample_conn_kind(&telemetry_tx, &endpoint, &down_neighbors).await;
                         publish_telemetry(
                             &telemetry_tx,
