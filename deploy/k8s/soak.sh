@@ -288,7 +288,7 @@ probe_401() {
 }
 
 probe_429_cooldown() {
-  local probe_dir out rc
+  local probe_dir out rc status_probe updated_ms_probe
   probe_dir="${TMP_DIR}/probe-429-board"
   rm -rf "$probe_dir"
   cp -R "$BOARD_DIR" "$probe_dir"
@@ -296,16 +296,28 @@ probe_429_cooldown() {
   out="$("$RIFTPIPE_BIN" server add "$probe_dir" --url "$WAKE_ENDPOINT" --token "$ADMIN_TOKEN" 2>&1)"
   rc=$?
   set -e
-  rm -rf "$probe_dir"
   if (( rc != 0 )) && grep -qiE '429|rate limit|retry' <<<"$out"; then
+    rm -rf "$probe_dir"
     PROBES_429_PASSED=$((PROBES_429_PASSED + 1))
     log "  429 cooldown probe OK (rejected within cooldown)"
   elif (( rc == 0 )); then
     # If the preceding wake sync took longer than the board cooldown window,
-    # the server legitimately accepted a fresh wake rather than returning 429.
+    # the server legitimately accepted a fresh wake and committed a new
+    # TrustEntry::Server + head object. Adopt probe_dir and refresh the
+    # expected head snapshot so the next cycle's idle check stays in sync.
+    rm -rf "$BOARD_DIR"
+    mv "$probe_dir" "$BOARD_DIR"
+    sleep 2
+    LAST_HEAD_SHA="$(fetch_and_verify_head)"
+    status_probe="$("$RIFTPIPE_BIN" server status "$BOARD_DIR")"
+    updated_ms_probe="$(parse_status_field "$status_probe" lastSyncedMs)"
+    if [[ -n "$updated_ms_probe" && "$updated_ms_probe" -gt "$LAST_UPDATED_MS" ]]; then
+      LAST_UPDATED_MS="$updated_ms_probe"
+    fi
     PROBES_429_SKIPPED=$((PROBES_429_SKIPPED + 1))
-    log "  429 cooldown probe skipped (cooldown already elapsed during sync)"
+    log "  429 cooldown probe skipped (cooldown already elapsed during sync; refreshed board/head state)"
   else
+    rm -rf "$probe_dir"
     fail "unexpected error during 429 cooldown probe (rc=${rc}): ${out}"
   fi
 }

@@ -126,10 +126,6 @@ impl HermeticRelay {
         let relay_url: Url = format!("http://{}", server.http_addr().expect("relay http addr"))
             .parse()
             .expect("parse local relay url");
-        // Safety: nextest isolates each test into its own process.
-        unsafe {
-            std::env::set_var("RIFTPIPE_IROH_RELAY", relay_url.as_str());
-        }
         Self {
             _server: Some(server),
             relay_url,
@@ -635,6 +631,33 @@ impl LivePeer {
             None,
             None,
             false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_auto_wake(
+        dir: &Path,
+        board: BoardSecret,
+        relay_url: &Url,
+        device_key: DeviceKey,
+        restricted: bool,
+        initial_trust: &[TrustEntry],
+        request_name: Option<&str>,
+    ) -> Self {
+        Self::start_with_bootstrap(
+            dir,
+            board,
+            relay_url,
+            device_key,
+            restricted,
+            initial_trust,
+            request_name,
+            None,
+            None,
+            false,
+            Some((2, 2)),
         )
         .await
     }
@@ -661,6 +684,7 @@ impl LivePeer {
             Some(bootstrap),
             None,
             false,
+            None,
         )
         .await
     }
@@ -677,6 +701,7 @@ impl LivePeer {
         bootstrap: Option<EndpointAddr>,
         server_hint: Option<ticket::ServerHint>,
         fresh_invite: bool,
+        auto_wake_delays: Option<(u64, u64)>,
     ) -> Self {
         let binding = BoardBinding::from_secret(&board);
         let mut peer = TreePeer::new();
@@ -721,6 +746,10 @@ impl LivePeer {
         }
         if fresh_invite {
             opts = opts.with_fresh_invite(true);
+        }
+        opts = opts.with_allow_dev_urls(true);
+        if let Some((edit_secs, missing_secs)) = auto_wake_delays {
+            opts = opts.with_wake_delays(edit_secs, missing_secs);
         }
         let dir_owned = dir.to_path_buf();
         let task = tokio::spawn(async move {
@@ -969,11 +998,6 @@ async fn offline_host_joiner_catchup_full_tree() {
 /// Member A goes offline -> Member B comes online alone and catches up from server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offline_peer_edit_handoff() {
-    unsafe {
-        std::env::set_var("ALLOW_DEV_URLS", "1");
-        std::env::set_var("RIFTPIPE_WAKE_EDIT_SECS", "2");
-        std::env::set_var("RIFTPIPE_WAKE_MISSING_SECS", "2");
-    }
 
     let relay = HermeticRelay::init().await;
     let data = TempDirGuard::new("handoff-data");
@@ -1007,7 +1031,7 @@ async fn offline_peer_edit_handoff() {
     std::fs::write(peer_a_dir.path().join("handoff.md"), b"initial\n").unwrap();
 
     // Start Peer A (Admin) and Peer B briefly so Peer B receives Epoch 1 + ServerSpec.
-    let peer_a = LivePeer::start(
+    let peer_a = LivePeer::start_auto_wake(
         peer_a_dir.path(),
         board,
         &relay.relay_url,
@@ -1104,7 +1128,7 @@ async fn offline_peer_edit_handoff() {
 
     // Peer B returns with no peer online; automatic missing-peer wake (2s) catches up from server.
     proxy.reset_counters();
-    let peer_b = LivePeer::start(
+    let peer_b = LivePeer::start_auto_wake(
         peer_b_dir.path(),
         board,
         &relay.relay_url,
@@ -1140,11 +1164,6 @@ async fn offline_peer_edit_handoff() {
 /// Converged peer fetches `heads/<head_id>`, observes matching digests, and issues zero `POST /wake`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn head_match_skips_wake() {
-    unsafe {
-        std::env::set_var("ALLOW_DEV_URLS", "1");
-        std::env::set_var("RIFTPIPE_WAKE_EDIT_SECS", "2");
-        std::env::set_var("RIFTPIPE_WAKE_MISSING_SECS", "2");
-    }
 
     let relay = HermeticRelay::init().await;
     let data = TempDirGuard::new("headmatch-data");
@@ -1209,7 +1228,7 @@ async fn head_match_skips_wake() {
 
     // Restart peer with identical synced state; missing-peer timer (2s) must GET head and skip wake.
     proxy.reset_counters();
-    let reader = LivePeer::start(
+    let reader = LivePeer::start_auto_wake(
         admin_dir.path(),
         board,
         &relay.relay_url,

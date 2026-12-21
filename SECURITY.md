@@ -633,10 +633,11 @@ new privileged role:
   revokes its device and rotates the Restricted epoch so it cannot decrypt
   subsequent Restricted content.
 - **`RPB1` at-rest encryption:** Persisted board bundles (`bundles/<topic>.rpb`)
-  are AEAD-encrypted (XChaCha20-Poly1305) under `SERVER_STORAGE_KEY` with
-  topic- and generation-bound AAD. Each bundle carries a monotonic `bundle_gen`
-  checked against `meta/<topic>.json`'s `min_bundle_gen`; loading an older
-  bundle fails closed (`BundleError::Rollback`).
+  and metadata (`meta/<topic>.rpm`) are AEAD-encrypted (XChaCha20-Poly1305) under
+  `SERVER_STORAGE_KEY` with object-name-bound AAD (`RPB1 || object_name`). Each
+  bundle carries a monotonic `bundle_gen` inside the encrypted `BoardBundleV1`
+  payload, checked against `meta/<topic>.rpm`'s `min_bundle_gen`; loading an
+  older bundle fails closed (`BundleError::Rollback`).
 - **Two-layer epoch-keyed 161-byte head object:** `GET /heads/<head_id>` serves
   a fixed-size 161-byte object (`Cache-Control: no-store`, `CORS: *`) so peers
   can detect whether they are already converged without waking the pod.
@@ -662,8 +663,9 @@ new privileged role:
   authoritative for trust state.
 - **Request inbox cap & `InboxOverflow` propagation:** Pending join requests
   stored for an offline Admin are capped at `REQUEST_INBOX_CAP` (64). Exceeding
-  the cap persists `inbox_overflow = true` in board metadata and delivers a
-  signed `MeshMsg::InboxOverflow` to the returning Admin, setting
+  the cap persists `inbox_overflow = true` in the encrypted bundle
+  (`bundles/<topic>.rpb` / `BoardBundleV1`) and delivers a signed
+  `MeshMsg::InboxOverflow` to the returning Admin, setting
   `inboxOverflow: true` in `auth_state_json()` so safety-code approval warns
   that requests were dropped.
 - **Max-1-pod cost bound & wake throttling:** Deployments cap scale-out at one
@@ -675,7 +677,7 @@ new privileged role:
 - **Whole-bucket storage-rollback trust boundary:** Checking `bundle_gen`
   against `meta.min_bundle_gen` detects single-object bundle rollback, but an
   attacker with write access to the backing object store who rolls back both
-  `bundles/<topic>.rpb` and `meta/<topic>.json` together (whole-bucket
+  `bundles/<topic>.rpb` and `meta/<topic>.rpm` together (whole-bucket
   rollback) cannot be caught by the stateless server alone. Preventing
   whole-bucket rollback requires storage-layer controls (IAM append-only
   policies or S3 Object Lock) outside Rust.
