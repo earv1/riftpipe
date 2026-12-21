@@ -454,7 +454,7 @@ fn cmd_list(args: &[String]) -> i32 {
         sd
     } else if let Some(ref q) = query {
         let p = PathBuf::from(q);
-        if p.is_dir() {
+        if p.is_dir() && read_host(&p).ok().flatten().is_some() {
             p
         } else {
             let cwd = std::env::current_dir().ok();
@@ -581,7 +581,11 @@ fn cmd_revoke(args: &[String]) -> i32 {
             }
         }
         (Some(sd), [_dir, id]) => Some((sd.clone(), *id)),
-        (None, [dir_s, id]) if Path::new(dir_s).is_dir() => Some((PathBuf::from(dir_s), *id)),
+        (None, [dir_s, id])
+            if Path::new(dir_s).is_dir() && read_host(Path::new(dir_s)).ok().flatten().is_some() =>
+        {
+            Some((PathBuf::from(dir_s), *id))
+        }
         _ => None,
     };
 

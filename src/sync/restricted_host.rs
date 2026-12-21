@@ -391,10 +391,12 @@ impl RestrictedHost {
     /// after [`crate::sync::control::Command::Stop`] is written to `.riftpipe-control`
     /// or a fatal sync error). Returns `Ok(())` if already exited or cleanly stopped.
     pub async fn wait_exit(&mut self) -> Result<()> {
-        let Some(task) = self.mesh_task.take() else {
+        let Some(task) = self.mesh_task.as_mut() else {
             return Ok(());
         };
-        match task.await {
+        let out = task.await;
+        self.mesh_task = None;
+        match out {
             Ok(res) => res,
             Err(e) => Err(anyerr(format!("mesh task panicked: {e}"))),
         }
@@ -649,6 +651,69 @@ mod tests {
         })
         .await
         .expect("restricted_host_stops_cleanly_on_control_stop within 30s");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn restricted_host_wait_exit_is_cancellation_safe() {
+        let root = temp_dir("wait-exit-cancel");
+        let content = root.join("content");
+        let state = root.join("state");
+        std::fs::create_dir_all(&content).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (relay_server, relay_url) = local_relay().await;
+            let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
+            let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
+            let node = MeshNode::bind(MeshNodeConfig {
+                secret_key: None,
+                discovery,
+                iroh_net: Some(iroh_net),
+                relay_only: false,
+                allowed_relays: Vec::new(),
+                online_timeout: Duration::from_secs(5),
+            })
+            .await
+            .expect("bind MeshNode");
+
+            let mut cfg = RestrictedHostConfig::new(ContentTarget::Dir(content.clone()));
+            cfg.state_dir = Some(state.clone());
+            cfg.by_name = "cancel-host".to_string();
+            let mut host = RestrictedHost::start(node.clone(), cfg)
+                .await
+                .expect("start RestrictedHost");
+
+            // Cancel a first wait_exit() future via tokio::select! (simulating a progress/stdin wakeup).
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+                res = host.wait_exit() => {
+                    panic!("wait_exit should not resolve before stop: {res:?}");
+                }
+            }
+
+            // A subsequent wait_exit() must still wait on the running task rather than returning Ok(()).
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), host.wait_exit())
+                    .await
+                    .is_err(),
+                "cancelled wait_exit must not detach mesh_task or return Ok(()) immediately"
+            );
+
+            crate::sync::control::request_stop(host.layout().state_dir())
+                .expect("write stop command");
+            tokio::time::timeout(Duration::from_secs(5), host.wait_exit())
+                .await
+                .expect("wait_exit should complete after Command::Stop")
+                .expect("mesh task should exit cleanly");
+
+            host.shutdown().await;
+            node.shutdown().await;
+            drop(pkarr);
+            let _ = relay_server.shutdown().await;
+        })
+        .await
+        .expect("restricted_host_wait_exit_is_cancellation_safe within 30s");
 
         let _ = std::fs::remove_dir_all(&root);
     }

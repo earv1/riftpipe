@@ -148,7 +148,9 @@ fn build_net_config(
     let mut allowed_relays = Vec::new();
     if let Some(ref raw) = flags.relay {
         let u = parse_http_url("--relay", raw)?;
-        allowed_relays.push(u.clone());
+        if flags.relay_only {
+            allowed_relays.push(u.clone());
+        }
         iroh_net = iroh_net.with_relay(u);
         customized = true;
     } else if flags.relay_only {
@@ -169,6 +171,19 @@ fn build_net_config(
     };
 
     Ok((discovery, iroh_net_opt, allowed_relays))
+}
+
+fn absolutize_state_dir(state_dir: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(state_dir) {
+        return canon;
+    }
+    if state_dir.is_absolute() {
+        return state_dir.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(state_dir),
+        Err(_) => state_dir.to_path_buf(),
+    }
 }
 
 fn inherited_service_env() -> Vec<(String, String)> {
@@ -523,6 +538,7 @@ pub async fn cmd_share(args: &[String]) -> i32 {
                 return 1;
             }
         };
+        let state_dir = absolutize_state_dir(&state_dir);
         let mut svc_args = vec![
             "share".to_string(),
             info.target_path.to_string_lossy().into_owned(),
@@ -574,8 +590,10 @@ pub async fn cmd_share(args: &[String]) -> i32 {
         }
         info.service_label = Some(installed.label.clone());
 
-        println!("{}", share_format::format_share_output(&info, parsed.format));
-        let _ = std::io::stdout().flush();
+        if !parsed.resume {
+            println!("{}", share_format::format_share_output(&info, parsed.format));
+            let _ = std::io::stdout().flush();
+        }
         eprintln!(
             "[riftpipe] background service installed: {} (unit: {}, log: {})",
             installed.label,
@@ -613,6 +631,8 @@ pub async fn cmd_share(args: &[String]) -> i32 {
     let mut requests_rx = session.host().subscribe_requests();
     let mut seen_requests: HashSet<DeviceId> = HashSet::new();
     let mut last_progress_line = String::new();
+    let mut progress_open = true;
+    let mut requests_open = true;
 
     let interactive_tty = !parsed.auto_approve && std::io::stdin().is_terminal();
     let mut stdin_lines = interactive_tty.then(|| BufReader::new(tokio::io::stdin()).lines());
@@ -637,8 +657,9 @@ pub async fn cmd_share(args: &[String]) -> i32 {
                 }
                 break;
             }
-            changed = progress_rx.changed() => {
+            changed = progress_rx.changed(), if progress_open => {
                 if changed.is_err() {
+                    progress_open = false;
                     continue;
                 }
                 let snap = progress_rx.borrow().clone();
@@ -648,8 +669,9 @@ pub async fn cmd_share(args: &[String]) -> i32 {
                     last_progress_line = line;
                 }
             }
-            changed = requests_rx.changed() => {
+            changed = requests_rx.changed(), if requests_open => {
                 if changed.is_err() {
+                    requests_open = false;
                     continue;
                 }
                 let reqs = requests_rx.borrow().clone();
@@ -668,9 +690,8 @@ pub async fn cmd_share(args: &[String]) -> i32 {
                             );
                         } else {
                             eprintln!(
-                                "[{label}] approve with: riftpipe approve {} {} --state-dir {}",
+                                "[{label}] approve with: riftpipe approve {} --state-dir {}",
                                 req.device_hex,
-                                req.safety_code,
                                 session.info().state_dir.display()
                             );
                         }
@@ -1049,6 +1070,7 @@ pub async fn cmd_join(args: &[String]) -> i32 {
                 return 1;
             }
         };
+        let state_dir = absolutize_state_dir(&state_dir);
         let mut svc_args = vec![
             "join".to_string(),
             "--resume".to_string(),
@@ -1136,20 +1158,30 @@ pub async fn cmd_join(args: &[String]) -> i32 {
         .unwrap_or_else(|| session.meta().id.clone());
 
     if parsed.once {
-        match session.wait_once(&converge).await {
-            Ok(snap) => {
+        let outcome = tokio::select! {
+            res = session.wait_converged(&converge) => Some(res),
+            _ = shutdown_signal() => None,
+        };
+        session.shutdown().await;
+        return match outcome {
+            Some(Ok(snap)) => {
                 eprintln!("{}", share_format::format_progress_line(&snap, &label));
-                return 0;
+                0
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 eprintln!("[riftpipe] join: {e}");
-                return 1;
+                1
             }
-        }
+            None => {
+                eprintln!("[riftpipe] join: cancelled");
+                130
+            }
+        };
     }
 
     let mut progress_rx = session.progress_rx();
     let mut last_progress_line = String::new();
+    let mut progress_open = true;
     let mut exit_code = 0;
 
     loop {
@@ -1170,8 +1202,9 @@ pub async fn cmd_join(args: &[String]) -> i32 {
                 }
                 break;
             }
-            changed = progress_rx.changed() => {
+            changed = progress_rx.changed(), if progress_open => {
                 if changed.is_err() {
+                    progress_open = false;
                     continue;
                 }
                 let snap = progress_rx.borrow().clone();
@@ -1707,5 +1740,34 @@ mod tests {
         assert!(parse_peers_args(&sv(&["revoke"])).is_err());
         assert_eq!(parse_peers_args(&sv(&["help"])).unwrap(), PeersAction::Help);
         assert!(parse_peers_args(&sv(&["unknown"])).is_err());
+    }
+
+    #[test]
+    fn build_net_config_populates_allowed_relays_only_when_relay_only() {
+        let relay = "https://relay.example.com".to_string();
+        let flags_normal = NetFlags {
+            relay: Some(relay.clone()),
+            relay_only: false,
+            ..Default::default()
+        };
+        let (_disc, iroh_net, allowed) = build_net_config(&flags_normal).unwrap();
+        assert!(allowed.is_empty(), "allowed_relays must be empty without --relay-only");
+        assert!(iroh_net.and_then(|n| n.relay).is_some());
+
+        let flags_relay_only = NetFlags {
+            relay: Some(relay.clone()),
+            relay_only: true,
+            ..Default::default()
+        };
+        let (_disc, _iroh_net, allowed) = build_net_config(&flags_relay_only).unwrap();
+        assert_eq!(allowed, vec![Url::parse(&relay).unwrap()]);
+    }
+
+    #[test]
+    fn absolutize_state_dir_turns_relative_paths_absolute() {
+        let rel = Path::new("relative-state-dir-nonexistent");
+        let abs = absolutize_state_dir(rel);
+        assert!(abs.is_absolute(), "expected absolute path, got {}", abs.display());
+        assert!(abs.ends_with(rel));
     }
 }

@@ -806,20 +806,30 @@ impl ShareJoinSession {
         }
     }
 
+    /// Wait until initial sync converges according to `converge` without shutting down.
+    /// Call [`ShareJoinSession::shutdown`] afterwards to release resources cleanly.
+    pub async fn wait_converged(
+        &mut self,
+        converge: &ConvergeOpts,
+    ) -> std::result::Result<SyncProgressSnapshot, ShareJoinError> {
+        wait_converged(
+            &mut self.confirm_rx,
+            &mut self.progress_rx,
+            converge.clone(),
+        )
+        .await
+        .map_err(ShareJoinError::Converge)
+    }
+
     /// Wait until initial sync converges according to `converge`, then shut down cleanly
     /// (even if convergence fails or times out).
     pub async fn wait_once(
         mut self,
         converge: &ConvergeOpts,
     ) -> std::result::Result<SyncProgressSnapshot, ShareJoinError> {
-        let res = wait_converged(
-            &mut self.confirm_rx,
-            &mut self.progress_rx,
-            converge.clone(),
-        )
-        .await;
+        let res = self.wait_converged(converge).await;
         self.shutdown().await;
-        res.map_err(ShareJoinError::Converge)
+        res
     }
 
     pub fn progress_rx(&self) -> watch::Receiver<SyncProgressSnapshot> {
@@ -836,10 +846,12 @@ impl ShareJoinSession {
 
     /// Wait until the background mesh sync task exits on its own.
     pub async fn wait_exit(&mut self) -> Result<()> {
-        let Some(task) = self.mesh_task.take() else {
+        let Some(task) = self.mesh_task.as_mut() else {
             return Ok(());
         };
-        match task.await {
+        let out = task.await;
+        self.mesh_task = None;
+        match out {
             Ok(res) => res,
             Err(e) => Err(anyerr(format!("mesh task panicked: {e}"))),
         }
@@ -944,6 +956,89 @@ mod tests {
         let mode = std::fs::metadata(&state_dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "state_dir mode should be 0o700, got {:o}", mode & 0o777);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn share_join_session_wait_exit_is_cancellation_safe() {
+        let root = std::env::temp_dir().join(format!(
+            "riftpipe-join-wait-exit-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let content = root.join("content");
+        let state = root.join("state");
+        std::fs::create_dir_all(&content).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let node = MeshNode::bind(MeshNodeConfig {
+            secret_key: None,
+            discovery: DiscoveryConfig {
+                pkarr_relays: Some(Vec::new()),
+                ..Default::default()
+            },
+            iroh_net: None,
+            relay_only: false,
+            allowed_relays: Vec::new(),
+            online_timeout: Duration::from_millis(50),
+        })
+        .await
+        .expect("bind MeshNode");
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let mesh_task = tokio::spawn(async move { done_rx.await.unwrap_or(Ok(())) });
+        let (_confirm_tx, confirm_rx) = watch::channel(SyncConfirmSnapshot::default());
+        let (_progress_tx, progress_rx) = watch::channel(SyncProgressSnapshot::default());
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+
+        let mut session = ShareJoinSession {
+            node,
+            layout: StateLayout::external(ContentTarget::Dir(content), &state),
+            meta: ShareMetadata {
+                version: 1,
+                id: "test-join".to_string(),
+                name: None,
+                role: ShareRole::Joiner,
+                target_path: root.join("content"),
+                target_kind: ShareTargetKind::Dir,
+                mode: ShareMode::Rw.as_str().to_string(),
+                board_id: "00".to_string(),
+                created_at_ms: 0,
+                sealed_ticket: None,
+                service_installed: false,
+                service_label: None,
+            },
+            confirm_rx,
+            progress_rx,
+            shutdown_tx,
+            mesh_task: Some(mesh_task),
+            _watcher: None,
+        };
+
+        // Cancel a first wait_exit() future via tokio::select!.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            res = session.wait_exit() => {
+                panic!("wait_exit should not resolve before task completes: {res:?}");
+            }
+        }
+
+        // A second poll must still wait rather than returning Ok(()) immediately.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), session.wait_exit())
+                .await
+                .is_err(),
+            "cancelled wait_exit must not detach mesh_task"
+        );
+
+        // Once the task completes with an error, wait_exit must observe that exact result.
+        done_tx.send(Err(anyerr("boom"))).unwrap();
+        let err = session.wait_exit().await.expect_err("expected task error");
+        assert!(err.to_string().contains("boom"), "unexpected error: {err}");
+
+        // Subsequent wait_exit after completion returns Ok(()).
+        session.wait_exit().await.expect("second wait_exit after completion");
+        session.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }
