@@ -50,10 +50,12 @@ const INVITE_ID_CONTEXT: &str = "riftpipe invite id v1";
 const INVITE_CHANNEL_CONTEXT: &str = "riftpipe invite channel v1";
 const INVITE_SEAL_CONTEXT: &str = "riftpipe invite seal v1";
 const RECORD_SIG_TAG: &str = "riftpipe-invite-record-v1";
+const RECORD_POLICY_SIG_TAG: &str = "riftpipe-invite-record-policy-v1";
 const REVOKE_SIG_TAG: &str = "riftpipe-invite-revoke-v1";
 const REQUEST_SIG_TAG: &str = "riftpipe-invite-request-v1";
 const ANSWER_SIG_TAG: &str = "riftpipe-invite-answer-v1";
 const LABEL_SIG_TAG: &str = "riftpipe-invite-label-v1";
+const POLICY_SIG_TAG: &str = "riftpipe-invite-policy-v1";
 /// Longest [`InviteLabel::target`], in bytes.
 pub const TARGET_MAX_BYTES: usize = 64;
 /// The fragment prefix of an invite link (`#inv1.<key>.<board>.<expires_ms>`).
@@ -216,6 +218,28 @@ pub fn is_target(s: &str) -> bool {
     !s.is_empty() && s.len() <= TARGET_MAX_BYTES && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
 }
 
+/// Approval mode for an invite link.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ApprovalPolicy {
+    #[default]
+    Manual,
+    Auto,
+}
+
+/// Usage and approval policy for an invite, signed by its maker.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InvitePolicy {
+    /// `Some(n)` (`n >= 1`) caps total approvals; `None` means unlimited.
+    pub max_uses: Option<u32>,
+    pub approval: ApprovalPolicy,
+    /// Ed25519 signature by [`InviteRecord::by`] over [`policy_msg`].
+    pub sig: Vec<u8>,
+}
+
+fn policy_msg(id: &InviteId, by: &DeviceId, max_uses: Option<u32>, approval: ApprovalPolicy) -> Vec<u8> {
+    postcard::to_allocvec(&(POLICY_SIG_TAG, id, by, max_uses, approval)).expect("encode")
+}
+
 /// An invite as the board records it, signed by the device that made it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InviteRecord {
@@ -227,10 +251,12 @@ pub struct InviteRecord {
     /// APPENDED (0.1.12): what the invite opens and who made it. `None` on a record an older device made or
     /// rewrote. Not covered by [`Self::verify`]: read it through [`Self::valid_label`].
     pub label: Option<InviteLabel>,
+    /// APPENDED (0.1.25): signed usage limit and approval policy. `None` on legacy V1/V2 records.
+    /// Covered fail-closed by [`Self::verify`].
+    pub policy: Option<InvitePolicy>,
 }
 
-/// An invite record as riftpipe ≤ 0.1.11 writes it (no label): decoded when the current form doesn't fit, and
-/// what an older device reads out of a current record.
+/// An invite record as riftpipe ≤ 0.1.11 writes it (no label, no policy).
 #[derive(Serialize, Deserialize)]
 struct InviteRecordV1 {
     link: InviteLink,
@@ -242,12 +268,39 @@ struct InviteRecordV1 {
 
 impl From<InviteRecordV1> for InviteRecord {
     fn from(r: InviteRecordV1) -> Self {
-        InviteRecord { link: r.link, by: r.by, created_ms: r.created_ms, sig: r.sig, revoked: r.revoked, label: None }
+        InviteRecord { link: r.link, by: r.by, created_ms: r.created_ms, sig: r.sig, revoked: r.revoked, label: None, policy: None }
+    }
+}
+
+/// An invite record as riftpipe 0.1.12–0.1.24 writes it (has label, no policy).
+#[derive(Serialize, Deserialize)]
+struct InviteRecordV2 {
+    link: InviteLink,
+    by: DeviceId,
+    created_ms: u64,
+    sig: Vec<u8>,
+    revoked: Option<Revocation>,
+    label: Option<InviteLabel>,
+}
+
+impl From<InviteRecordV2> for InviteRecord {
+    fn from(r: InviteRecordV2) -> Self {
+        InviteRecord { link: r.link, by: r.by, created_ms: r.created_ms, sig: r.sig, revoked: r.revoked, label: r.label, policy: None }
     }
 }
 
 fn record_msg(link: &InviteLink, by: &DeviceId, created_ms: u64) -> Vec<u8> {
     postcard::to_allocvec(&(RECORD_SIG_TAG, link, by, created_ms)).expect("encode")
+}
+
+fn record_msg_with_policy(
+    link: &InviteLink,
+    by: &DeviceId,
+    created_ms: u64,
+    max_uses: Option<u32>,
+    approval: ApprovalPolicy,
+) -> Vec<u8> {
+    postcard::to_allocvec(&(RECORD_POLICY_SIG_TAG, link, by, created_ms, max_uses, approval)).expect("encode")
 }
 
 fn revoke_msg(id: &InviteId, by: &DeviceId, at_ms: u64) -> Vec<u8> {
@@ -266,13 +319,24 @@ impl InviteRecord {
     /// `by`'s record of `link`, made at `created_ms`.
     pub fn create(by: &DeviceKey, link: InviteLink, created_ms: u64) -> Self {
         let sig = by.sign(&record_msg(&link, &by.id(), created_ms)).to_vec();
-        InviteRecord { link, by: by.id(), created_ms, sig, revoked: None, label: None }
+        InviteRecord { link, by: by.id(), created_ms, sig, revoked: None, label: None, policy: None }
     }
 
     /// Signed by its maker (and its revocation by the revoker), for board `board`.
     pub fn verify(&self, board: &BoardId) -> bool {
+        let sig_ok = match &self.policy {
+            Some(p) => {
+                self.valid_policy().is_some()
+                    && verify(
+                        &self.by,
+                        &record_msg_with_policy(&self.link, &self.by, self.created_ms, p.max_uses, p.approval),
+                        &self.sig,
+                    )
+            }
+            None => verify(&self.by, &record_msg(&self.link, &self.by, self.created_ms), &self.sig),
+        };
         self.link.board == *board
-            && verify(&self.by, &record_msg(&self.link, &self.by, self.created_ms), &self.sig)
+            && sig_ok
             && self.revoked.as_ref().is_none_or(|r| verify(&r.by, &revoke_msg(&self.link.id(), &r.by, r.at_ms), &r.sig))
     }
 
@@ -305,7 +369,10 @@ impl InviteRecord {
             return None;
         }
         let bytes = parse_hex_vec(lines.next()?.trim())?;
-        postcard::from_bytes::<InviteRecord>(&bytes).ok().or_else(|| postcard::from_bytes::<InviteRecordV1>(&bytes).ok().map(Into::into))
+        postcard::from_bytes::<InviteRecord>(&bytes)
+            .ok()
+            .or_else(|| postcard::from_bytes::<InviteRecordV2>(&bytes).ok().map(Into::into))
+            .or_else(|| postcard::from_bytes::<InviteRecordV1>(&bytes).ok().map(Into::into))
     }
 
     /// Label it, signed by its maker `by` (who must be [`Self::by`]): `target` is dropped unless [`is_target`],
@@ -326,6 +393,32 @@ impl InviteRecord {
                 && is_canonical_name(&l.by_name)
                 && verify(&self.by, &label_msg(&self.link.id(), &self.by, &l.target, &l.title, &l.by_name), &l.sig)
         })
+    }
+    /// Attach a signed usage/approval policy (maker `by` must be [`Self::by`]).
+    /// `max_uses: Some(0)` is clamped to `Some(1)`.
+    pub fn with_policy(mut self, by: &DeviceKey, max_uses: Option<u32>, approval: ApprovalPolicy) -> Self {
+        let max_uses = max_uses.map(|n| n.max(1));
+        self.sig = by.sign(&record_msg_with_policy(&self.link, &self.by, self.created_ms, max_uses, approval)).to_vec();
+        let sig = by.sign(&policy_msg(&self.link.id(), &self.by, max_uses, approval)).to_vec();
+        self.policy = Some(InvitePolicy { max_uses, approval, sig });
+        self
+    }
+
+    /// The policy, if present, well-formed (`max_uses != Some(0)`), and validly signed by [`Self::by`].
+    pub fn valid_policy(&self) -> Option<&InvitePolicy> {
+        self.policy.as_ref().filter(|p| {
+            p.max_uses != Some(0) && verify(&self.by, &policy_msg(&self.link.id(), &self.by, p.max_uses, p.approval), &p.sig)
+        })
+    }
+
+    /// Maximum number of approvals permitted by this invite, or `None` if unlimited.
+    pub fn max_uses(&self) -> Option<u32> {
+        self.valid_policy().and_then(|p| p.max_uses)
+    }
+
+    /// Approval policy for this invite (defaults to [`ApprovalPolicy::Manual`]).
+    pub fn approval_policy(&self) -> ApprovalPolicy {
+        self.valid_policy().map_or(ApprovalPolicy::Manual, |p| p.approval)
     }
 
     /// Old enough to delete at `now`: [`INVITE_PRUNE_GRACE_MS`] past its expiry, whether it expired or was revoked
@@ -534,6 +627,13 @@ impl InviteAsk {
     pub fn nudge(&mut self, now: u64) -> Option<InviteMsg> {
         self.schedule.nudge(now).then(|| self.resign(now))
     }
+    /// Re-send immediately regardless of the nudge cooldown (used when the first gossip
+    /// neighbor connects after the initial `peers == 0` send went out into an empty topic).
+    pub(crate) fn send_now(&mut self, now: u64) -> InviteMsg {
+        self.schedule.on_sent(now);
+        self.resign(now)
+    }
+
 
     fn resign(&mut self, now: u64) -> InviteMsg {
         let sig = self.key.sign(&request_msg(&self.id, &self.req.request.device_id, &self.req.nonce, now)).to_vec();
@@ -647,6 +747,18 @@ impl InviteInbox {
     /// The pending request from `device`, if any.
     pub fn get(&self, device: &DeviceId) -> Option<&Pending> {
         self.rows.iter().find(|(p, _)| p.req.request.device_id == *device).map(|(p, _)| p)
+    }
+    /// Cached answer for an exact `(invite, device, nonce)` within [`ANSWER_KEEP_MS`].
+    pub fn answered_for(&self, invite: &InviteId, device: &DeviceId, nonce: &[u8; 16], now_ms: u64) -> Option<&InviteAnswer> {
+        self.answered
+            .iter()
+            .find(|(a, t)| {
+                now_ms.saturating_sub(*t) < ANSWER_KEEP_MS
+                    && a.device == *device
+                    && a.nonce == *nonce
+                    && a.verify(invite)
+            })
+            .map(|(a, _)| a)
     }
 
     /// Answer `device`'s pending request with `verdict` (built from the request, e.g. a
@@ -831,6 +943,19 @@ pub enum InviteHostEffect {
     Send { invite: InviteId, msg: InviteMsg },
     /// Notify the UI (`riftpipe:invite`) that invites or pending requests changed.
     NotifyUi,
+    /// A verified Ask arrived on a live [`ApprovalPolicy::Auto`] invite with remaining uses;
+    /// the host shell should execute its atomic approval sequence immediately.
+    AutoApprove { invite: InviteId, device: DeviceId },
+}
+
+/// Prepared atomic approval plan returned by [`InviteHostMachine::prepare_approval`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalPlan {
+    pub invite: InviteId,
+    pub pending: Pending,
+    pub next_uses: u32,
+    /// True if this approval reaches `max_uses` and the invite must be revoked.
+    pub exhausts: bool,
 }
 
 /// Sans-I/O host-side invite lifecycle policy: record refresh & prune cadence, active channel
@@ -841,6 +966,7 @@ pub struct InviteHostMachine {
     records: BTreeMap<InviteId, InviteRecord>,
     channels: BTreeSet<InviteId>,
     inbox: InviteInbox,
+    uses: BTreeMap<InviteId, u32>,
     last_read_ms: Option<u64>,
     last_prune_ms: Option<u64>,
 }
@@ -852,6 +978,7 @@ impl InviteHostMachine {
             records: BTreeMap::new(),
             channels: BTreeSet::new(),
             inbox: InviteInbox::default(),
+            uses: BTreeMap::new(),
             last_read_ms: None,
             last_prune_ms: None,
         }
@@ -872,11 +999,88 @@ impl InviteHostMachine {
     pub fn inbox(&self) -> &InviteInbox {
         &self.inbox
     }
+    /// Merge persisted per-invite usage counts (taking the max so counts never move backward).
+    pub fn load_uses(&mut self, uses: BTreeMap<InviteId, u32>) {
+        for (id, count) in uses {
+            let entry = self.uses.entry(id).or_insert(0);
+            *entry = (*entry).max(count);
+        }
+    }
+
+    /// Recorded approval count for `id`.
+    pub fn uses_of(&self, id: &InviteId) -> u32 {
+        self.uses.get(id).copied().unwrap_or(0)
+    }
+
+    /// All recorded approval counts.
+    pub fn uses(&self) -> &BTreeMap<InviteId, u32> {
+        &self.uses
+    }
+
+    /// Whether `id` has a `max_uses` cap that has been reached or exceeded.
+    pub fn is_exhausted(&self, id: &InviteId) -> bool {
+        self.records.get(id).and_then(|r| r.max_uses()).is_some_and(|max| self.uses_of(id) >= max)
+    }
+
+    /// Prepare an atomic approval plan for `device`'s live pending request.
+    pub fn prepare_approval(&self, device: &DeviceId, now_ms: u64) -> Option<ApprovalPlan> {
+        let pending = self.live_pending_for(device, now_ms)?.clone();
+        if !self.channels.contains(&pending.invite) || self.is_exhausted(&pending.invite) {
+            return None;
+        }
+        let rec = self.records.get(&pending.invite)?;
+        let next_uses = self.uses_of(&pending.invite).saturating_add(1);
+        let exhausts = rec.max_uses().is_some_and(|max| next_uses >= max);
+        Some(ApprovalPlan { invite: pending.invite, pending, next_uses, exhausts })
+    }
+
+    /// Commit a prepared approval after durable side effects (usage persist, revocation persist,
+    /// member grant) succeed. If `plan.exhausts`, any other queued pending requesters on the same
+    /// invite are answered with [`Verdict::Revoked`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_approval(
+        &mut self,
+        by: &DeviceKey,
+        by_name: &str,
+        device: &DeviceId,
+        plan: &ApprovalPlan,
+        sealed: SealedLink,
+        revoked_record: Option<InviteRecord>,
+        now_ms: u64,
+    ) -> Option<Vec<InviteHostEffect>> {
+        if !self.channels.contains(&plan.invite) {
+            return None;
+        }
+        let (invite, answer) = self.inbox.answer(by, by_name, device, |_| Verdict::Approve(sealed), now_ms)?;
+        self.uses.insert(plan.invite, plan.next_uses);
+        if let Some(revoked) = revoked_record {
+            self.records.insert(plan.invite, revoked);
+        }
+        let mut effects = vec![InviteHostEffect::Send { invite, msg: InviteMsg::Answer(answer) }];
+        if plan.exhausts {
+            let losers: Vec<DeviceId> = self
+                .inbox
+                .pending()
+                .filter(|p| p.invite == plan.invite)
+                .map(|p| p.req.request.device_id)
+                .collect();
+            for loser in losers {
+                if let Some((inv, ans)) = self.inbox.answer(by, by_name, &loser, |_| Verdict::Revoked, now_ms) {
+                    effects.push(InviteHostEffect::Send { invite: inv, msg: InviteMsg::Answer(ans) });
+                }
+            }
+        }
+        effects.push(InviteHostEffect::NotifyUi);
+        Some(effects)
+    }
 
     /// Live invites at `now_ms`, newest first (ties broken by invite id).
     pub fn live_invites(&self, now_ms: u64) -> Vec<&InviteRecord> {
-        let mut live: Vec<&InviteRecord> =
-            self.records.values().filter(|r| r.status(now_ms) == InviteStatus::Live).collect();
+        let mut live: Vec<&InviteRecord> = self
+            .records
+            .values()
+            .filter(|r| r.status(now_ms) == InviteStatus::Live && !self.is_exhausted(&r.link.id()))
+            .collect();
         live.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then_with(|| a.link.id().cmp(&b.link.id())));
         live
     }
@@ -1011,11 +1215,22 @@ impl InviteHostMachine {
                 if !may_answer {
                     return Vec::new();
                 }
-                let ended = match self.records.get(&invite).map(|r| r.status(now_ms)) {
+                if req.verify(&invite) {
+                    if let Some(cached) = self.inbox.answered_for(&invite, &req.request.device_id, &req.nonce, now_ms) {
+                        return vec![InviteHostEffect::Send { invite, msg: InviteMsg::Answer(cached.clone()) }];
+                    }
+                }
+                let (ended, approval_policy) = match self.records.get(&invite) {
                     None => return Vec::new(),
-                    Some(InviteStatus::Live) => None,
-                    Some(InviteStatus::Revoked) => Some(Verdict::Revoked),
-                    Some(InviteStatus::Expired) => Some(Verdict::Expired),
+                    Some(rec) => {
+                        let status = match rec.status(now_ms) {
+                            InviteStatus::Live if self.is_exhausted(&invite) => Some(Verdict::Revoked),
+                            InviteStatus::Live => None,
+                            InviteStatus::Revoked => Some(Verdict::Revoked),
+                            InviteStatus::Expired => Some(Verdict::Expired),
+                        };
+                        (status, rec.approval_policy())
+                    }
                 };
                 if let Some(verdict) = ended {
                     if req.verify(&invite) {
@@ -1025,8 +1240,15 @@ impl InviteHostMachine {
                     }
                     return Vec::new();
                 }
+                let device = req.request.device_id;
                 match self.inbox.offer(req, &invite, now_ms) {
-                    Offered::Shown => vec![InviteHostEffect::NotifyUi],
+                    Offered::Shown => {
+                        if approval_policy == ApprovalPolicy::Auto {
+                            vec![InviteHostEffect::NotifyUi, InviteHostEffect::AutoApprove { invite, device }]
+                        } else {
+                            vec![InviteHostEffect::NotifyUi]
+                        }
+                    }
                     Offered::Answered(a) => vec![InviteHostEffect::Send { invite, msg: InviteMsg::Answer(*a) }],
                     Offered::Pending | Offered::Dropped => Vec::new(),
                 }
@@ -1065,9 +1287,13 @@ impl InviteHostMachine {
 
     fn prune_inbox(&mut self, now_ms: u64) -> bool {
         let records = &self.records;
-        let dropped = self
-            .inbox
-            .drop_invites(|id| !records.get(id).is_some_and(|r| r.status(now_ms) == InviteStatus::Live));
+        let uses = &self.uses;
+        let dropped = self.inbox.drop_invites(|id| {
+            !records.get(id).is_some_and(|r| {
+                r.status(now_ms) == InviteStatus::Live
+                    && !r.max_uses().is_some_and(|max| uses.get(id).copied().unwrap_or(0) >= max)
+            })
+        });
         dropped | self.inbox.prune(now_ms)
     }
 }
@@ -1092,6 +1318,7 @@ pub struct InviteJoinMachine {
     ask: Option<InviteAsk>,
     outcome: Option<InviteOutcome>,
     peers: usize,
+    sent_with_peer: bool,
 }
 
 impl InviteJoinMachine {
@@ -1109,13 +1336,13 @@ impl InviteJoinMachine {
         }
         let ask = InviteAsk::new(key, name, invite, nonce, now_ms);
         let msg = ask.message();
-        let machine = Self { invite, ask: Some(ask), outcome: None, peers: 0 };
+        let machine = Self { invite, ask: Some(ask), outcome: None, peers: 0, sent_with_peer: false };
         (machine, vec![InviteJoinEffect::Send(Box::new(msg)), InviteJoinEffect::NotifyUi])
     }
 
     /// Construct a settled expired join state without generating a device key or opening a channel.
     pub fn expired(invite: InviteLink) -> Self {
-        Self { invite, ask: None, outcome: Some(InviteOutcome::Expired), peers: 0 }
+        Self { invite, ask: None, outcome: Some(InviteOutcome::Expired), peers: 0, sent_with_peer: false }
     }
 
     pub fn invite(&self) -> InviteLink {
@@ -1161,10 +1388,17 @@ impl InviteJoinMachine {
     /// Gossip neighbor count changed: nudges a re-send when a new peer arrived and notifies UI.
     pub fn on_peers_changed(&mut self, peers: usize, now_ms: u64) -> Vec<InviteJoinEffect> {
         let up = peers > self.peers;
+        let first_peer = !self.sent_with_peer && peers > 0;
         self.peers = peers;
         let mut effects = Vec::new();
-        if up && self.outcome.is_none() {
-            if let Some(msg) = self.ask.as_mut().and_then(|a| a.nudge(now_ms)) {
+        if (up || first_peer) && self.outcome.is_none() {
+            let msg = if first_peer {
+                self.sent_with_peer = true;
+                self.ask.as_mut().map(|a| a.send_now(now_ms))
+            } else {
+                self.ask.as_mut().and_then(|a| a.nudge(now_ms))
+            };
+            if let Some(msg) = msg {
                 effects.push(InviteJoinEffect::Send(Box::new(msg)));
             }
         }
@@ -1785,5 +2019,261 @@ mod tests {
         let (mut m2, _) = InviteJoinMachine::new(link, joiner, "Ann", [3; 16], 1_000);
         assert_eq!(m2.on_tick(120_000), vec![InviteJoinEffect::NotifyUi, InviteJoinEffect::Stop]);
         assert_eq!(m2.outcome(), Some(&InviteOutcome::Expired));
+    }
+
+    #[test]
+    fn invite_record_v1_v2_v3_roundtrip_and_fallback() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[80; 32]);
+        let link = InviteLink { key: [81; 16], board, expires_ms: 90_000 };
+
+        // V3 with label + policy round-trips cleanly.
+        let v3 = InviteRecord::create(&owner, link, 1_000)
+            .with_label(&owner, Some("card-1"), "My Card", "Alice")
+            .with_policy(&owner, Some(2), ApprovalPolicy::Auto);
+        assert!(v3.verify(&board));
+        assert_eq!(v3.max_uses(), Some(2));
+        assert_eq!(v3.approval_policy(), ApprovalPolicy::Auto);
+        let decoded_v3 = InviteRecord::decode(&v3.encode()).expect("decode v3");
+        assert_eq!(decoded_v3, v3);
+        assert!(decoded_v3.verify(&board));
+
+        // Legacy V2 (has label, no policy) decodes via fallback with policy: None.
+        let legacy = InviteRecord::create(&owner, link, 1_000)
+            .with_label(&owner, Some("card-1"), "My Card", "Alice");
+        let v2 = InviteRecordV2 {
+            link: legacy.link,
+            by: legacy.by,
+            created_ms: legacy.created_ms,
+            sig: legacy.sig.clone(),
+            revoked: None,
+            label: legacy.label.clone(),
+        };
+        let v2_text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&v2).expect("v2")));
+        let decoded_v2 = InviteRecord::decode(&v2_text).expect("decode v2");
+        assert!(decoded_v2.verify(&board));
+        assert!(decoded_v2.valid_label().is_some());
+        assert_eq!(decoded_v2.policy, None);
+        assert_eq!(decoded_v2.max_uses(), None);
+        assert_eq!(decoded_v2.approval_policy(), ApprovalPolicy::Manual);
+
+        // Legacy V1 (no label, no policy) decodes via fallback with label: None, policy: None.
+        let v1 = InviteRecordV1 {
+            link: legacy.link,
+            by: legacy.by,
+            created_ms: legacy.created_ms,
+            sig: legacy.sig.clone(),
+            revoked: None,
+        };
+        let v1_text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&v1).expect("v1")));
+        let decoded_v1 = InviteRecord::decode(&v1_text).expect("decode v1");
+        assert!(decoded_v1.verify(&board));
+        assert_eq!(decoded_v1.label, None);
+        assert_eq!(decoded_v1.policy, None);
+        assert_eq!(decoded_v1.max_uses(), None);
+        assert_eq!(decoded_v1.approval_policy(), ApprovalPolicy::Manual);
+    }
+
+    #[test]
+    fn invite_policy_tamper_fails_verify() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[82; 32]);
+        let other = DeviceKey::from_seed(&[83; 32]);
+        let link = InviteLink { key: [84; 16], board, expires_ms: 90_000 };
+
+        let rec = InviteRecord::create(&owner, link, 1_000).with_policy(&owner, Some(1), ApprovalPolicy::Manual);
+        assert!(rec.verify(&board));
+
+        // Flipping approval Manual -> Auto invalidates verify().
+        let mut flipped_approval = rec.clone();
+        flipped_approval.policy.as_mut().unwrap().approval = ApprovalPolicy::Auto;
+        assert!(!flipped_approval.verify(&board));
+        assert!(flipped_approval.valid_policy().is_none());
+
+        // Flipping max_uses Some(1) -> None invalidates verify().
+        let mut flipped_uses = rec.clone();
+        flipped_uses.policy.as_mut().unwrap().max_uses = None;
+        assert!(!flipped_uses.verify(&board));
+
+        // Policy signed by wrong key fails verify().
+        let wrong_signer = InviteRecord::create(&owner, link, 1_000).with_policy(&other, Some(1), ApprovalPolicy::Auto);
+        assert!(!wrong_signer.verify(&board));
+
+        // Direct max_uses: Some(0) even if signed fails valid_policy() and verify().
+        let mut zero_uses = rec.clone();
+        let zero_sig = owner.sign(&policy_msg(&link.id(), &owner.id(), Some(0), ApprovalPolicy::Auto)).to_vec();
+        zero_uses.policy = Some(InvitePolicy { max_uses: Some(0), approval: ApprovalPolicy::Auto, sig: zero_sig });
+        assert!(zero_uses.valid_policy().is_none());
+        assert!(!zero_uses.verify(&board));
+
+        // Builder clamps Some(0) to Some(1).
+        let clamped = InviteRecord::create(&owner, link, 1_000).with_policy(&owner, Some(0), ApprovalPolicy::Manual);
+        assert!(clamped.verify(&board));
+        assert_eq!(clamped.max_uses(), Some(1));
+        // Stripping policy = None on a policy-bearing record fails verify().
+        let mut stripped = rec.clone();
+        stripped.policy = None;
+        assert!(!stripped.verify(&board));
+
+        // Re-encoding a policy-bearing record's first 6 fields as InviteRecordV2 (downgrade) fails verify().
+        let downgraded = InviteRecordV2 {
+            link: rec.link,
+            by: rec.by,
+            created_ms: rec.created_ms,
+            sig: rec.sig.clone(),
+            revoked: rec.revoked.clone(),
+            label: rec.label.clone(),
+        };
+        let downgraded_text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&downgraded).expect("v2")));
+        let decoded_downgraded = InviteRecord::decode(&downgraded_text).expect("decode downgraded v2");
+        assert_eq!(decoded_downgraded.policy, None);
+        assert!(!decoded_downgraded.verify(&board));
+    }
+
+    #[test]
+    fn host_machine_max_uses_one_exhausts_and_retries_winner_only() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[85; 32]);
+        let winner = DeviceKey::from_seed(&[86; 32]);
+        let loser = DeviceKey::from_seed(&[87; 32]);
+        let link = InviteLink { key: [88; 16], board, expires_ms: 120_000 };
+        let rec = InviteRecord::create(&owner, link, 1_000).with_policy(&owner, Some(1), ApprovalPolicy::Manual);
+
+        let mut host = InviteHostMachine::new(board);
+        host.on_records_loaded(vec![rec], 1_500);
+        host.on_channel_joined(link.id());
+
+        let req_winner = InviteRequest::create(&winner, "Win", &link.id(), [10; 16], 2_000);
+        let req_loser = InviteRequest::create(&loser, "Lose", &link.id(), [11; 16], 2_050);
+
+        assert_eq!(
+            host.on_message(link.id(), InviteMsg::Ask(req_winner.clone()), true, |_| true, || DeviceKey::from_seed(&[85; 32]), 2_000),
+            vec![InviteHostEffect::NotifyUi]
+        );
+        assert_eq!(
+            host.on_message(link.id(), InviteMsg::Ask(req_loser.clone()), true, |_| true, || DeviceKey::from_seed(&[85; 32]), 2_050),
+            vec![InviteHostEffect::NotifyUi]
+        );
+
+        let plan = host.prepare_approval(&winner.id(), 2_100).expect("plan");
+        assert_eq!(plan.next_uses, 1);
+        assert!(plan.exhausts);
+
+        let mut revoked_rec = host.records().get(&link.id()).unwrap().clone();
+        revoked_rec.revoke(&owner, 2_100);
+        let sealed = seal_board_link("https://x/#board", &link.id(), &req_winner);
+        let fx = host
+            .commit_approval(&owner, "Owner", &winner.id(), &plan, sealed, Some(revoked_rec), 2_100)
+            .expect("commit");
+        // Winner gets Approve, queued loser gets Revoked, plus NotifyUi.
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            InviteHostEffect::Send { msg: InviteMsg::Answer(a), .. }
+                if a.device == winner.id() && matches!(a.verdict, Verdict::Approve(_))
+        )));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            InviteHostEffect::Send { msg: InviteMsg::Answer(a), .. }
+                if a.device == loser.id() && matches!(a.verdict, Verdict::Revoked)
+        )));
+        assert!(host.is_exhausted(&link.id()));
+        assert_eq!(host.uses_of(&link.id()), 1);
+
+        // Winner retrying identical (device, nonce) after auto-revocation still receives cached Approve.
+        let retry_winner = host.on_message(
+            link.id(),
+            InviteMsg::Ask(req_winner),
+            true,
+            |_| true,
+            || DeviceKey::from_seed(&[85; 32]),
+            2_500,
+        );
+        assert!(matches!(
+            retry_winner.as_slice(),
+            [InviteHostEffect::Send { msg: InviteMsg::Answer(a), .. }]
+                if a.device == winner.id() && matches!(a.verdict, Verdict::Approve(_))
+        ));
+
+        // Winner with a brand-new nonce gets Revoked.
+        let new_nonce_req = InviteRequest::create(&winner, "Win", &link.id(), [99; 16], 2_600);
+        let retry_new_nonce = host.on_message(
+            link.id(),
+            InviteMsg::Ask(new_nonce_req),
+            true,
+            |_| true,
+            || DeviceKey::from_seed(&[85; 32]),
+            2_600,
+        );
+        assert!(matches!(
+            retry_new_nonce.as_slice(),
+            [InviteHostEffect::Send { msg: InviteMsg::Answer(a), .. }]
+                if a.device == winner.id() && matches!(a.verdict, Verdict::Revoked)
+        ));
+
+        // A third device gets Revoked.
+        let third = DeviceKey::from_seed(&[89; 32]);
+        let req_third = InviteRequest::create(&third, "Third", &link.id(), [12; 16], 2_700);
+        let third_fx = host.on_message(
+            link.id(),
+            InviteMsg::Ask(req_third),
+            true,
+            |_| true,
+            || DeviceKey::from_seed(&[85; 32]),
+            2_700,
+        );
+        assert!(matches!(
+            third_fx.as_slice(),
+            [InviteHostEffect::Send { msg: InviteMsg::Answer(a), .. }]
+                if a.device == third.id() && matches!(a.verdict, Verdict::Revoked)
+        ));
+    }
+
+    #[test]
+    fn host_machine_auto_approve_emits_effect_and_rejects_second_device() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[90; 32]);
+        let d1 = DeviceKey::from_seed(&[91; 32]);
+        let d2 = DeviceKey::from_seed(&[92; 32]);
+        let link = InviteLink { key: [93; 16], board, expires_ms: 120_000 };
+        let rec = InviteRecord::create(&owner, link, 1_000).with_policy(&owner, Some(1), ApprovalPolicy::Auto);
+
+        let mut host = InviteHostMachine::new(board);
+        host.on_records_loaded(vec![rec], 1_500);
+        host.on_channel_joined(link.id());
+
+        let req1 = InviteRequest::create(&d1, "First", &link.id(), [21; 16], 2_000);
+        let fx1 = host.on_message(
+            link.id(),
+            InviteMsg::Ask(req1.clone()),
+            true,
+            |_| true,
+            || DeviceKey::from_seed(&[90; 32]),
+            2_000,
+        );
+        assert_eq!(fx1, vec![InviteHostEffect::NotifyUi, InviteHostEffect::AutoApprove { invite: link.id(), device: d1.id() }]);
+
+        // Shell commits approval for d1.
+        let plan = host.prepare_approval(&d1.id(), 2_010).expect("plan");
+        assert!(plan.exhausts);
+        let mut revoked = host.records().get(&link.id()).unwrap().clone();
+        revoked.revoke(&owner, 2_010);
+        let sealed = seal_board_link("https://x/#board", &link.id(), &req1);
+        host.commit_approval(&owner, "Owner", &d1.id(), &plan, sealed, Some(revoked), 2_010).expect("commit");
+
+        // Second device arriving next gets Revoked and NO AutoApprove.
+        let req2 = InviteRequest::create(&d2, "Second", &link.id(), [22; 16], 2_020);
+        let fx2 = host.on_message(
+            link.id(),
+            InviteMsg::Ask(req2),
+            true,
+            |_| true,
+            || DeviceKey::from_seed(&[90; 32]),
+            2_020,
+        );
+        assert!(matches!(
+            fx2.as_slice(),
+            [InviteHostEffect::Send { msg: InviteMsg::Answer(a), .. }]
+                if a.device == d2.id() && matches!(a.verdict, Verdict::Revoked)
+        ));
     }
 }

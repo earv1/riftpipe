@@ -24,8 +24,9 @@ impl TreePeer {
     /// Hold the directory lock across auth restore, startup actions and the mesh loop.
     pub fn lock_mesh_tree(&mut self, dir: &Path) -> std::io::Result<()> {
         if self.mesh_lock.is_none() {
-            self.mesh_lock = Some(crate::sync::control::lock_peer(dir)
-                .ok_or_else(|| recovery::storage_error(format!("cannot lock mesh tree {}", dir.display())))?);
+            let state = self.state_dir(dir);
+            self.mesh_lock = Some(crate::sync::control::lock_peer(state)
+                .ok_or_else(|| recovery::storage_error(format!("cannot lock mesh tree {}", state.display())))?);
         }
         Ok(())
     }
@@ -33,7 +34,7 @@ impl TreePeer {
     /// Open a checkout namespace under the shared writer lock, before reading or advertising it.
     pub fn lock_recovery_namespace(&mut self, dir: &Path) -> std::io::Result<()> {
         self.lock_mesh_tree(dir)?;
-        recovery::check_other_namespaces(&dir.join(SYNC_DIR), Some(&self.records_dir(dir)))?;
+        recovery::check_other_namespaces(&self.state_dir(dir).join(SYNC_DIR), Some(&self.records_dir(dir)))?;
         self.lock_late(dir)
     }
 
@@ -231,7 +232,7 @@ impl TreePeer {
                 if installed.text.is_some() {
                     println!("SYNCED:{path}");
                 } else {
-                    if !installed.observe_again {
+                    if !installed.observe_again && !self.is_single_file_target() {
                         prune_empty_dirs(&full, dir);
                     }
                     println!("DELETED:{path}");
@@ -408,6 +409,9 @@ impl TreePeer {
     }
 
     pub(super) fn local_text_change(&mut self, dir: &Path, path: &str) -> Vec<SyncMsg> {
+        if !self.allows_target_rel(path) {
+            return Vec::new();
+        }
         self.retry_or_observe_text(dir, path, false)
     }
 
@@ -464,6 +468,9 @@ impl TreePeer {
 
 
     pub(super) fn apply_text(&mut self, dir: &Path, path: &str, msg: SyncMsg) -> Vec<SyncMsg> {
+        if !self.allows_target_rel(path) {
+            return Vec::new();
+        }
         self.syncer.set_defer_conflicts(self.defer_conflicts_for(Some(path)));
         let Ok(mut state) = self.text_state(dir) else {
             self.text.deferred.insert(path.into());

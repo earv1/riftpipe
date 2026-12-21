@@ -16,7 +16,7 @@ use riftpipe_core::security::identity::{DeviceKey, TrustEntry};
 use crate::sync::recovery::write_private;
 use crate::sync::tree::SYNC_DIR;
 
-/// `<dir>/.riftpipe-sync/<lowercase hex board>/auth.state`.
+/// `<state_dir>/.riftpipe-sync/<lowercase hex board>/auth.state`.
 pub fn auth_path(dir: &Path, board: &[u8; 32]) -> PathBuf {
     let hex: String = board.iter().map(|b| format!("{b:02x}")).collect();
     dir.join(SYNC_DIR).join(hex).join(AUTH_FILE)

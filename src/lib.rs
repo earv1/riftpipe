@@ -32,6 +32,8 @@ pub mod security;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod sync;
+#[cfg(feature = "tree")]
+pub use sync::layout::{ContentTarget, StateLayout};
 
 /// Unit tests that set RIFTPIPE_CONFIG_DIR or RIFTPIPE_KEYSTORE (process-wide) hold this.
 #[cfg(test)]

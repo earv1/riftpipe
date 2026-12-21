@@ -48,8 +48,7 @@ use fs_watch::safety_scan_interval;
 pub use auth::{AuthRestore, PendingRequest, StartupAccess, StartupGrant, REQUEST_INBOX_CAP};
 #[cfg(feature = "server")]
 pub use bundle::{BundleSnapshot, WAKE_DEPOSIT_CAP_PER_CALLER, WAKE_DEPOSIT_CAP_PER_SESSION};
-pub use fs_watch::{prepare_dir, watch};
-#[cfg(any(test, feature = "http-server"))]
+pub use fs_watch::{prepare_dir, watch, watch_target};
 pub(crate) use fs_watch::is_change;
 pub(crate) use fs_watch::{scan_files, DELETE_CHECK, SYNC_DIR};
 #[cfg(feature = "webrtc")]
@@ -189,6 +188,9 @@ pub struct TreePeer {
     confirm: SyncConfirmTracker,
     /// Per-`.wal` incremental on-disk state for safe append-in-place writes.
     wal_state: HashMap<String, WalFileState>,
+    /// Optional content/state layout separating `content_root` from `state_dir`.
+    /// `None` preserves the legacy in-tree layout (`state_dir == dir`, `ContentTarget::Dir`).
+    layout: Option<crate::sync::layout::StateLayout>,
 }
 
 /// Minimum age a file's mtime must have before [`TreePeer::local_changes_for_rel`]
@@ -309,6 +311,7 @@ impl TreePeer {
             mode: SyncMode::ReadWrite,
             confirm: SyncConfirmTracker::new(),
             wal_state: HashMap::new(),
+            layout: None,
         }
     }
     /// Record or clear cached stat metadata for a path in `seen`.
@@ -393,11 +396,43 @@ impl TreePeer {
     pub(crate) fn blocks_path(&self, path: &str) -> bool {
         self.text.blocks(path)
     }
-    /// Where this tree's durable records live under `dir`.
+    /// Configure an explicit [`StateLayout`] separating synced content from machine-local state.
+    pub fn set_layout(&mut self, layout: crate::sync::layout::StateLayout) {
+        self.layout = Some(layout);
+    }
+
+    /// Configured [`StateLayout`], if any (`None` = legacy in-tree directory layout).
+    pub fn layout(&self) -> Option<&crate::sync::layout::StateLayout> {
+        self.layout.as_ref()
+    }
+
+    /// Machine-local state directory (`layout.state_dir()`, falling back to `fallback_dir`).
+    pub(crate) fn state_dir<'a>(&'a self, fallback_dir: &'a Path) -> &'a Path {
+        self.layout.as_ref().map(|l| l.state_dir()).unwrap_or(fallback_dir)
+    }
+
+    /// Configured [`ContentTarget`], if any.
+    pub fn content_target(&self) -> Option<&crate::sync::layout::ContentTarget> {
+        self.layout.as_ref().map(|l| l.target())
+    }
+
+    /// Whether relative wire path `rel` is allowed by the configured [`ContentTarget`]
+    /// (`true` when no layout is configured or for `ContentTarget::Dir`).
+    pub(super) fn allows_target_rel(&self, rel: &str) -> bool {
+        self.layout.as_ref().is_none_or(|l| l.target().allows_rel(rel))
+    }
+
+    /// Whether this peer is scoped to a single file (`ContentTarget::File`).
+    pub(super) fn is_single_file_target(&self) -> bool {
+        matches!(self.content_target(), Some(crate::sync::layout::ContentTarget::File(_)))
+    }
+
+    /// Where this tree's durable records live under `state_dir(dir)`.
     pub(super) fn records_dir(&self, dir: &Path) -> PathBuf {
+        let base = self.state_dir(dir);
         match self.auth.topic() {
-            Some(t) => dir.join(SYNC_DIR).join(t.iter().map(|b| format!("{b:02x}")).collect::<String>()),
-            None => dir.join(SYNC_DIR),
+            Some(t) => base.join(SYNC_DIR).join(t.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            None => base.join(SYNC_DIR),
         }
     }
 

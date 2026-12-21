@@ -508,6 +508,7 @@ async fn cmd_serve(args: &[String]) -> i32 {
         endpoint_key: Some(host_file.secret_key()),
         device_key: None,
         by_name: by_name.clone(),
+        grant_notify: None,
     };
 
     let host = match InviteHost::start(cfg).await {

@@ -915,6 +915,7 @@ impl TelemetryCollector {
                     endpoint_key: Some(SecretKey::generate()),
                     device_key: Some(clone_device_key(&device_key)),
                     by_name: config.invite_by_name.clone(),
+                    grant_notify: None,
                 },
                 ticket.clone(),
             )

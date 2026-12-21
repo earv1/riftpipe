@@ -156,6 +156,76 @@ pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathB
     (Some(watcher), rx)
 }
 
+/// Start a watcher scoped to `target`:
+/// - `ContentTarget::Dir(dir)`: recursive watch via [`watch`].
+/// - `ContentTarget::File(file)`: non-recursive watch on `file`'s parent directory,
+///   filtering strictly to events matching `file` (capturing atomic temp+rename saves
+///   without waking on unrelated sibling files).
+pub fn watch_target(
+    target: &crate::sync::layout::ContentTarget,
+) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathBuf>) {
+    match target {
+        crate::sync::layout::ContentTarget::Dir(dir) => watch(dir),
+        crate::sync::layout::ContentTarget::File(file_path) => {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+            let parent = target.content_root().to_path_buf();
+            let exact = file_path.clone();
+            let mut watcher =
+                match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    match res {
+                        Ok(ev) => {
+                            if ev.need_rescan() {
+                                let _ = tx.send(exact.clone());
+                            }
+                            if !is_change(&ev.kind) {
+                                return;
+                            }
+                            for p in ev.paths {
+                                if p == exact {
+                                    let _ = tx.send(p);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx.send(exact.clone());
+                        }
+                    }
+                }) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        eprintln!("[tree] watcher unavailable ({e}); falling back to poll");
+                        return (None, rx);
+                    }
+                };
+            if let Err(e) = watcher.watch(&parent, RecursiveMode::NonRecursive) {
+                eprintln!("[tree] watch failed ({e}); falling back to poll");
+                return (None, rx);
+            }
+            (Some(watcher), rx)
+        }
+    }
+}
+
+/// Collect regular files matching `target`:
+/// - `ContentTarget::Dir(dir)`: all non-hidden files recursively via [`scan_files`].
+/// - `ContentTarget::File(file)`: `vec![file]` if it exists as a regular file, else empty.
+pub(super) fn scan_target(target: &crate::sync::layout::ContentTarget) -> Vec<PathBuf> {
+    match target {
+        crate::sync::layout::ContentTarget::Dir(dir) => {
+            let mut out = Vec::new();
+            scan_files(dir, &mut out);
+            out
+        }
+        crate::sync::layout::ContentTarget::File(file_path) => {
+            if std::fs::symlink_metadata(file_path).is_ok_and(|m| m.is_file()) {
+                vec![file_path.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// Collect every regular file under `dir`, skipping any dot-component (manual
 /// recursion — the tree is small and this avoids a walkdir dependency).
 pub(crate) fn scan_files(dir: &Path, out: &mut Vec<PathBuf>) {

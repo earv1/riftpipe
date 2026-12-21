@@ -5,7 +5,7 @@
 //! [`InviteJoinMachine`], mirroring `web/src/security/invite.rs`. All cadence, pruning,
 //! channel-diffing, inbox, and retry/expiry policy lives in `riftpipe_core::security::invite`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,15 +14,16 @@ use futures_util::StreamExt;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use riftpipe_core::security::auth_session::{AuthConfig, AuthSession};
 use riftpipe_core::security::crypto::{BoardSecret, MeshCipher};
 use riftpipe_core::security::epoch::AccessMode;
 use riftpipe_core::security::identity::{BoardBinding, DeviceId, DeviceKey, Role};
 use riftpipe_core::security::invite::{
     board_id_of, check_existing_record, decode_honored_record, is_prunable_record, is_record_filename, record_path,
-    seal_board_link, ActivateCheck, BoardId, InviteHostEffect, InviteHostMachine, InviteId, InviteJoinEffect,
-    InviteJoinMachine, InviteLink, InviteMsg, InviteOutcome, InviteRecord, InviteStatus, Pending, Verdict,
-    INVITES_DIR, PRUNE_MAX, TICK_MS,
+    seal_board_link, ActivateCheck, ApprovalPolicy, BoardId, InviteHostEffect, InviteHostMachine, InviteId,
+    InviteJoinEffect, InviteJoinMachine, InviteLink, InviteMsg, InviteOutcome, InviteRecord, InviteStatus, Pending,
+    Verdict, INVITES_DIR, PRUNE_MAX, TICK_MS,
 };
 use riftpipe_core::security::onboard::JoinRequest;
 use riftpipe_core::sync::MeshMsg;
@@ -77,6 +78,9 @@ pub struct InviteSummary {
     pub expires_ms: u64,
     pub target: Option<String>,
     pub title: String,
+    pub max_uses: Option<u32>,
+    pub uses: u32,
+    pub auto_approve: bool,
 }
 
 /// A pending join request received on an invite channel, ready for operator review.
@@ -212,13 +216,66 @@ pub fn grant_and_persist_member(
     Ok(true)
 }
 
+const INVITE_USES_FILE: &str = "invite-uses.json";
+
+fn invite_uses_path(state_dir: &Path, topic: &[u8; 32]) -> PathBuf {
+    state_dir
+        .join(crate::sync::tree::SYNC_DIR)
+        .join(hex_encode(topic))
+        .join(INVITE_USES_FILE)
+}
+
+fn load_invite_uses(state_dir: &Path, topic: &[u8; 32]) -> BTreeMap<InviteId, u32> {
+    let path = invite_uses_path(state_dir, topic);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<BTreeMap<String, u32>>(&bytes) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        if let Some(id) = parse_hex::<16>(&k) {
+            out.insert(id, v);
+        }
+    }
+    out
+}
+
+fn save_invite_uses(state_dir: &Path, topic: &[u8; 32], uses: &BTreeMap<InviteId, u32>) -> Result<(), String> {
+    let path = invite_uses_path(state_dir, topic);
+    let raw: BTreeMap<String, u32> = uses.iter().map(|(id, &count)| (hex_encode(id), count)).collect();
+    let bytes = serde_json::to_vec(&raw).map_err(|e| format!("encode invite-uses.json: {e}"))?;
+    crate::sync::recovery::write_private(&path, &bytes)
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn prune_stale_invite_uses(state_dir: &Path, topic: &[u8; 32], machine: &mut InviteHostMachine) {
+    let stale: Vec<InviteId> = machine
+        .uses()
+        .keys()
+        .copied()
+        .filter(|id| !state_dir.join(record_path(id)).exists())
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    let mut updated = machine.uses().clone();
+    for id in stale {
+        updated.remove(&id);
+    }
+    if save_invite_uses(state_dir, topic, &updated).is_ok() {
+        machine.load_uses(updated);
+    }
+}
+
 fn write_record_atomic(dir: &Path, rec: &InviteRecord) -> Result<PathBuf, String> {
     let rel = record_path(&rec.link.id());
     let dest = dir.join(&rel);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    let tmp = dest.with_extension(format!("rec.tmp.{}", std::process::id()));
+    let tmp = dest.with_extension(format!("rec.tmp.{}.{:08x}", std::process::id(), rand::random::<u32>()));
     std::fs::write(&tmp, rec.encode()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -302,6 +359,49 @@ pub fn create_invite_on_disk(
     Ok((link, rec))
 }
 
+/// Options for [`create_invite_with_opts`].
+#[derive(Clone, Debug)]
+pub struct CreateInviteOpts<'a> {
+    pub ttl_ms: u64,
+    pub target: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub by_name: Option<&'a str>,
+    /// Maximum number of approvals (`None` = unlimited).
+    pub max_uses: Option<u32>,
+    pub approval: ApprovalPolicy,
+}
+
+impl<'a> CreateInviteOpts<'a> {
+    /// Convenience options for a single-use invite (`max_uses = Some(1)`).
+    pub fn single_use(ttl_ms: u64, approval: ApprovalPolicy) -> Self {
+        Self { ttl_ms, target: None, title: None, by_name: None, max_uses: Some(1), approval }
+    }
+}
+
+/// Create and atomically record a new invite link (`inv1.…`) with signed [`InvitePolicy`] options
+/// in `<state_dir>/invites/<id>.rec`.
+pub fn create_invite_with_opts(
+    state_dir: &Path,
+    board: &BoardSecret,
+    auth: &AuthSession,
+    me: &DeviceKey,
+    opts: CreateInviteOpts<'_>,
+    now_ms: u64,
+) -> Result<(InviteLink, InviteRecord), String> {
+    let link = draft_invite(board, auth, opts.ttl_ms, now_ms)?;
+    let mut rec = InviteRecord::create(me, link, now_ms).with_label(
+        me,
+        opts.target,
+        opts.title.unwrap_or(""),
+        opts.by_name.unwrap_or(""),
+    );
+    if opts.max_uses.is_some() || opts.approval != ApprovalPolicy::Manual {
+        rec = rec.with_policy(me, opts.max_uses, opts.approval);
+    }
+    write_record_atomic(state_dir, &rec)?;
+    Ok((link, rec))
+}
+
 /// Read all honored invite records under `<dir>/invites/*.rec` for `board`.
 pub fn read_honored_records(dir: &Path, board: &BoardId, auth: &AuthSession) -> Vec<InviteRecord> {
     let mut out = Vec::new();
@@ -339,6 +439,7 @@ pub fn list_live_invites(
 ) -> Vec<InviteSummary> {
     let board_id = board_id_of(&board.topic());
     let my_id = me.id();
+    let uses_map = load_invite_uses(dir, &board.topic());
     let mut live: Vec<InviteRecord> = read_honored_records(dir, &board_id, auth)
         .into_iter()
         .filter(|r| r.status(now_ms) == InviteStatus::Live)
@@ -348,6 +449,9 @@ pub fn list_live_invites(
         .map(|r| {
             let label = r.valid_label().cloned();
             let id_bytes = r.link.id();
+            let max_uses = r.max_uses();
+            let uses = uses_map.get(&id_bytes).copied().unwrap_or(0);
+            let auto_approve = r.approval_policy() == ApprovalPolicy::Auto;
             InviteSummary {
                 id_bytes,
                 id: hex_encode(&id_bytes),
@@ -360,6 +464,9 @@ pub fn list_live_invites(
                 expires_ms: r.link.expires_ms,
                 target: label.as_ref().and_then(|l| l.target.clone()),
                 title: label.map_or_else(String::new, |l| l.title),
+                max_uses,
+                uses,
+                auto_approve,
             }
         })
         .collect()
@@ -482,6 +589,8 @@ pub struct InviteHostConfig {
     pub device_key: Option<DeviceKey>,
     /// Default display name included in signed invite answers ("Approved by …").
     pub by_name: String,
+    /// Optional channel notified immediately whenever an approval grants `Role::Member`.
+    pub grant_notify: Option<mpsc::UnboundedSender<DeviceId>>,
 }
 
 struct HostChannel {
@@ -509,7 +618,7 @@ enum HostCmd {
 }
 
 enum ChannelEvent {
-    Msg { invite: InviteId, msg: InviteMsg },
+    Msg { invite: InviteId, msg: Box<InviteMsg> },
     Closed(InviteId),
 }
 
@@ -586,6 +695,7 @@ impl InviteHost {
                 gossip,
                 router,
                 ticket_override,
+                grant_notify: cfg.grant_notify,
             },
             cmd_rx,
             pending_tx,
@@ -663,6 +773,49 @@ struct HostLoopArgs {
     gossip: Gossip,
     router: Router,
     ticket_override: Option<String>,
+    grant_notify: Option<mpsc::UnboundedSender<DeviceId>>,
+}
+
+fn spawn_invites_watcher(state_dir: &Path) -> (Option<RecommendedWatcher>, mpsc::UnboundedReceiver<()>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let invites_dir = state_dir.join(INVITES_DIR);
+    let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else {
+            let _ = tx.send(());
+            return;
+        };
+        if ev.need_rescan() {
+            let _ = tx.send(());
+            return;
+        }
+        if !crate::sync::tree::is_change(&ev.kind) {
+            return;
+        }
+        let relevant = ev.paths.iter().any(|p| {
+            let name = p.file_name().and_then(|n| n.to_str());
+            p == &invites_dir
+                || name == Some(INVITES_DIR)
+                || name.is_some_and(is_record_filename)
+        });
+        if relevant {
+            let _ = tx.send(());
+        }
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("[invite] watcher failed to start ({e}); falling back to periodic poll");
+            return (None, rx);
+        }
+    };
+    if let Err(e) = watcher.watch(state_dir, RecursiveMode::NonRecursive) {
+        eprintln!("[invite] watcher failed on {} ({e}); falling back to periodic poll", state_dir.display());
+        return (None, rx);
+    }
+    let invites_dir = state_dir.join(INVITES_DIR);
+    if invites_dir.is_dir() {
+        let _ = watcher.watch(&invites_dir, RecursiveMode::NonRecursive);
+    }
+    (Some(watcher), rx)
 }
 
 async fn run_host_loop(
@@ -671,8 +824,12 @@ async fn run_host_loop(
     pending_tx: watch::Sender<Vec<PendingInviteRequest>>,
 ) {
     let mut machine = InviteHostMachine::new(args.board_id);
+    machine.load_uses(load_invite_uses(&args.dir, &args.board.topic()));
     let mut channels: HashMap<InviteId, HostChannel> = HashMap::new();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<ChannelEvent>();
+    let (mut watcher, mut watch_rx) = spawn_invites_watcher(&args.dir);
+    let mut invites_dir_watched = args.dir.join(INVITES_DIR).is_dir();
+    let mut watch_open = watcher.is_some();
     let mut tick = interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -707,6 +864,24 @@ async fn run_host_loop(
                     }
                 }
             }
+            ev = watch_rx.recv(), if watch_open => {
+                if ev.is_none() {
+                    watch_open = false;
+                    continue;
+                }
+                while watch_rx.try_recv().is_ok() {}
+                let invites_dir = args.dir.join(INVITES_DIR);
+                if !invites_dir_watched && invites_dir.is_dir() {
+                    if let Some(w) = watcher.as_mut() {
+                        if w.watch(&invites_dir, RecursiveMode::NonRecursive).is_ok() {
+                            invites_dir_watched = true;
+                        }
+                    }
+                }
+                let now = now_ms();
+                let fx = machine.on_wake(now);
+                apply_host_effects(&mut args, &mut machine, &mut channels, &ev_tx, &pending_tx, fx, now).await;
+            }
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { continue };
                 match ev {
@@ -720,13 +895,26 @@ async fn run_host_loop(
                         let key_ref = &args.device_key;
                         let fx = machine.on_message(
                             invite,
-                            msg,
+                            *msg,
                             may_answer,
                             |by| may_answer_invite(auth_ref, Some(by)),
                             || clone_device_key(key_ref),
                             now_ms(),
                         );
-                        apply_sync_host_effects(&channels, &machine, &args.auth, &pending_tx, fx);
+                        let auto_approves = apply_sync_host_effects(&channels, &machine, &args.auth, &pending_tx, fx);
+                        for device in auto_approves {
+                            if let Err(e) = handle_host_answer(
+                                &mut args,
+                                &mut machine,
+                                &channels,
+                                &pending_tx,
+                                device,
+                                true,
+                                None,
+                            ) {
+                                eprintln!("[invite] auto-approve failed for {}: {e}", hex_encode(&device));
+                            }
+                        }
                     }
                 }
             }
@@ -758,8 +946,9 @@ fn apply_sync_host_effects(
     auth: &AuthSession,
     pending_tx: &watch::Sender<Vec<PendingInviteRequest>>,
     effects: Vec<InviteHostEffect>,
-) {
+) -> Vec<DeviceId> {
     let mut notify = false;
+    let mut auto_approves = Vec::new();
     for fx in effects {
         match fx {
             InviteHostEffect::Send { invite, msg } => {
@@ -768,6 +957,7 @@ fn apply_sync_host_effects(
                 }
             }
             InviteHostEffect::NotifyUi => notify = true,
+            InviteHostEffect::AutoApprove { device, .. } => auto_approves.push(device),
             InviteHostEffect::ReadRecords
             | InviteHostEffect::PruneRecords
             | InviteHostEffect::JoinChannel(_)
@@ -777,6 +967,7 @@ fn apply_sync_host_effects(
     if notify {
         publish_pending(machine, auth, pending_tx);
     }
+    auto_approves
 }
 
 async fn apply_host_effects(
@@ -809,6 +1000,7 @@ async fn apply_host_effects(
                     }
                 }
                 InviteHostEffect::NotifyUi => should_notify = true,
+                InviteHostEffect::AutoApprove { .. } => {}
             }
         }
 
@@ -842,6 +1034,7 @@ async fn apply_host_effects(
 
         if should_prune {
             let _ = prune_prunable_records(&args.dir, &args.board_id, &args.auth, now_ms());
+            prune_stale_invite_uses(&args.dir, &args.board.topic(), machine);
         }
 
         if should_notify {
@@ -871,7 +1064,7 @@ fn spawn_host_channel_rx(
         while let Some(ev) = receiver.next().await {
             let Ok(Event::Received(m)) = ev else { continue };
             let Some(msg) = cipher.open(&m.content).and_then(|p| InviteMsg::decode(&p)) else { continue };
-            if ev_tx.send(ChannelEvent::Msg { invite: id, msg }).is_err() {
+            if ev_tx.send(ChannelEvent::Msg { invite: id, msg: Box::new(msg) }).is_err() {
                 return;
             }
         }
@@ -889,31 +1082,87 @@ fn handle_host_answer(
     by_name: Option<&str>,
 ) -> Result<bool, String> {
     let now = now_ms();
-    let Some(pending) = machine.live_pending_for(&device, now).cloned() else {
+    let signer_name = by_name.unwrap_or(&args.default_by_name);
+    if !approve {
+        if machine.live_pending_for(&device, now).is_none() {
+            return Ok(false);
+        }
+        if !may_answer_invite(&args.auth, None) {
+            return Ok(false);
+        }
+        let Some(effects) = machine.answer_request(
+            &args.device_key,
+            signer_name,
+            &device,
+            |_| Verdict::Deny,
+            now,
+        ) else {
+            publish_pending(machine, &args.auth, pending_tx);
+            return Ok(false);
+        };
+        let _ = apply_sync_host_effects(channels, machine, &args.auth, pending_tx, effects);
+        return Ok(true);
+    }
+
+    let Some(plan) = machine.prepare_approval(&device, now) else {
+        publish_pending(machine, &args.auth, pending_tx);
         return Ok(false);
     };
     if !may_answer_invite(&args.auth, None) {
         return Ok(false);
     }
-    if approve && !grant_and_persist_member(&args.dir, &args.board, &mut args.auth, pending.req.request.clone(), now)? {
+
+    // 1. Persist usage increment BEFORE sealing.
+    let mut next_uses = machine.uses().clone();
+    next_uses.insert(plan.invite, plan.next_uses);
+    save_invite_uses(&args.dir, &args.board.topic(), &next_uses)?;
+
+    // 2. If this approval exhausts `max_uses`, persist signed revocation BEFORE sealing.
+    let revoked_rec = if plan.exhausts {
+        if let Some(mut rec) = machine.records().get(&plan.invite).cloned() {
+            rec.revoke(&args.device_key, now);
+            write_record_atomic(&args.dir, &rec)?;
+            Some(rec)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 3. Grant & persist Role::Member BEFORE sealing.
+    if !grant_and_persist_member(
+        &args.dir,
+        &args.board,
+        &mut args.auth,
+        plan.pending.req.request.clone(),
+        now,
+    )? {
         return Ok(false);
     }
+    if let Some(tx) = &args.grant_notify {
+        let _ = tx.send(device);
+    }
+
+    // 4. Seal board link and commit approval in the state machine.
     let link = args
         .ticket_override
         .clone()
         .unwrap_or_else(|| encode_ticket(&args.board, &args.endpoint.addr(), &args.exts));
-    let signer_name = by_name.unwrap_or(&args.default_by_name);
-    let Some(effects) = machine.answer_request(
+    let sealed = seal_board_link(&link, &plan.invite, &plan.pending.req);
+    let Some(effects) = machine.commit_approval(
         &args.device_key,
         signer_name,
         &device,
-        |p| if approve { Verdict::Approve(seal_board_link(&link, &p.invite, &p.req)) } else { Verdict::Deny },
+        &plan,
+        sealed,
+        revoked_rec,
         now,
     ) else {
         publish_pending(machine, &args.auth, pending_tx);
         return Ok(false);
     };
-    apply_sync_host_effects(channels, machine, &args.auth, pending_tx, effects);
+    let _ = apply_sync_host_effects(channels, machine, &args.auth, pending_tx, effects);
     Ok(true)
 }
 
@@ -1276,6 +1525,243 @@ mod tests {
         let decoded = decode_ticket(&opened).expect("valid TicketV2");
         assert_eq!(decoded.board, board);
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "http-server")]
+    async fn local_relay() -> (iroh_relay::server::Server, iroh::RelayUrl) {
+        use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+        use std::net::Ipv4Addr;
+
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let server = Server::spawn(config).await.expect("spawn local iroh relay");
+        let url = format!("http://{}", server.http_addr().expect("http addr"))
+            .parse()
+            .expect("relay url");
+        (server, url)
+    }
+
+    #[cfg(feature = "http-server")]
+    fn hermetic_net(relay_url: &iroh::RelayUrl, pkarr_url: &str) -> (DiscoveryConfig, IrohNet) {
+        let discovery = DiscoveryConfig {
+            pkarr_relays: Some(vec![pkarr_url.to_string()]),
+            ..Default::default()
+        };
+        let iroh_net = IrohNet {
+            relay: Some(relay_url.clone()),
+            pkarr: Some(pkarr_url.parse().expect("pkarr url")),
+        };
+        (discovery, iroh_net)
+    }
+
+    #[cfg(feature = "http-server")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invite_host_auto_approve_max_uses_one_concurrent_race() {
+        use crate::net::pkarr_relay::LocalPkarrRelay;
+
+        let (_relay, relay_url) = local_relay().await;
+        let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
+        let dir = temp_dir("auto-race");
+        let founder = DeviceKey::generate();
+        let (board, auth) = restricted_board(&dir, &founder);
+        let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
+
+        let (link, _rec) = create_invite_with_opts(
+            &dir,
+            &board,
+            &auth,
+            &founder,
+            CreateInviteOpts::single_use(INVITE_TTL_MS, ApprovalPolicy::Auto),
+            now_ms(),
+        )
+        .expect("create single-use auto invite");
+        let encoded = link.encode();
+
+        let (grant_tx, mut grant_rx) = mpsc::unbounded_channel();
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let host = InviteHost::start(InviteHostConfig {
+                dir: dir.clone(),
+                board,
+                exts: Vec::new(),
+                discovery: discovery.clone(),
+                iroh_net: Some(iroh_net.clone()),
+                endpoint_key: None,
+                device_key: Some(clone_device_key(&founder)),
+                by_name: "founder".into(),
+                grant_notify: Some(grant_tx),
+            })
+            .await
+            .expect("start InviteHost");
+
+            let dev_a = DeviceKey::generate();
+            let id_a = dev_a.id();
+            let dev_b = DeviceKey::generate();
+            let id_b = dev_b.id();
+
+            let (joiner_a, joiner_b) = tokio::join!(
+                InviteJoiner::start(InviteJoinConfig {
+                    link: encoded.clone(),
+                    name: "alice".into(),
+                    device_key: dev_a,
+                    discovery: discovery.clone(),
+                    iroh_net: Some(iroh_net.clone()),
+                }),
+                InviteJoiner::start(InviteJoinConfig {
+                    link: encoded.clone(),
+                    name: "bob".into(),
+                    device_key: dev_b,
+                    discovery: discovery.clone(),
+                    iroh_net: Some(iroh_net.clone()),
+                }),
+            );
+            let joiner_a = joiner_a.expect("start joiner A");
+            let joiner_b = joiner_b.expect("start joiner B");
+
+            let (out_a, out_b) = tokio::join!(joiner_a.wait(), joiner_b.wait());
+            let (winner_id, loser_id) = match (&out_a, &out_b) {
+                (InviteOutcome::Approved { .. }, InviteOutcome::Revoked) => (id_a, id_b),
+                (InviteOutcome::Revoked, InviteOutcome::Approved { .. }) => (id_b, id_a),
+                other => panic!("expected exactly 1 Approved and 1 Revoked, got {other:?}"),
+            };
+
+            let notified = grant_rx.try_recv().expect("grant_notify fires for winner");
+            assert_eq!(notified, winner_id);
+            assert!(grant_rx.try_recv().is_err(), "only one grant notification emitted");
+
+            let reloaded = load_auth_session(&dir, &board, &founder).expect("reload auth.state");
+            assert_eq!(reloaded.trust().role(&winner_id), Some(Role::Member));
+            assert_eq!(reloaded.trust().role(&loser_id), None);
+
+            let rec_text = std::fs::read_to_string(dir.join(record_path(&link.id())))
+                .expect("read invite record on disk");
+            let rec = InviteRecord::decode(&rec_text).expect("decode invite record");
+            assert!(rec.revoked.is_some(), "single-use invite record must be revoked on disk");
+
+            let uses = load_invite_uses(&dir, &board.topic());
+            assert_eq!(uses.get(&link.id()).copied(), Some(1));
+
+            host.shutdown().await;
+        })
+        .await
+        .expect("race test timed out");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "http-server")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invite_host_hot_reloads_on_disk_create_and_revoke_without_wake() {
+        use crate::net::pkarr_relay::LocalPkarrRelay;
+
+        let (_relay, relay_url) = local_relay().await;
+        let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
+        let dir = temp_dir("hot-reload");
+        let founder = DeviceKey::generate();
+        let (board, auth) = restricted_board(&dir, &founder);
+        let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
+
+        // Ensure `invites/` does NOT exist before `InviteHost` starts.
+        assert!(!dir.join(INVITES_DIR).exists());
+
+        let (grant_tx, mut grant_rx) = mpsc::unbounded_channel();
+
+        let host = InviteHost::start(InviteHostConfig {
+            dir: dir.clone(),
+            board,
+            exts: Vec::new(),
+            discovery: discovery.clone(),
+            iroh_net: Some(iroh_net.clone()),
+            endpoint_key: None,
+            device_key: Some(clone_device_key(&founder)),
+            by_name: "founder".into(),
+            grant_notify: Some(grant_tx),
+        })
+        .await
+        .expect("start InviteHost");
+
+        // Give the host loop a brief moment to complete its initial wake before writing to disk.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Write a new invite on disk WITHOUT calling `host.wake()`.
+        let t_create = std::time::Instant::now();
+        let (link, _rec) = create_invite_with_opts(
+            &dir,
+            &board,
+            &auth,
+            &founder,
+            CreateInviteOpts {
+                ttl_ms: INVITE_TTL_MS,
+                target: None,
+                title: Some("hot"),
+                by_name: Some("founder"),
+                max_uses: None,
+                approval: ApprovalPolicy::Auto,
+            },
+            now_ms(),
+        )
+        .expect("create invite on disk");
+
+        // Phase 1: Joiner connects and gets auto-approved in < 2s (well under 5s RECORDS_EVERY_MS).
+        let alice = DeviceKey::generate();
+        let alice_id = alice.id();
+        let mut joiner1 = InviteJoiner::start(InviteJoinConfig {
+            link: link.encode(),
+            name: "alice".into(),
+            device_key: alice,
+            discovery: discovery.clone(),
+            iroh_net: Some(iroh_net.clone()),
+        })
+        .await
+        .expect("start joiner 1");
+
+        let granted = tokio::time::timeout(Duration::from_secs(2), grant_rx.recv())
+            .await
+            .expect("hot-reload create should approve within 2s (no wake())")
+            .expect("grant_notify channel open");
+        assert_eq!(granted, alice_id);
+        let outcome1 = tokio::time::timeout(Duration::from_secs(2), &mut joiner1.outcome_rx)
+            .await
+            .expect("joiner1 outcome should arrive within 2s")
+            .expect("outcome_rx open");
+        assert!(
+            matches!(outcome1, InviteOutcome::Approved { .. }),
+            "expected Approved, got {outcome1:?}"
+        );
+        assert!(
+            t_create.elapsed() < Duration::from_secs(2),
+            "hot-reload create took {:?} (must be < 2s, well under 5s RECORDS_EVERY_MS)",
+            t_create.elapsed()
+        );
+        drop(joiner1);
+
+        // Phase 2: Revoke on disk WITHOUT calling `host.wake()`, then verify second joiner gets Revoked in < 2s.
+        let t_revoke = std::time::Instant::now();
+        assert!(revoke_invite_on_disk(&dir, &board, &auth, &founder, &link.id(), now_ms()).unwrap());
+
+        let mut joiner2 = InviteJoiner::start(InviteJoinConfig {
+            link: link.encode(),
+            name: "bob".into(),
+            device_key: DeviceKey::generate(),
+            discovery: discovery.clone(),
+            iroh_net: Some(iroh_net.clone()),
+        })
+        .await
+        .expect("start joiner 2");
+
+        let outcome2 = tokio::time::timeout(Duration::from_secs(2), &mut joiner2.outcome_rx)
+            .await
+            .expect("hot-reload revoke should return Revoked within 2s (no wake())")
+            .expect("outcome_rx open");
+        assert_eq!(outcome2, InviteOutcome::Revoked);
+        assert!(
+            t_revoke.elapsed() < Duration::from_secs(2),
+            "hot-reload revoke took {:?} (must be < 2s, well under 5s RECORDS_EVERY_MS)",
+            t_revoke.elapsed()
+        );
+        drop(joiner2);
+        host.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 }

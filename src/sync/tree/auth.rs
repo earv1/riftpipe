@@ -216,7 +216,7 @@ impl TreePeer {
             let (Some(key), Some(board)) = (self.auth.identity(), self.auth.topic()) else {
                 return AuthRestore::Skipped;
             };
-            let path = auth_store::auth_path(dir, &board);
+            let path = auth_store::auth_path(self.state_dir(dir), &board);
             auth_store::load(&path, &board, key)
         };
         match loaded {
@@ -249,17 +249,18 @@ impl TreePeer {
         else {
             return None;
         };
-        let path = auth_store::auth_path(dir, &board);
+        let state = self.state_dir(dir);
+        let path = auth_store::auth_path(state, &board);
         let trust: Vec<TrustEntry> = self.auth.trust_entries().iter().chain(extra).cloned().collect();
         let saved = match auth_store::save(&path, &board, key, &trust, book.announces()) {
             Ok(n) => n,
             Err(e) => return Some(Err(e)),
         };
         if self.auth_mark {
-            if let Err(e) = crate::sync::mesh::raise_auth_mark(dir, saved) {
+            if let Err(e) = crate::sync::mesh::raise_auth_mark(state, saved) {
                 eprintln!(
                     "[auth] recording the auth.state high-water mark in {}/.riftpipe-host failed: {e}",
-                    dir.display()
+                    state.display()
                 );
             }
         }
@@ -663,7 +664,7 @@ impl TreePeer {
             .auth
             .identity()
             .ok_or_else(|| recovery::storage_error("no identity for revoke recovery"))?;
-        let auth = match auth_store::load(&auth_store::auth_path(dir, &board), &board, key) {
+        let auth = match auth_store::load(&auth_store::auth_path(self.state_dir(dir), &board), &board, key) {
             auth_store::Loaded::Found(auth) => auth,
             auth_store::Loaded::Absent => return Err(recovery::storage_error("authoritative auth state is missing")),
             auth_store::Loaded::Corrupt(e) => return Err(recovery::storage_error(e)),
@@ -692,7 +693,7 @@ impl TreePeer {
         let (Some(board), Some(key)) = (self.auth.topic(), self.auth.identity()) else {
             return Err(recovery::storage_error("auth store is not bound"));
         };
-        let auth_path = auth_store::auth_path(dir, &board);
+        let auth_path = auth_store::auth_path(self.state_dir(dir), &board);
         let auth_id = auth_store::trust_id(&intent.entry);
         let stored = match auth_store::load(&auth_path, &board, key) {
             auth_store::Loaded::Found(s) => s.trust.iter().any(|e| auth_store::trust_id(e) == auth_id),
