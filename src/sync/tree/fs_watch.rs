@@ -66,6 +66,7 @@ pub(super) fn load_records(records: &Path) -> HashMap<String, DurablePath> {
     out
 }
 
+#[cfg(test)]
 pub(super) fn rel_of(full: &Path, dir: &Path) -> Option<String> {
     let rel = full.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
     if rel.is_empty() || hidden(&rel) {
