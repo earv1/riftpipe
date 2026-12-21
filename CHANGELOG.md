@@ -6,6 +6,21 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-21
+
+### Added
+- **Native invite shell & CLI** (`tk_d5de2ccf`, #169):
+  - Added reusable `InviteHost` and `InviteJoiner` APIs in `riftpipe` (`src/sync/invite.rs`) and `riftpipe invite` CLI subcommands (`create`, `join`, `pending`, `approve`, `deny`) over the existing `Restricted` / `JoinRequest` / `TrustLog` flow.
+- **Shared WAL segment rotation, bounded local retention, & buildup telemetry** (`tk_d5de2ccf`, #170):
+  - Added shared WAL rotation & retention policy in `riftpipe-core` (`1 GiB` native / `64 MiB` OPFS defaults), `Syncer::forget_wal` + `TreePeer::evict_local_wal` oldest-confirmed-then-unconfirmed eviction (never evicting `active_tip`), and `buildup_pct` / `unconfirmed_pct` metrics.
+- **Optional per-board WAL telemetry producer, collector, & Postgres/TimescaleDB sink** (`tk_d5de2ccf`, #171, #172, #173):
+  - Added signed telemetry manifests, periodic sampler, `TelemetryProducer`, and `riftpipe boards telemetry` CLI controls (three-way opt-in).
+  - Added `TelemetryCollector` host (`SyncMode::sink_allowing(["checkpoints/"])`), incremental WAL tailer, `riftpipe telemetry collect` CLI, Postgres/TimescaleDB sink (`riftpipe.telemetry_snapshots`), `/healthz` probe, collector Dockerfile, and Grafana dashboard JSON.
+- **Board server multi-arch OCI image & release publishing** (`tk_51bd6169`, #174):
+  - Added `deploy/server.Dockerfile` (`linux/amd64`, `linux/arm64`, `debian:bookworm-slim`, non-root `riftpipe` `10001:10001`, `RIFTPIPE_PORTMAPPER=off`) and the `publish-server-image` GHCR job in `.github/workflows/release.yml`.
+- **Board server client wake trigger (native + web, head check first)** (`tk_6719228c`, #175):
+  - Added sans-I/O head-check and wake/backoff state machine in `riftpipe-core`, native `wake_client` + mesh triggers + `riftpipe server` CLI commands, and browser CORS head-check/wake integration in `riftpipe-web`.
+
 ## [0.1.22] - 2026-12-20
 
 ### Fixed
