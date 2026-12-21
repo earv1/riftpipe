@@ -92,6 +92,8 @@ pub enum Command {
     Claim { force: bool },
     /// Trigger an immediate paced full resend + digest check (`resync`).
     Resync,
+    /// Request the running mesh peer to shut down cleanly (`stop`).
+    Stop,
 }
 
 /// Parse 64 hex chars into a 32-byte array.
@@ -118,6 +120,7 @@ pub fn parse_line(line: &str) -> Option<Command> {
             "claim" => Some(Command::Claim { force: false }),
             "claim-force" => Some(Command::Claim { force: true }),
             "resync" => Some(Command::Resync),
+            "stop" => Some(Command::Stop),
             _ => None,
         };
     };
@@ -152,6 +155,11 @@ pub fn append(dir: &Path, verb: &str, hex_id: &str) -> std::io::Result<()> {
 /// triggers an immediate paced full resend and digest check.
 pub fn request_resync(dir: &Path) -> std::io::Result<()> {
     append(dir, "resync", "")
+}
+
+/// Request a running peer sharing `dir` as its state directory to shut down cleanly.
+pub fn request_stop(dir: &Path) -> std::io::Result<()> {
+    append(dir, "stop", "")
 }
 
 /// Tails the control file from its length at open (old lines ignored).
@@ -593,5 +601,24 @@ mod tests {
         let id = "ff".repeat(32);
         let members = json!({"members": [{"device": id, "role": "admin", "founder": true, "me": true}]});
         assert_eq!(format_members(&members), vec![format!("{id}  admin  founder  (this device)")]);
+    }
+
+    #[test]
+    fn stop_command_parses_and_roundtrips_through_control() {
+        assert_eq!(parse_line("stop"), Some(Command::Stop));
+        assert_eq!(parse_line("  stop \n"), Some(Command::Stop));
+        assert_eq!(parse_line("stop extra"), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "riftpipe-control-stop-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut control = Control::open(&dir);
+        assert_eq!(control.poll(), Vec::new());
+        request_stop(&dir).unwrap();
+        assert_eq!(control.poll(), vec![Command::Stop]);
+        assert_eq!(control.poll(), Vec::new());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

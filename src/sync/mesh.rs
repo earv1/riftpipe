@@ -1067,6 +1067,10 @@ pub struct RunOpts {
     /// Optional override for the large-file blob threshold (bytes).
     /// `None` uses [`riftpipe_core::sync::blob::DEFAULT_LARGE_FILE_THRESHOLD`].
     pub large_file_threshold: Option<u64>,
+    /// Optional pre-opened control-file tailer. Pass this when the caller
+    /// acquired `.riftpipe-peer.lock` before spawning [`run_with`] so commands
+    /// appended as soon as `control::peer_running` becomes true are never missed.
+    pub control: Option<crate::sync::control::Control>,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1179,6 +1183,13 @@ impl RunOpts {
         rx: UnboundedReceiver<riftpipe_core::security::identity::DeviceId>,
     ) -> Self {
         self.grant_rx = Some(rx);
+        self
+    }
+
+    /// Attach a pre-opened control-file tailer (e.g. opened before acquiring
+    /// `.riftpipe-peer.lock` in [`crate::sync::RestrictedHost::start`]).
+    pub fn with_control(mut self, control: crate::sync::control::Control) -> Self {
+        self.control = Some(control);
         self
     }
 
@@ -1691,6 +1702,7 @@ pub async fn run(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1726,6 +1738,7 @@ pub async fn run_with(
         opts.grant_rx.as_mut(),
         opts.path_filter,
         opts.large_file_threshold,
+        opts.control,
     )
     .await
 }
@@ -2194,6 +2207,7 @@ async fn run_inner(
     mut grant_rx: Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
     path_filter: Option<riftpipe_core::sync::PathFilter>,
     large_file_threshold: Option<u64>,
+    control_opt: Option<crate::sync::control::Control>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -2238,6 +2252,11 @@ async fn run_inner(
     if state_dir != dir {
         std::fs::create_dir_all(state_dir).map_err(anyerr)?;
     }
+    // Open the control tailer BEFORE taking `.riftpipe-peer.lock` so any command
+    // (e.g. `stop`) appended as soon as `control::peer_running(state_dir)` turns
+    // true is never skipped by startup seeding.
+    let mut control =
+        control_opt.unwrap_or_else(|| crate::sync::control::Control::open(state_dir));
     peer.lock_mesh_tree(dir)?;
     peer.set_board(binding);
     if let Some(mode) = mode {
@@ -2423,9 +2442,8 @@ async fn run_inner(
         );
     }
 
-    // Live admin commands (`riftpipe revoke|grant <dir> <id>`), polled from the
-    // control dotfile once a second.
-    let mut control = crate::sync::control::Control::open(state_dir);
+    // Live admin commands (`riftpipe revoke|grant|stop <dir>`), polled from the
+    // control dotfile once a second (opened before taking `.riftpipe-peer.lock`).
     let mut pending_controls = VecDeque::new();
     let mut control_tick = interval(Duration::from_secs(1));
     control_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -2739,6 +2757,7 @@ async fn run_inner(
                     continue;
                 }
                 pending_controls.extend(control.poll());
+                let mut stop_requested = false;
                 while !peer.auth_recovery_blocked() {
                     let Some(cmd) = pending_controls.pop_front() else { break };
                     let msgs = match cmd {
@@ -2778,9 +2797,17 @@ async fn run_inner(
                             handle_sync_effects(effects, &mut session, peer, &out);
                             Vec::new()
                         }
+                        crate::sync::control::Command::Stop => {
+                            eprintln!("[mesh] stop requested via control file");
+                            stop_requested = true;
+                            Vec::new()
+                        }
                     };
                     for m in &msgs {
                         out.swarm(m);
+                    }
+                    if stop_requested {
+                        break;
                     }
                 }
                 // Retry a failed auth.state save (cheap no-op when nothing changed).
@@ -2789,6 +2816,9 @@ async fn run_inner(
                 sync_state(peer, state_dir, &mut last_state);
                 sync.set_blocked(peer.write_block());
                 sync.save();
+                if stop_requested {
+                    break;
+                }
             }
             // Total neighbor loss: re-dial the bootstrap + remembered peers with backoff.
             _ = rejoin_tick.tick() => {

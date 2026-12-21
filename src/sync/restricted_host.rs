@@ -153,6 +153,10 @@ impl RestrictedHost {
             peer.set_large_file_threshold(threshold);
         }
         peer.set_allow_dev_urls(cfg.allow_dev_urls);
+        // Open the control-file tailer before locking `.riftpipe-peer.lock` so
+        // commands (e.g. `stop`) appended as soon as `peer_running` turns true
+        // are never missed before the spawned mesh task enters `run_with`.
+        let control = crate::sync::control::Control::open(layout.state_dir());
         peer.lock_mesh_tree(layout.content_root()).map_err(anyerr)?;
         let binding = BoardBinding::from_secret(&host.board);
         peer.set_board(binding);
@@ -209,7 +213,8 @@ impl RestrictedHost {
             .with_allow_dev_urls(cfg.allow_dev_urls)
             .with_state_dir(layout.state_dir().to_path_buf())
             .with_shutdown_watch(shutdown_rx)
-            .with_grant_rx(grant_rx);
+            .with_grant_rx(grant_rx)
+            .with_control(control);
         if let Some(tx) = cfg.confirm_tx {
             run_opts = run_opts.with_confirm(tx);
         }
@@ -379,6 +384,19 @@ impl RestrictedHost {
         }
         if let Some(task) = self.mesh_task.take() {
             let _ = task.await;
+        }
+    }
+
+    /// Wait until the background mesh sync task exits on its own (for example,
+    /// after [`crate::sync::control::Command::Stop`] is written to `.riftpipe-control`
+    /// or a fatal sync error). Returns `Ok(())` if already exited or cleanly stopped.
+    pub async fn wait_exit(&mut self) -> Result<()> {
+        let Some(task) = self.mesh_task.take() else {
+            return Ok(());
+        };
+        match task.await {
+            Ok(res) => res,
+            Err(e) => Err(anyerr(format!("mesh task panicked: {e}"))),
         }
     }
 }
@@ -568,6 +586,69 @@ mod tests {
         })
         .await
         .expect("restricted_host_start_resume_and_shutdown_preserves_shared_node within 45s");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn restricted_host_stops_cleanly_on_control_stop() {
+        let root = temp_dir("control-stop");
+        let content = root.join("content");
+        let state = root.join("state");
+        std::fs::create_dir_all(&content).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (relay_server, relay_url) = local_relay().await;
+            let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
+            let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
+            let node = MeshNode::bind(MeshNodeConfig {
+                secret_key: None,
+                discovery,
+                iroh_net: Some(iroh_net),
+                relay_only: false,
+                allowed_relays: Vec::new(),
+                online_timeout: Duration::from_secs(5),
+            })
+            .await
+            .expect("bind MeshNode");
+
+            let mut cfg = RestrictedHostConfig::new(ContentTarget::Dir(content.clone()));
+            cfg.state_dir = Some(state.clone());
+            cfg.by_name = "stop-host".to_string();
+            let mut host = RestrictedHost::start(node.clone(), cfg)
+                .await
+                .expect("start RestrictedHost");
+
+            // Wait briefly for the spawned mesh task to acquire `.riftpipe-peer.lock`.
+            let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !crate::sync::control::peer_running(host.layout().state_dir()) {
+                assert!(
+                    tokio::time::Instant::now() < lock_deadline,
+                    "peer_running never became true"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            crate::sync::control::request_stop(host.layout().state_dir())
+                .expect("write stop command");
+
+            tokio::time::timeout(Duration::from_secs(5), host.wait_exit())
+                .await
+                .expect("wait_exit should complete within 5s")
+                .expect("mesh task should exit cleanly");
+
+            assert!(
+                !crate::sync::control::peer_running(&state),
+                "peer_running should be false after Command::Stop"
+            );
+
+            host.shutdown().await;
+            node.shutdown().await;
+            drop(pkarr);
+            let _ = relay_server.shutdown().await;
+        })
+        .await
+        .expect("restricted_host_stops_cleanly_on_control_stop within 30s");
 
         let _ = std::fs::remove_dir_all(&root);
     }
