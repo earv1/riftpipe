@@ -27,8 +27,9 @@
 pub use riftpipe_core::sync::telemetry;
 pub use riftpipe_core::sync::telemetry_manifest;
 pub use riftpipe_core::sync::{
-    CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
-    PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
+    parse_ignore_file, CommittedOffset, ConsumerCheckpoint, IgnoreRule, OutboundAllowList,
+    PathAllowList, PathConfirm, PathFilter, PathFilterConfig, PeerSyncConfirm, SyncConfirmSnapshot,
+    SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION, DEFAULT_IGNORE_PATTERNS,
 };
 
 #[cfg(feature = "tree")]
@@ -69,6 +70,8 @@ pub mod telemetry_postgres;
 pub mod telemetry_producer;
 #[cfg(feature = "tree")]
 pub mod tree;
+#[cfg(feature = "tree")]
+pub use tree::{atomic_write, is_riftpipe_temp_name, is_riftpipe_temp_path, AtomicTempWriter};
 #[cfg(feature = "server")]
 pub mod wake_client;
 #[cfg(feature = "manifest")]

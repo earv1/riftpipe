@@ -35,7 +35,7 @@ impl Syncer {
     ) -> Vec<SyncMsg> {
         let their: HashMap<String, Vv> = versions.into_iter().collect();
         for (path, vv) in &their {
-            if !is_wal_path(path) && inbound.allows(path) {
+            if !is_wal_path(path) && inbound.allows(path) && self.path_filter.allows_file(path) {
                 self.advance_peer_vv(path, vv);
             }
         }
@@ -49,7 +49,7 @@ impl Syncer {
         let mut paths: Vec<String> = self
             .docs
             .keys()
-            .filter(|path| !blocked(path) && inbound.allows(path))
+            .filter(|path| !blocked(path) && inbound.allows(path) && self.path_filter.allows_file(path))
             .cloned()
             .collect();
         paths.sort();
@@ -67,8 +67,11 @@ impl Syncer {
         // any writer prefix whose hash differs from theirs (equivocation repair).
         // Filter by `inbound` BEFORE deducting from `WAL_REPLY_MAX_BYTES` so large
         // out-of-scope logs never starve in-scope logs.
-        let mut wal_paths: Vec<&String> =
-            self.wals.keys().filter(|path| inbound.allows(path)).collect();
+        let mut wal_paths: Vec<&String> = self
+            .wals
+            .keys()
+            .filter(|path| inbound.allows(path) && self.path_filter.allows_file(path))
+            .collect();
         wal_paths.sort();
         let mut budget = WAL_REPLY_MAX_BYTES;
         for path in wal_paths {
@@ -91,7 +94,7 @@ impl Syncer {
             .iter()
             .map(|(p, _)| p)
             .chain(lww_versions.iter().map(|(p, _)| p))
-            .filter(|p| inbound.allows(p) && self.tombs.contains_key(*p))
+            .filter(|p| inbound.allows(p) && self.path_filter.allows_file(p) && self.tombs.contains_key(*p))
             .cloned()
             .collect();
         named.sort();
@@ -115,7 +118,7 @@ impl Syncer {
         let mut images: Vec<(&String, &TileImage)> = self
             .images
             .iter()
-            .filter(|(p, img)| !img.is_empty() && inbound.allows(p))
+            .filter(|(p, img)| !img.is_empty() && inbound.allows(p) && self.path_filter.allows_file(p))
             .collect();
         images.sort_by(|a, b| a.0.cmp(b.0));
         replies.extend(images.into_iter().map(|(p, img)| SyncMsg::StratAdvert {
@@ -651,6 +654,9 @@ impl Syncer {
     fn receive_inner(&mut self, msg: SyncMsg, blocked: &impl Fn(&str) -> bool) -> Applied {
         if names_wal_path(&msg) {
             return Applied::default(); // a `.wal` path is append-only: never a text/LWW doc, never deleted
+        }
+        if msg.path().is_some_and(|p| !self.path_filter.allows_file(p)) {
+            return Applied::default();
         }
         let applied = match msg {
             // Image paths ride the strategy channel; a v6 sender's whole-file `Lww` is ignored.

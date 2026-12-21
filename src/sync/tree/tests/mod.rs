@@ -1,7 +1,9 @@
+mod atomic_write;
 mod auth_inbox;
 mod auth_persist;
 #[cfg(feature = "server")]
 mod bundle;
+mod filter;
 mod fs_watch;
 mod recovery_fencing;
 mod recovery_text;

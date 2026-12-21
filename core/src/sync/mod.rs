@@ -17,6 +17,7 @@ pub mod board_meta;
 pub mod checkpoint;
 pub mod confirm;
 pub mod events;
+pub mod filter;
 pub mod head;
 pub mod mode;
 pub mod outqueue;
@@ -40,6 +41,11 @@ mod tests;
 pub(crate) use paths::deletable_path;
 pub use checkpoint::{CommittedOffset, ConsumerCheckpoint, CHECKPOINT_VERSION};
 pub use confirm::{PathConfirm, PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker};
+pub use filter::{
+    glob_match, is_internal_path, normalize_rel_path, parse_ignore_file, parse_ignore_rule,
+    IgnoreRule, PathFilter, PathFilterConfig, DEFAULT_IGNORE_PATTERNS, IGNORE_FILE_NAME,
+    INTERNAL_IGNORE_PREFIX,
+};
 pub use mode::{
     InboundFilter, OutboundAllowList, PathAllowList, SyncMode, WirePathFilter,
     WIRE_FILTER_MAX_PATH_LEN, WIRE_FILTER_MAX_RULES,

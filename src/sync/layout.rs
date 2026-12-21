@@ -45,6 +45,9 @@ impl ContentTarget {
 
     /// Whether relative wire path `rel` is permitted by this target.
     pub fn allows_rel(&self, rel: &str) -> bool {
+        if crate::sync::tree::atomic::is_riftpipe_temp_path(Path::new(rel)) {
+            return false;
+        }
         match self {
             ContentTarget::Dir(_) => true,
             ContentTarget::File(_) => self.single_file_name() == Some(rel),

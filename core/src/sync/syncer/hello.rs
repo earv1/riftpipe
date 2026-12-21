@@ -18,9 +18,10 @@ impl Syncer {
         let mut versions: Vec<(String, Vv)> = self
             .docs
             .iter()
+            .filter(|(path, _)| self.path_filter.allows_file(path))
             .map(|(path, doc)| (path.clone(), doc.version_vector()))
             .collect();
-        for (path, r) in &self.wals {
+        for (path, r) in self.wals.iter().filter(|(path, _)| self.path_filter.allows_file(path)) {
             let wm = r.watermarks();
             if !wm.is_empty() {
                 let mut entry: Vv = Vec::with_capacity(wm.len() * 2);
@@ -32,9 +33,18 @@ impl Syncer {
                 versions.push((path.clone(), entry));
             }
         }
-        let mut lww_versions: Vec<(String, u64)> =
-            self.lww.iter().map(|(path, (v, _))| (path.clone(), *v)).collect();
-        lww_versions.extend(self.records.iter().map(|(p, r)| (p.clone(), record::digest(r))));
+        let mut lww_versions: Vec<(String, u64)> = self
+            .lww
+            .iter()
+            .filter(|(path, _)| self.path_filter.allows_file(path))
+            .map(|(path, (v, _))| (path.clone(), *v))
+            .collect();
+        lww_versions.extend(
+            self.records
+                .iter()
+                .filter(|(p, _)| self.path_filter.allows_file(p))
+                .map(|(p, r)| (p.clone(), record::digest(r))),
+        );
         SyncMsg::Hello { versions, lww_versions }
     }
 
@@ -93,6 +103,7 @@ impl Syncer {
             }
             _ => return None,
         };
+        let excluded = |path: &str| excluded(path) || !self.path_filter.allows_file(path);
         let can_send = |path: &str| mode.allows_outbound_path(path) && peer_inbound.allows(path);
         let mut cmp = HelloCmp::default();
         let their: HashMap<String, Vv> = versions.iter().cloned().collect();
@@ -245,7 +256,9 @@ impl Syncer {
             .lww
             .iter()
             .filter(|(path, (version, _))| {
-                inbound.allows(path) && their.get(*path).is_none_or(|tv| *version > *tv)
+                inbound.allows(path)
+                    && self.path_filter.allows_file(path)
+                    && their.get(*path).is_none_or(|tv| *version > *tv)
             })
             .map(|(path, _)| path)
             .collect();
@@ -253,7 +266,11 @@ impl Syncer {
         let mut record_paths: Vec<&String> = self
             .records
             .iter()
-            .filter(|(p, r)| inbound.allows(p) && their.get(*p) != Some(&record::digest(r)))
+            .filter(|(p, r)| {
+                inbound.allows(p)
+                    && self.path_filter.allows_file(p)
+                    && their.get(*p) != Some(&record::digest(r))
+            })
             .map(|(p, _)| p)
             .collect();
         record_paths.sort();
@@ -279,7 +296,8 @@ impl Syncer {
     /// the rest.
     pub fn full_state(&self) -> Vec<SyncMsg> {
         let mut msgs = self.lww_updates_for(&HashMap::new(), &InboundFilter::All);
-        let mut doc_paths: Vec<&String> = self.docs.keys().collect();
+        let mut doc_paths: Vec<&String> =
+            self.docs.keys().filter(|p| self.path_filter.allows_file(p)).collect();
         doc_paths.sort();
         msgs.extend(doc_paths.into_iter().filter_map(|path| {
             let doc = &self.docs[path];
@@ -292,16 +310,19 @@ impl Syncer {
         }));
         // WAL logs: capped at `WAL_REPLY_MAX_BYTES`, lowest seqs first — `Hello` rounds send
         // the rest.
-        let mut wal_paths: Vec<&String> = self.wals.keys().collect();
+        let mut wal_paths: Vec<&String> =
+            self.wals.keys().filter(|p| self.path_filter.allows_file(p)).collect();
         wal_paths.sort();
         let mut budget = WAL_REPLY_MAX_BYTES;
         for path in wal_paths {
             msgs.extend(wal_batches(path, wal_capped(self.wals[path].frames(), &mut budget)));
         }
-        let mut images: Vec<&String> = self.images.keys().collect();
+        let mut images: Vec<&String> =
+            self.images.keys().filter(|p| self.path_filter.allows_file(p)).collect();
         images.sort();
         msgs.extend(images.into_iter().flat_map(|path| self.full_msgs(path)));
-        let mut deleted: Vec<&String> = self.tombs.keys().collect();
+        let mut deleted: Vec<&String> =
+            self.tombs.keys().filter(|p| self.path_filter.allows_file(p)).collect();
         deleted.sort();
         msgs.extend(deleted.into_iter().map(|path| self.tomb_msg(path)));
         msgs

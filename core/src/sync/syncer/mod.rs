@@ -12,6 +12,7 @@ use crate::file_types::record::{self, Fields};
 use crate::file_types::text::EgWalkerText;
 use crate::sync::recovery::{self, LateCut, PathCut};
 
+use super::filter::PathFilter;
 use super::paths::{deletable_path, is_record_path, is_wal_path};
 use super::tombstone::{PastTomb, Tomb};
 use super::wal_wire::WAL_MAX_FRAMES_PER_MSG;
@@ -151,6 +152,8 @@ pub struct Syncer {
     pub(in crate::sync) hello_diff_files_total: u64,
     /// Cumulative encoded payload bytes of replies to incoming `Hello`/`ScopedHello`.
     pub(in crate::sync) hello_diff_bytes_total: u64,
+    /// Symmetric path filter applied to inbound messages, `Hello` diffs, and outbound adverts.
+    pub(in crate::sync) path_filter: PathFilter,
 }
 
 /// What [`Syncer::local_image_outcome`] did with a local `.png` snapshot.
@@ -188,7 +191,18 @@ impl Syncer {
             records: HashMap::new(),
             hello_diff_files_total: 0,
             hello_diff_bytes_total: 0,
+            path_filter: PathFilter::allow_all(),
         }
+    }
+
+    /// Configure this syncer's symmetric [`PathFilter`].
+    pub fn set_path_filter(&mut self, filter: PathFilter) {
+        self.path_filter = filter;
+    }
+
+    /// Current [`PathFilter`] applied to inbound messages and `Hello` comparisons.
+    pub fn path_filter(&self) -> &PathFilter {
+        &self.path_filter
     }
 
     pub fn generation(&self) -> u64 {

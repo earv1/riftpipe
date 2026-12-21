@@ -376,6 +376,9 @@ fn project_peer(
     let mut wal_paths: BTreeSet<&str> = syncer.wals.keys().map(String::as_str).collect();
     wal_paths.extend(digest.wals.keys().map(String::as_str));
     for path in wal_paths {
+        if !syncer.path_filter.allows_file(path) {
+            continue;
+        }
         let local_replica = syncer.wals.get(path);
         let local_watermarks = local_replica.map(|r| r.watermarks()).unwrap_or_default();
         let mut confirmed_watermarks = BTreeMap::new();
@@ -409,7 +412,7 @@ fn project_peer(
     let mut lww_paths: BTreeSet<&str> = syncer.lww.keys().map(String::as_str).collect();
     lww_paths.extend(digest.lww.keys().map(String::as_str));
     for path in lww_paths {
-        if syncer.tombs.contains_key(path) {
+        if !syncer.path_filter.allows_file(path) || syncer.tombs.contains_key(path) {
             continue; // handled in tombstones below
         }
         let local_version = syncer.lww.get(path).map(|(v, _)| *v);
@@ -432,7 +435,7 @@ fn project_peer(
     let mut rec_paths: BTreeSet<&str> = syncer.records.keys().map(String::as_str).collect();
     rec_paths.extend(digest.records.keys().map(String::as_str));
     for path in rec_paths {
-        if syncer.tombs.contains_key(path) {
+        if !syncer.path_filter.allows_file(path) || syncer.tombs.contains_key(path) {
             continue;
         }
         let local_digest = syncer.records.get(path).map(record::digest);
@@ -452,7 +455,7 @@ fn project_peer(
     let mut text_paths: BTreeSet<&str> = syncer.docs.keys().map(String::as_str).collect();
     text_paths.extend(digest.text.keys().map(String::as_str));
     for path in text_paths {
-        if syncer.tombs.contains_key(path) {
+        if !syncer.path_filter.allows_file(path) || syncer.tombs.contains_key(path) {
             continue;
         }
         let caught_up = match syncer.docs.get(path) {
@@ -470,6 +473,9 @@ fn project_peer(
 
     // Locally tombstoned paths: caught up once the peer no longer advertises them.
     for path in syncer.tombs.keys() {
+        if !syncer.path_filter.allows_file(path) {
+            continue;
+        }
         let peer_still_has = digest.text.contains_key(path)
             || digest.lww.contains_key(path)
             || digest.records.contains_key(path);

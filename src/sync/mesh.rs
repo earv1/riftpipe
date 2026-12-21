@@ -1034,6 +1034,9 @@ pub struct RunOpts {
     /// Optional external state directory separating machine-local `.riftpipe-*` /
     /// `.riftpipe-sync/` state from `dir` (`None` uses `peer.layout()` or `dir`).
     pub state_dir: Option<PathBuf>,
+    /// Optional symmetric [`riftpipe_core::sync::PathFilter`] applied to local scanning,
+    /// outbound changes, and inbound messages.
+    pub path_filter: Option<riftpipe_core::sync::PathFilter>,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1184,6 +1187,12 @@ impl RunOpts {
     /// Set an explicit external `state_dir` for machine-local riftpipe state files.
     pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.state_dir = Some(dir.into());
+        self
+    }
+    /// Configure a symmetric [`riftpipe_core::sync::PathFilter`] applied to this session's
+    /// [`TreePeer`] before initial tree seeding.
+    pub fn with_path_filter(mut self, filter: riftpipe_core::sync::PathFilter) -> Self {
+        self.path_filter = Some(filter);
         self
     }
 }
@@ -1626,6 +1635,7 @@ pub async fn run(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1658,6 +1668,7 @@ pub async fn run_with(
         opts.state_dir,
         opts.shutdown_watch,
         opts.grant_rx.as_mut(),
+        opts.path_filter,
     )
     .await
 }
@@ -1777,6 +1788,7 @@ async fn run_inner(
     state_dir_opt: Option<PathBuf>,
     shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
     mut grant_rx: Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
+    path_filter: Option<riftpipe_core::sync::PathFilter>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1824,6 +1836,9 @@ async fn run_inner(
     peer.set_board(binding);
     if let Some(mode) = mode {
         peer.set_sync_mode(mode);
+    }
+    if let Some(filter) = path_filter {
+        peer.set_path_filter(filter);
     }
     let strict_sink = !peer.sync_mode().has_outbound();
     if strict_sink {

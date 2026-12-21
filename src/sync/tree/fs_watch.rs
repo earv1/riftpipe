@@ -5,7 +5,7 @@ use std::time::Duration;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use riftpipe_core::sync::{record_name, DurablePath};
+use riftpipe_core::sync::{record_name, DurablePath, PathFilter};
 
 use crate::net::{anyerr, Result};
 pub(super) fn escapes(path: &str) -> bool {
@@ -16,7 +16,8 @@ pub(super) fn escapes(path: &str) -> bool {
 /// — the per-machine site id — nested `tickets/.hidden`, editor droppings) and
 /// must never cross the wire, in EITHER direction.
 pub(super) fn hidden(rel: &str) -> bool {
-    rel.split('/').any(|c| c.starts_with('.'))
+    super::atomic::is_riftpipe_temp_path(Path::new(rel))
+        || rel.split('/').any(|c| c.starts_with('.'))
 }
 
 /// Never-synced dot-dir holding one durable record per path (`<record_name>.rec`):
@@ -65,18 +66,55 @@ pub(super) fn load_records(records: &Path) -> HashMap<String, DurablePath> {
     out
 }
 
-/// Whether `path` is a dot path below `root` (see [`hidden`]).
-pub(super) fn hidden_under(path: &Path, root: &Path) -> bool {
-    path.strip_prefix(root)
-        .is_ok_and(|rel| rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')))
-}
-
+#[cfg(test)]
 pub(super) fn rel_of(full: &Path, dir: &Path) -> Option<String> {
     let rel = full.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
     if rel.is_empty() || hidden(&rel) {
         None
     } else {
         Some(rel)
+    }
+}
+pub(super) fn rel_of_filtered(full: &Path, dir: &Path, filter: &PathFilter) -> Option<String> {
+    rel_of_entry(full, dir, filter, false)
+}
+
+pub(super) fn rel_of_entry(
+    full: &Path,
+    dir: &Path,
+    filter: &PathFilter,
+    is_dir: bool,
+) -> Option<String> {
+    let rel = full.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() || super::atomic::is_riftpipe_temp_path(Path::new(&rel)) {
+        return None;
+    }
+    let allowed = if is_dir {
+        filter.allows_dir(&rel)
+    } else {
+        filter.allows_file(&rel)
+    };
+    allowed.then_some(rel)
+}
+
+fn watch_event_allowed(path: &Path, root: &Path, filter: &PathFilter) -> bool {
+    if path == root {
+        return true;
+    }
+    let Ok(rel_path) = path.strip_prefix(root) else {
+        return false;
+    };
+    if super::atomic::is_riftpipe_temp_path(rel_path) {
+        return false;
+    }
+    let rel = rel_path.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() {
+        return false;
+    }
+    if path.is_dir() {
+        filter.allows_dir(&rel)
+    } else {
+        filter.allows_file(&rel)
     }
 }
 
@@ -118,6 +156,14 @@ pub(crate) fn is_change(kind: &notify::EventKind) -> bool {
 /// caller passes `poll = watcher.is_none()` to [`run`] so the session degrades
 /// to the fallback poll instead of aborting (folder mode does the same).
 pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathBuf>) {
+    watch_filtered(dir, PathFilter::allow_all())
+}
+
+/// Start a recursive watcher on `dir` filtered by `filter`.
+pub fn watch_filtered(
+    dir: &Path,
+    filter: PathFilter,
+) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathBuf>) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let root = dir.to_path_buf();
     let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -131,9 +177,8 @@ pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathB
                 if !is_change(&ev.kind) {
                     return;
                 }
-                // Dot paths never sync: riftpipe's own control and state files (`.riftpipe-*`,
-                // their `.tmp` siblings, `.riftpipe-sync/`) must not even wake the loop.
-                for p in ev.paths.into_iter().filter(|p| !hidden_under(p, &root)) {
+                // Filtered/internal/temp paths must not even wake the loop.
+                for p in ev.paths.into_iter().filter(|p| watch_event_allowed(p, &root, &filter)) {
                     let _ = tx.send(p);
                 }
             }
@@ -164,30 +209,48 @@ pub fn watch(dir: &Path) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathB
 pub fn watch_target(
     target: &crate::sync::layout::ContentTarget,
 ) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathBuf>) {
+    watch_target_filtered(target, PathFilter::allow_all())
+}
+
+/// Start a watcher scoped to `target` and filtered by `filter`.
+pub fn watch_target_filtered(
+    target: &crate::sync::layout::ContentTarget,
+    filter: PathFilter,
+) -> (Option<RecommendedWatcher>, UnboundedReceiver<PathBuf>) {
     match target {
-        crate::sync::layout::ContentTarget::Dir(dir) => watch(dir),
+        crate::sync::layout::ContentTarget::Dir(dir) => watch_filtered(dir, filter),
         crate::sync::layout::ContentTarget::File(file_path) => {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
             let parent = target.content_root().to_path_buf();
             let exact = file_path.clone();
+            let exact_allowed = exact
+                .strip_prefix(&parent)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .is_some_and(|rel| filter.allows_file(&rel));
             let mut watcher =
                 match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                     match res {
                         Ok(ev) => {
-                            if ev.need_rescan() {
+                            if ev.need_rescan() && exact_allowed {
                                 let _ = tx.send(exact.clone());
                             }
                             if !is_change(&ev.kind) {
                                 return;
                             }
                             for p in ev.paths {
-                                if p == exact {
+                                if exact_allowed
+                                    && p == exact
+                                    && !super::atomic::is_riftpipe_temp_path(&p)
+                                {
                                     let _ = tx.send(p);
                                 }
                             }
                         }
                         Err(_) => {
-                            let _ = tx.send(exact.clone());
+                            if exact_allowed {
+                                let _ = tx.send(exact.clone());
+                            }
                         }
                     }
                 }) {
@@ -209,15 +272,27 @@ pub fn watch_target(
 /// Collect regular files matching `target`:
 /// - `ContentTarget::Dir(dir)`: all non-hidden files recursively via [`scan_files`].
 /// - `ContentTarget::File(file)`: `vec![file]` if it exists as a regular file, else empty.
+#[allow(dead_code)]
 pub(super) fn scan_target(target: &crate::sync::layout::ContentTarget) -> Vec<PathBuf> {
+    scan_target_filtered(target, &PathFilter::allow_all())
+}
+
+/// Collect regular files matching `target` and allowed by `filter`.
+pub(super) fn scan_target_filtered(
+    target: &crate::sync::layout::ContentTarget,
+    filter: &PathFilter,
+) -> Vec<PathBuf> {
     match target {
         crate::sync::layout::ContentTarget::Dir(dir) => {
             let mut out = Vec::new();
-            scan_files(dir, &mut out);
+            scan_files_filtered(dir, filter, &mut out);
             out
         }
         crate::sync::layout::ContentTarget::File(file_path) => {
-            if std::fs::symlink_metadata(file_path).is_ok_and(|m| m.is_file()) {
+            let parent = target.content_root();
+            if std::fs::symlink_metadata(file_path).is_ok_and(|m| m.is_file())
+                && rel_of_filtered(file_path, parent, filter).is_some()
+            {
                 vec![file_path.clone()]
             } else {
                 Vec::new()
@@ -229,15 +304,41 @@ pub(super) fn scan_target(target: &crate::sync::layout::ContentTarget) -> Vec<Pa
 /// Collect every regular file under `dir`, skipping any dot-component (manual
 /// recursion — the tree is small and this avoids a walkdir dependency).
 pub(crate) fn scan_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    scan_files_filtered(dir, &PathFilter::allow_all(), out);
+}
+
+/// Collect every regular file under `dir` permitted by `filter`, pruning disallowed
+/// directories before descending into them.
+pub(crate) fn scan_files_filtered(dir: &Path, filter: &PathFilter, out: &mut Vec<PathBuf>) {
+    scan_files_filtered_under(dir, dir, filter, out);
+}
+
+/// Collect every regular file under `cur` (which is inside `root`) permitted by `filter`,
+/// computing filter matches relative to `root` and pruning disallowed subdirectories.
+pub(super) fn scan_files_filtered_under(
+    cur: &Path,
+    root: &Path,
+    filter: &PathFilter,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(cur) else { return };
     for e in entries.flatten() {
-        if e.file_name().to_string_lossy().starts_with('.') {
+        let name = e.file_name();
+        let name_lossy = name.to_string_lossy();
+        if super::atomic::is_riftpipe_temp_name(&name_lossy) {
             continue;
         }
         let p = e.path();
+        let Ok(rel_path) = p.strip_prefix(root) else { continue };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
         if p.is_dir() {
-            scan_files(&p, out);
-        } else if p.is_file() {
+            if filter.allows_dir(&rel) {
+                scan_files_filtered_under(&p, root, filter, out);
+            }
+        } else if p.is_file() && filter.allows_file(&rel) {
             out.push(p);
         }
     }

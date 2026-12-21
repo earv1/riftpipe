@@ -17,9 +17,11 @@
 //! caller owns the state ([`TreePeer`]) and the watcher channel; [`run`] is a
 //! single `tokio::select!` loop — no spawned tasks, no shared-state locks.
 
+pub(crate) mod atomic;
 mod auth;
 #[cfg(feature = "server")]
 mod bundle;
+pub mod filter;
 mod fs_watch;
 mod io;
 mod text_recovery;
@@ -36,7 +38,8 @@ use riftpipe_core::security::auth_session::{AuthConfig, AuthSession};
 use riftpipe_core::security::identity::DeviceId;
 use riftpipe_core::sync::recovery::RebirthCounter;
 use riftpipe_core::sync::{
-    HelloCmp, MeshMsg, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, SyncMsg, Syncer,
+    HelloCmp, MeshMsg, PathFilter, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, SyncMsg,
+    Syncer,
 };
 
 use crate::sync::recovery::TextRecovery;
@@ -45,10 +48,12 @@ use crate::sync::recovery::TextRecovery;
 use auth::RevokeStop;
 use fs_watch::safety_scan_interval;
 
+pub use atomic::{atomic_write, is_riftpipe_temp_name, is_riftpipe_temp_path, sweep_stale_temps, AtomicTempWriter};
 pub use auth::{AuthRestore, PendingRequest, StartupAccess, StartupGrant, REQUEST_INBOX_CAP};
 #[cfg(feature = "server")]
 pub use bundle::{BundleSnapshot, WAKE_DEPOSIT_CAP_PER_CALLER, WAKE_DEPOSIT_CAP_PER_SESSION};
-pub use fs_watch::{prepare_dir, watch, watch_target};
+pub use filter::load_path_filter;
+pub use fs_watch::{prepare_dir, watch, watch_filtered, watch_target, watch_target_filtered};
 pub(crate) use fs_watch::is_change;
 pub(crate) use fs_watch::{scan_files, DELETE_CHECK, SYNC_DIR};
 #[cfg(feature = "webrtc")]
@@ -191,6 +196,8 @@ pub struct TreePeer {
     /// Optional content/state layout separating `content_root` from `state_dir`.
     /// `None` preserves the legacy in-tree layout (`state_dir == dir`, `ContentTarget::Dir`).
     layout: Option<crate::sync::layout::StateLayout>,
+    /// Symmetric path ignore/include/exclude filter (defaults to [`PathFilter::allow_all`]).
+    path_filter: PathFilter,
 }
 
 /// Minimum age a file's mtime must have before [`TreePeer::local_changes_for_rel`]
@@ -312,6 +319,7 @@ impl TreePeer {
             confirm: SyncConfirmTracker::new(),
             wal_state: HashMap::new(),
             layout: None,
+            path_filter: PathFilter::allow_all(),
         }
     }
     /// Record or clear cached stat metadata for a path in `seen`.
@@ -416,9 +424,36 @@ impl TreePeer {
         self.layout.as_ref().map(|l| l.target())
     }
 
+    /// Configure a symmetric [`PathFilter`] applied to scanning, watching, local edits, and
+    /// inbound messages.
+    pub fn set_path_filter(&mut self, filter: PathFilter) {
+        self.syncer.set_path_filter(filter.clone());
+        self.path_filter = filter;
+    }
+
+    /// Current [`PathFilter`].
+    pub fn path_filter(&self) -> &PathFilter {
+        &self.path_filter
+    }
+
+    /// Whether relative wire path `rel` is allowed by both the configured [`ContentTarget`]
+    /// and the symmetric [`PathFilter`].
+    pub fn allows_path(&self, rel: &str) -> bool {
+        self.allows_target_rel(rel) && self.path_filter.allows_file(rel)
+    }
+
+    /// Convert `full` under `dir` into a normalized relative path, applying temp-file and
+    /// dotfile visibility rules from `self.path_filter`.
+    pub(super) fn rel_of(&self, full: &Path, dir: &Path) -> Option<String> {
+        fs_watch::rel_of_filtered(full, dir, &self.path_filter)
+    }
+
     /// Whether relative wire path `rel` is allowed by the configured [`ContentTarget`]
     /// (`true` when no layout is configured or for `ContentTarget::Dir`).
     pub(super) fn allows_target_rel(&self, rel: &str) -> bool {
+        if atomic::is_riftpipe_temp_path(Path::new(rel)) {
+            return false;
+        }
         self.layout.as_ref().is_none_or(|l| l.target().allows_rel(rel))
     }
 
