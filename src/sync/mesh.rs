@@ -76,6 +76,7 @@ pub use riftpipe_core::sync::{
     PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
 };
 pub use crate::sync::checkpoint::{read_checkpoint, write_checkpoint};
+pub use crate::sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
 use riftpipe_core::sync::{MeshMsg, PeerVersion, PROTOCOL_VERSION};
 
 use crate::net::mesh_address_lookup::MeshAddressLookup;
@@ -690,11 +691,16 @@ pub(crate) async fn note_addr(endpoint: &Endpoint, book: &mut PeerBook, id: Endp
     book.set_addr(*id.as_bytes(), rendezvous::encode_addrs(addrs.iter()))
 }
 
+enum EndpointOwner {
+    Owned(Router),
+    Shared(#[allow(dead_code)] MeshNode),
+}
+
 /// A joined gossip mesh for one shared tree: our endpoint (persisted or fresh identity),
-/// the spawned router, the split topic handles, and the frame cipher.
+/// the spawned or shared router, the split topic handles, and the frame cipher.
 pub struct MeshConn {
     endpoint: Endpoint,
-    _router: Router,
+    owner: EndpointOwner,
     _gossip: Gossip,
     sender: GossipSender,
     receiver: GossipReceiver,
@@ -833,7 +839,83 @@ impl MeshConn {
         let cipher = board.mesh_cipher();
         Ok(MeshConn {
             endpoint,
-            _router: router,
+            owner: EndpointOwner::Owned(router),
+            _gossip: gossip,
+            sender,
+            receiver,
+            my_id,
+            bootstrap: bootstrap_id,
+            cipher,
+            peers,
+            board,
+            binding: BoardBinding::from_secret(&board),
+            blackout: Arc::default(),
+            rendezvous,
+            lookup,
+            relay_only,
+            allowed_relays,
+        })
+    }
+
+    /// Attach a single board topic to an existing shared [`MeshNode`] without binding
+    /// a new endpoint or router. Dropping or shutting down the resulting [`MeshConn`]
+    /// unsubscribes this topic while leaving `node` running for sibling topics.
+    pub(crate) async fn attach_to_node(node: MeshNode, opts: TopicJoinOpts) -> Result<MeshConn> {
+        let TopicJoinOpts { board, bootstrap, peers, discovery } = opts;
+        let relay_only = node.relay_only();
+        let allowed_relays = node.allowed_relays().to_vec();
+        let lookup = node.lookup().clone();
+        let endpoint = node.endpoint().clone();
+        let gossip = node.gossip().clone();
+        let my_id = endpoint.id();
+
+        let mut boot = Vec::new();
+        if let Some(addr) = &bootstrap {
+            boot.push(addr.id);
+            if relay_only {
+                let clean = sanitize_peer_addr(addr, &allowed_relays);
+                if !clean.addrs.is_empty() {
+                    lookup.add_endpoint_addr(clean);
+                }
+            } else {
+                lookup.add_endpoint_addr(addr.clone());
+            }
+        }
+        let bootstrap_id = bootstrap.map(|a| a.id);
+
+        seed_lookup(&lookup, &peers, *my_id.as_bytes(), relay_only, &allowed_relays);
+        for id in peers.ids() {
+            if let Ok(pid) = EndpointId::from_bytes(id) {
+                if pid != my_id && !boot.contains(&pid) {
+                    boot.push(pid);
+                }
+            }
+        }
+
+        let topic = gossip
+            .subscribe(topic_of(&board), vec![])
+            .await
+            .map_err(anyerr)?;
+        let (sender, receiver) = topic.split();
+        let effective_discovery = discovery.as_ref().unwrap_or(node.discovery());
+        let rendezvous = if relay_only {
+            None
+        } else {
+            Rendezvous::spawn_for(
+                endpoint.clone(),
+                lookup.clone(),
+                sender.clone(),
+                board,
+                effective_discovery,
+            )
+        };
+        if !boot.is_empty() {
+            sender.join_peers(boot).await.map_err(anyerr)?;
+        }
+        let cipher = board.mesh_cipher();
+        Ok(MeshConn {
+            endpoint,
+            owner: EndpointOwner::Shared(node),
             _gossip: gossip,
             sender,
             receiver,
@@ -918,6 +1000,13 @@ pub struct RunOpts {
     /// session persists the peer book, flushes queued outbound messages up to `SHUTDOWN_FLUSH`,
     /// and returns `Ok(())`.
     pub shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Optional cooperative shutdown watch channel. When the value becomes `true` (or the
+    /// sender is dropped), the session exits cleanly just like [`Self::shutdown`].
+    pub shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Optional channel of newly approved [`riftpipe_core::security::identity::DeviceId`]s
+    /// (for example from [`crate::security::invite::InviteHost`]). Grants are applied and
+    /// broadcast immediately without waiting for the 1 s control-file poll tick.
+    pub grant_rx: Option<UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
     /// Optional reactive watch channel updated whenever Layer 1 sync confirmation changes
     /// (on direct `Hello` receipt from a neighbor or when local state advances).
     pub confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
@@ -1029,6 +1118,23 @@ impl RunOpts {
     /// Attach a programmatic shutdown signal.
     pub fn with_shutdown(mut self, shutdown: tokio::sync::oneshot::Receiver<()>) -> Self {
         self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Attach a cooperative watch-based shutdown signal (triggers when `*rx` becomes `true`
+    /// or the sender is dropped).
+    pub fn with_shutdown_watch(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown_watch = Some(shutdown);
+        self
+    }
+
+    /// Attach a live grant notification channel (e.g. from [`crate::security::invite::InviteHost`])
+    /// to apply and broadcast newly approved devices immediately.
+    pub fn with_grant_rx(
+        mut self,
+        rx: UnboundedReceiver<riftpipe_core::security::identity::DeviceId>,
+    ) -> Self {
+        self.grant_rx = Some(rx);
         self
     }
 
@@ -1189,12 +1295,13 @@ pub async fn join_and_run_with_opts(
     peer: &mut TreePeer,
     mut opts: RunOpts,
 ) -> Result<()> {
+    let state_dir = opts.state_dir.as_deref().unwrap_or(dir);
     let conn = match opts.shutdown.as_mut() {
         Some(stop) => tokio::select! {
-            r = join_mesh_conn(board, host_addr, discovery, dir) => r?,
+            r = join_mesh_conn(board, host_addr, discovery, state_dir) => r?,
             _ = stop => return Ok(()),
         },
-        None => join_mesh_conn(board, host_addr, discovery, dir).await?,
+        None => join_mesh_conn(board, host_addr, discovery, state_dir).await?,
     };
     run_with(conn, dir, peer, opts).await
 }
@@ -1468,6 +1575,30 @@ async fn recv_wal_evict(rx: &mut Option<&mut UnboundedReceiver<String>>) -> Opti
     }
 }
 
+async fn recv_grant(
+    rx: &mut Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
+) -> Option<riftpipe_core::security::identity::DeviceId> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_shutdown_watch(rx: Option<tokio::sync::watch::Receiver<bool>>) {
+    let Some(mut rx) = rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Drive an already-joined [`MeshConn`] (joiner OR host role) over `dir`.
 pub async fn run(
     conn: MeshConn,
@@ -1489,6 +1620,8 @@ pub async fn run(
         None,
         None,
         false,
+        None,
+        None,
         None,
         None,
         None,
@@ -1523,6 +1656,8 @@ pub async fn run_with(
         opts.wake_edit_secs,
         opts.wake_missing_secs,
         opts.state_dir,
+        opts.shutdown_watch,
+        opts.grant_rx.as_mut(),
     )
     .await
 }
@@ -1640,13 +1775,15 @@ async fn run_inner(
     wake_edit_secs: Option<u64>,
     wake_missing_secs: Option<u64>,
     state_dir_opt: Option<PathBuf>,
+    shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
+    mut grant_rx: Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
     // drop them here). Underscore-named bindings live to end of scope.
     let MeshConn {
         endpoint,
-        _router,
+        owner,
         _gossip,
         sender,
         mut receiver,
@@ -1844,14 +1981,21 @@ async fn run_inner(
                 tokio::select! {
                     _ = shutdown_signal() => {}
                     _ = rx => {}
+                    _ = wait_shutdown_watch(shutdown_watch) => {}
                 }
             }
-            None => shutdown_signal().await,
+            None => {
+                tokio::select! {
+                    _ = shutdown_signal() => {}
+                    _ = wait_shutdown_watch(shutdown_watch) => {}
+                }
+            }
         }
     };
     tokio::pin!(shutdown);
 
     let mut wal_evict_open = wal_evict_rx.is_some();
+    let mut grant_open = grant_rx.is_some();
 
     #[cfg(feature = "server")]
     enum WakeTaskResult {
@@ -1950,7 +2094,7 @@ async fn run_inner(
                 if !out.flush(SHUTDOWN_FLUSH).await {
                     eprintln!("[mesh] shutdown: queued messages not all sent within {SHUTDOWN_FLUSH:?}");
                 }
-                return Ok(());
+                break;
             }
             // Local edits → broadcast (the watcher feeds paths into `watch_rx`).
             ev = recv_watch(&mut watch_rx), if rx_open => {
@@ -2068,6 +2212,33 @@ async fn run_inner(
                 if let Some(r) = peer.read_request() {
                     out.swarm(&r);
                 }
+            }
+            // Immediate live grant notification (e.g. from InviteHost approval).
+            granted = recv_grant(&mut grant_rx), if grant_open => {
+                let Some(first) = granted else {
+                    grant_open = false;
+                    continue;
+                };
+                if peer.auth_recovery_blocked() {
+                    sync.set_blocked(peer.write_block());
+                    sync.save();
+                    continue;
+                }
+                let mut batch = vec![first];
+                if let Some(rx) = grant_rx.as_mut() {
+                    while let Ok(id) = rx.try_recv() {
+                        batch.push(id);
+                    }
+                }
+                for id in batch {
+                    for m in peer.grant_device(id, dir) {
+                        out.swarm(&m);
+                    }
+                }
+                peer.save_auth(dir);
+                sync_state(peer, state_dir, &mut last_state);
+                sync.set_blocked(peer.write_block());
+                sync.save();
             }
             // Live admin commands from `riftpipe revoke|grant|approve <dir> <id>` and
             // `riftpipe access <dir> <mode>`.
@@ -2378,7 +2549,7 @@ async fn run_inner(
                 let ev = match ev {
                     None | Some(Err(_)) => {
                         eprintln!("[mesh] gossip stream ended");
-                        return Ok(());
+                        break;
                     }
                     Some(Ok(ev)) => ev,
                 };
@@ -2635,6 +2806,18 @@ async fn run_inner(
             }
         }
     }
+
+    // Drop topic handles first so this topic unsubscribes from Gossip cleanly.
+    drop(_drain);
+    drop(rendezvous);
+    drop(receiver);
+    drop(sender);
+    drop(_gossip);
+    if let EndpointOwner::Owned(router) = owner {
+        let _ = router.shutdown().await;
+        endpoint.close().await;
+    }
+    Ok(())
 }
 
 /// What we send when a neighbor comes up, in send order (delegates to

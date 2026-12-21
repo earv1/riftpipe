@@ -47,10 +47,18 @@ pub use layout::{ContentTarget, StateLayout};
 pub mod manifest;
 #[cfg(feature = "mesh")]
 pub mod mesh;
+#[cfg(feature = "mesh")]
+pub mod mesh_node;
+#[cfg(feature = "mesh")]
+pub use mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
 pub mod mirror;
 pub mod pipe;
 #[cfg(feature = "tree")]
 pub(crate) mod recovery;
+#[cfg(feature = "mesh")]
+pub mod restricted_host;
+#[cfg(feature = "mesh")]
+pub use restricted_host::{RestrictedHost, RestrictedHostConfig};
 #[cfg(feature = "tree")]
 pub mod status;
 #[cfg(feature = "mesh")]

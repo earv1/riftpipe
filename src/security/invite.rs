@@ -37,6 +37,7 @@ use crate::net::rendezvous::{DiscoveryConfig, Rendezvous};
 use crate::net::transport::IrohNet;
 use crate::security::auth_store;
 use crate::sync::mesh::{decode_ticket, encode_ticket, load_or_create_device, raise_auth_mark, read_host, topic_of};
+use crate::sync::mesh_node::MeshNode;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -647,6 +648,59 @@ impl InviteHost {
         Self::start_inner(cfg, Some(board_ticket)).await
     }
 
+    /// Start serving invites on an existing shared [`MeshNode`] without binding a new
+    /// `iroh::Endpoint` or `Router`. Shutting down this [`InviteHost`] unsubscribes its
+    /// invite channels while leaving `node` running for sibling shares and invite hosts.
+    pub async fn start_on_node(
+        node: &MeshNode,
+        cfg: InviteHostConfig,
+        board_ticket: Option<String>,
+    ) -> Result<Self, String> {
+        let device_key = match cfg.device_key {
+            Some(k) => k,
+            None => load_or_create_device(&cfg.dir).map_err(|e| format!("load device key: {e}"))?,
+        };
+        let auth = load_auth_session(&cfg.dir, &cfg.board, &device_key)?;
+        let endpoint = node.endpoint().clone();
+        let gossip = node.gossip().clone();
+        let lookup = node.lookup().clone();
+        let endpoint_addr = node.addr().await;
+        let mut discovery = cfg.discovery;
+        if discovery.pkarr_relays.is_none() {
+            discovery.pkarr_relays = node.discovery().pkarr_relays.clone();
+        }
+
+        let board_id = board_id_of(&cfg.board.topic());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<HostCmd>();
+        let (pending_tx, pending_rx) = watch::channel::<Vec<PendingInviteRequest>>(Vec::new());
+
+        let task = tokio::spawn(run_host_loop(
+            HostLoopArgs {
+                dir: cfg.dir,
+                board: cfg.board,
+                board_id,
+                exts: cfg.exts,
+                discovery,
+                default_by_name: cfg.by_name,
+                device_key,
+                auth,
+                endpoint,
+                lookup,
+                gossip,
+                owner: InviteEndpointOwner::Shared(node.clone()),
+                ticket_override: board_ticket,
+                grant_notify: cfg.grant_notify,
+                relay_only: node.relay_only(),
+            },
+            cmd_rx,
+            pending_tx,
+        ));
+
+        let _ = cmd_tx.send(HostCmd::Wake);
+
+        Ok(Self { board_id, endpoint_addr, cmd_tx, pending_rx, task })
+    }
+
     async fn start_inner(
         cfg: InviteHostConfig,
         ticket_override: Option<String>,
@@ -693,9 +747,10 @@ impl InviteHost {
                 endpoint,
                 lookup,
                 gossip,
-                router,
+                owner: InviteEndpointOwner::Owned(router),
                 ticket_override,
                 grant_notify: cfg.grant_notify,
+                relay_only: false,
             },
             cmd_rx,
             pending_tx,
@@ -759,6 +814,11 @@ impl InviteHost {
     }
 }
 
+enum InviteEndpointOwner {
+    Owned(Router),
+    Shared(#[allow(dead_code)] MeshNode),
+}
+
 struct HostLoopArgs {
     dir: PathBuf,
     board: BoardSecret,
@@ -771,9 +831,10 @@ struct HostLoopArgs {
     endpoint: Endpoint,
     lookup: MeshAddressLookup,
     gossip: Gossip,
-    router: Router,
+    owner: InviteEndpointOwner,
     ticket_override: Option<String>,
     grant_notify: Option<mpsc::UnboundedSender<DeviceId>>,
+    relay_only: bool,
 }
 
 fn spawn_invites_watcher(state_dir: &Path) -> (Option<RecommendedWatcher>, mpsc::UnboundedReceiver<()>) {
@@ -857,8 +918,10 @@ async fn run_host_loop(
                     }
                     HostCmd::Shutdown(done) => {
                         channels.clear();
-                        let _ = args.router.shutdown().await;
-                        args.endpoint.close().await;
+                        if let InviteEndpointOwner::Owned(router) = args.owner {
+                            let _ = router.shutdown().await;
+                            args.endpoint.close().await;
+                        }
                         let _ = done.send(());
                         return;
                     }
@@ -927,8 +990,10 @@ async fn run_host_loop(
     }
 
     channels.clear();
-    let _ = args.router.shutdown().await;
-    args.endpoint.close().await;
+    if let InviteEndpointOwner::Owned(router) = args.owner {
+        let _ = router.shutdown().await;
+        args.endpoint.close().await;
+    }
 }
 
 fn publish_pending(machine: &InviteHostMachine, auth: &AuthSession, pending_tx: &watch::Sender<Vec<PendingInviteRequest>>) {
@@ -1018,14 +1083,18 @@ async fn apply_host_effects(
                 }
             };
             let (sender, receiver) = topic.split();
-            let rendezvous = Rendezvous::spawn_channel(
-                args.endpoint.clone(),
-                args.lookup.clone(),
-                sender.clone(),
-                secret,
-                &args.discovery,
-                true,
-            );
+            let rendezvous = if args.relay_only {
+                None
+            } else {
+                Rendezvous::spawn_channel(
+                    args.endpoint.clone(),
+                    args.lookup.clone(),
+                    sender.clone(),
+                    secret,
+                    &args.discovery,
+                    true,
+                )
+            };
             let cipher = Arc::new(MeshCipher::from_secret(&secret));
             let rx_task = spawn_host_channel_rx(id, receiver, cipher.clone(), ev_tx.clone());
             channels.insert(id, HostChannel { sender, cipher, _rendezvous: rendezvous, rx_task });
@@ -1762,6 +1831,75 @@ mod tests {
         );
         drop(joiner2);
         host.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn start_on_node_relay_only_skips_rendezvous_and_pkarr_discovery() {
+        use std::net::Ipv4Addr;
+        use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+        use crate::sync::mesh_node::{MeshNode, MeshNodeConfig};
+
+        let mut rcfg = ServerConfig::default();
+        rcfg.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let _relay = Server::spawn(rcfg).await.expect("spawn local iroh relay");
+        let relay_url: url::Url = format!("http://{}", _relay.http_addr().expect("http addr"))
+            .parse()
+            .expect("relay url");
+
+        // Bind a local TCP listener acting as a pkarr relay trap: any connection proves egress.
+        let pkarr_trap = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind pkarr trap");
+        let pkarr_url = format!("http://{}", pkarr_trap.local_addr().expect("trap addr"));
+        let discovery = DiscoveryConfig {
+            pkarr_relays: Some(vec![pkarr_url]),
+            ..Default::default()
+        };
+
+        let dir = temp_dir("relay-only-invite");
+        let founder = DeviceKey::generate();
+        let (board, auth) = restricted_board(&dir, &founder);
+        let _ = create_invite_on_disk(&dir, &board, &auth, &founder, INVITE_TTL_MS, None, None, None, now_ms())
+            .expect("create invite");
+
+        let node = MeshNode::bind(MeshNodeConfig {
+            discovery: discovery.clone(),
+            relay_only: true,
+            allowed_relays: vec![relay_url],
+            online_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .await
+        .expect("bind relay-only MeshNode");
+
+        let host = InviteHost::start_on_node(
+            &node,
+            InviteHostConfig {
+                dir: dir.clone(),
+                board,
+                exts: vec![],
+                discovery,
+                iroh_net: None,
+                endpoint_key: None,
+                device_key: Some(founder),
+                by_name: "host".into(),
+                grant_notify: None,
+            },
+            None,
+        )
+        .await
+        .expect("start InviteHost on relay-only MeshNode");
+
+        // Give the host loop ample time to read the invite record and join its channel.
+        let got_egress = tokio::time::timeout(Duration::from_millis(400), pkarr_trap.accept()).await;
+        assert!(
+            got_egress.is_err(),
+            "relay_only MeshNode must not spawn Rendezvous or contact pkarr relays"
+        );
+
+        host.shutdown().await;
+        node.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -54,6 +54,11 @@ struct Opts {
     /// `share` / `connect --accept` only: also print the ticket to stderr. Off by default: the
     /// ticket carries the board secret, and stderr ends up in logs (`<dir>.ticket` has it).
     print_ticket: bool,
+    /// Optional external state directory (`--state-dir <path>`), separating riftpipe's
+    /// machine-local state from the synced content directory/file.
+    state_dir: Option<String>,
+    /// Explicitly treat the target path as a single file (`--file`).
+    file: bool,
 }
 
 /// Parse `args[2..]` into positionals + flags. `--metrics`/`--manifest`/
@@ -77,6 +82,8 @@ fn parse(args: &[String]) -> Opts {
         pkarr_relays: Vec::new(),
         direct_dht: false,
         print_ticket: false,
+        state_dir: None,
+        file: false,
     };
     let mut i = 2;
     while i < args.len() {
@@ -88,6 +95,11 @@ fn parse(args: &[String]) -> Opts {
             "--new-board" => o.new_board = true,
             "--direct-dht" => o.direct_dht = true,
             "--print-ticket" => o.print_ticket = true,
+            "--file" => o.file = true,
+            "--state-dir" => {
+                o.state_dir = args.get(i + 1).cloned();
+                i += 1;
+            }
             "--grant" => {
                 if let Some(v) = args.get(i + 1).cloned() {
                     o.grant.push(v);
@@ -260,15 +272,21 @@ async fn main() {
         // mesh loop polls once a second (`riftpipe::sync::control`).
         "revoke" | "grant" => {
             let verb = args[1].clone();
-            match (args.get(2), args.get(3)) {
-                (Some(dir), Some(id)) if hex_to_32(id).is_some() => {
-                    let path = riftpipe::boards::list::resolve_dir(dir);
+            let (state_dir, pos) = split_state_dir_flag(&args[2..]);
+            let parsed = match (state_dir, pos.as_slice()) {
+                (Some(sd), [id]) if hex_to_32(id).is_some() => Some((sd, *id)),
+                (Some(sd), [_, id]) if hex_to_32(id).is_some() => Some((sd, *id)),
+                (None, [dir, id]) if hex_to_32(id).is_some() => Some((riftpipe::boards::list::resolve_dir(dir), *id)),
+                _ => None,
+            };
+            match parsed {
+                Some((path, id)) => {
                     match riftpipe::sync::control::append(&path, &verb, id) {
                         Ok(()) => println!("queued `{verb} {id}` for the running restricted peer on {}", path.display()),
                         Err(e) => eprintln!("[riftpipe] {verb} failed: {e}"),
                     }
                 }
-                _ => eprintln!("usage: riftpipe {verb} <dir|board> <device-id>   # applied by the running `connect … --restricted` admin peer on <dir>"),
+                None => eprintln!("usage: riftpipe {verb} [<dir|board>] <device-id> [--state-dir <path>]   # applied by the running `connect … --restricted` admin peer"),
             }
         }
         "resync" => {
@@ -350,12 +368,17 @@ async fn main() {
         // <dir>/.riftpipe-auth.json by the mesh loop (`riftpipe::sync::control`).
         "requests" | "members" => {
             let verb = args[1].as_str();
-            let Some(dir) = args.get(2) else {
-                eprintln!("usage: riftpipe requests|members <dir|board> [--json]");
-                std::process::exit(2);
+            let (state_dir, raw_pos) = split_state_dir_flag(&args[2..]);
+            let json = raw_pos.contains(&"--json");
+            let pos: Vec<&str> = raw_pos.into_iter().filter(|a| *a != "--json").collect();
+            let path = match (state_dir, pos.first()) {
+                (Some(sd), _) => sd,
+                (None, Some(dir)) => riftpipe::boards::list::resolve_dir(dir),
+                (None, None) => {
+                    eprintln!("usage: riftpipe requests|members <dir|board> [--state-dir <path>] [--json]");
+                    std::process::exit(2);
+                }
             };
-            let path = riftpipe::boards::list::resolve_dir(dir);
-            let json = args.iter().any(|a| a == "--json");
             let Some(state) = riftpipe::sync::control::read_state(&path) else {
                 eprintln!("[riftpipe] no auth state in {} — run `riftpipe connect … --restricted` on it first", path.display());
                 std::process::exit(1);
@@ -388,12 +411,20 @@ async fn main() {
         // The general-access dial of a running Admin peer: print it, or queue a change
         // through the same control file `grant`/`revoke` use.
         "access" => {
-            let Some(dir) = args.get(2) else {
-                eprintln!("usage: riftpipe access <dir|board> [restricted|viewer|editor]");
-                std::process::exit(2);
+            let (state_dir, pos) = split_state_dir_flag(&args[2..]);
+            let (path, mode_arg) = match (state_dir, pos.as_slice()) {
+                (Some(sd), []) => (sd, None),
+                (Some(sd), [m]) if riftpipe_core::security::epoch::AccessMode::parse(m).is_some() => (sd, Some(*m)),
+                (Some(sd), [_dir]) => (sd, None),
+                (Some(sd), [_dir, m]) => (sd, Some(*m)),
+                (None, [dir]) => (riftpipe::boards::list::resolve_dir(dir), None),
+                (None, [dir, m]) => (riftpipe::boards::list::resolve_dir(dir), Some(*m)),
+                _ => {
+                    eprintln!("usage: riftpipe access [<dir|board>] [restricted|viewer|editor] [--state-dir <path>]");
+                    std::process::exit(2);
+                }
             };
-            let path = riftpipe::boards::list::resolve_dir(dir);
-            match args.get(3) {
+            match mode_arg {
                 None => match riftpipe::sync::control::read_state(&path) {
                     Some(s) => {
                         if let Some(w) = riftpipe::sync::control::stale_warning(&path, &s) {
@@ -433,12 +464,30 @@ async fn main() {
         // Resolve a device id or safety code against the running peer's auth
         // state, then queue it through the same control file `grant`/`revoke` use.
         "approve" => {
-            if args.get(2).is_none() || args.len() <= 3 {
-                eprintln!("usage: riftpipe approve <dir|board> <device-id|safety-code>");
-                std::process::exit(2);
-            }
-            let path = riftpipe::boards::list::resolve_dir(&args[2]);
-            let target = args[3..].concat();
+            let (state_dir, pos) = split_state_dir_flag(&args[2..]);
+            let (path, target) = match (state_dir, pos.as_slice()) {
+                (Some(sd), [t, rest @ ..]) if !rest.is_empty() || riftpipe::sync::control::resolve_approve_target(None, t).is_ok() || hex_to_32(t).is_some() => {
+                    if rest.is_empty() {
+                        (sd, (*t).to_string())
+                    } else if hex_to_32(t).is_some() || t.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                        let mut combined = (*t).to_string();
+                        for r in rest {
+                            combined.push_str(r);
+                        }
+                        (sd, combined)
+                    } else {
+                        (sd, rest.concat())
+                    }
+                }
+                (Some(sd), [t]) => (sd, (*t).to_string()),
+                (None, [dir, rest @ ..]) if !rest.is_empty() => {
+                    (riftpipe::boards::list::resolve_dir(dir), rest.concat())
+                }
+                _ => {
+                    eprintln!("usage: riftpipe approve [<dir|board>] <device-id|safety-code> [--state-dir <path>]");
+                    std::process::exit(2);
+                }
+            };
             let state = riftpipe::sync::control::read_state(&path);
             if let Some(w) = state.as_ref().and_then(|s| riftpipe::sync::control::stale_warning(&path, s)) {
                 eprintln!("{w}");
@@ -486,6 +535,28 @@ async fn main() {
                     }
                 }
                 _ => eprintln!("usage: riftpipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]"),
+            }
+        }
+        "host" => {
+            let mut opts = parse(&args);
+            opts.accept = true;
+            let discovery = match discovery_config(&opts) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("[riftpipe] {e}");
+                    std::process::exit(2);
+                }
+            };
+            let res = match opts.pos.first() {
+                Some(path) => connect_accept(path, &opts, discovery, None, None).await,
+                None => {
+                    eprintln!("usage: riftpipe host <file|dir> [--state-dir <path>] [--file] [--new-board] [--restricted | --access <restricted|viewer|editor>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
+                    return;
+                }
+            };
+            if let Err(e) = res {
+                eprintln!("[riftpipe] host failed: {e}");
+                std::process::exit(1);
             }
         }
         "connect" => {
@@ -912,21 +983,29 @@ async fn connect_dial(
     if let Some(decoded) = riftpipe::sync::mesh::decode_ticket(target) {
         // Browser mesh path: join the board's sealed gossip swarm as a native
         // peer. The ticket's BoardSecret derives the topic + frame cipher.
-        let dir = riftpipe::sync::tree::prepare_dir(std::path::Path::new(dir))?;
-        let (watcher, rx) = riftpipe::sync::tree::watch(&dir);
+        let layout = resolve_cli_layout(dir, opts)?;
+        let content_root = layout.content_root().to_path_buf();
+        let state_dir = layout.state_dir().to_path_buf();
+        let (watcher, rx) = riftpipe::sync::tree::watch_target(layout.target());
         let mut peer = riftpipe::sync::tree::TreePeer::new();
-        peer.lock_mesh_tree(&dir)?;
+        if layout.is_external() || matches!(layout.target(), riftpipe::sync::layout::ContentTarget::File(_)) {
+            peer.set_layout(layout.clone());
+        }
+        peer.lock_mesh_tree(&content_root)?;
         let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&decoded.board);
-        apply_auth(&mut peer, &dir, opts, AuthRole::Joiner, binding)?;
+        apply_auth(&mut peer, &state_dir, opts, AuthRole::Joiner, binding)?;
         eprintln!(
             "[riftpipe] joining sealed board {} (host {}); syncing {}",
             riftpipe::sync::mesh::board_fingerprint(&decoded.board),
             decoded.addr.id,
-            dir.display()
+            content_root.display()
         );
         let mut run_opts = riftpipe::sync::mesh::RunOpts::new()
             .with_watch(rx)
             .with_poll(watcher.is_none());
+        if layout.is_external() {
+            run_opts = run_opts.with_state_dir(state_dir);
+        }
         if let Some(stop) = shutdown {
             run_opts = run_opts.with_shutdown(stop);
         }
@@ -941,7 +1020,7 @@ async fn connect_dial(
             decoded.board,
             decoded.addr,
             discovery,
-            &dir,
+            &content_root,
             &mut peer,
             run_opts,
         )
@@ -1128,29 +1207,34 @@ async fn connect_accept(
     use riftpipe::sync::{mesh, tree};
     use std::time::Duration;
 
-    let dir = tree::prepare_dir(std::path::Path::new(dir))?;
+    let layout = resolve_cli_layout(dir, opts)?;
+    let content_root = layout.content_root().to_path_buf();
+    let state_dir = layout.state_dir().to_path_buf();
     let mut peer = tree::TreePeer::new();
-    peer.lock_mesh_tree(&dir)?;
+    if layout.is_external() || matches!(layout.target(), riftpipe::sync::layout::ContentTarget::File(_)) {
+        peer.set_layout(layout.clone());
+    }
+    peer.lock_mesh_tree(&content_root)?;
     // Host role: load (or mint) a persisted identity + board secret, so a
     // restart resumes the SAME board (same topic, same EndpointId) instead of
     // a different one.
-    let resuming = mesh::host_resumes(&dir, opts.new_board);
-    let host = mesh::load_or_create_host(&dir, opts.new_board)?;
+    let resuming = mesh::host_resumes(&state_dir, opts.new_board);
+    let host = mesh::load_or_create_host(&state_dir, opts.new_board)?;
     let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&host.board);
-    apply_auth(&mut peer, &dir, opts, AuthRole::Host { resuming }, binding)?; // founder: genesis + any --grant ids
-    let (watcher, rx) = tree::watch(&dir);
+    apply_auth(&mut peer, &state_dir, opts, AuthRole::Host { resuming }, binding)?; // founder: genesis + any --grant ids
+    let (watcher, rx) = tree::watch_target(layout.target());
 
     // Go online (best-effort relay home) so the ticket dials cross-network.
     let Some(session) = (match shutdown.as_mut() {
         Some(stop) => tokio::select! {
-            r = mesh::open_host(&dir, host, discovery, Duration::from_secs(5)) => Some(r?),
+            r = mesh::open_host(&state_dir, host, discovery, Duration::from_secs(5)) => Some(r?),
             _ = stop => None,
         },
-        None => Some(mesh::open_host(&dir, host, discovery, Duration::from_secs(5)).await?),
+        None => Some(mesh::open_host(&state_dir, host, discovery, Duration::from_secs(5)).await?),
     }) else {
         return Ok(());
     };
-    let sidecar = write_ticket_sidecar(&dir, &session.ticket);
+    let sidecar = write_ticket_sidecar(&state_dir, &session.ticket);
     announce_ticket(
         &session.ticket,
         &sidecar,
@@ -1162,19 +1246,67 @@ async fn connect_accept(
         "[mesh] host id {} (board {}) — identity + board secret persist in {}/{} (restart = same board; --new-board mints a new link)",
         session.conn.endpoint().id(),
         mesh::board_fingerprint(&session.host.board),
-        dir.display(),
+        state_dir.display(),
         host_file_name
     );
-    eprintln!("hosting {} on the gossip mesh (sealed); waiting for peers...", dir.display());
+    eprintln!("hosting {} on the gossip mesh (sealed); waiting for peers...", dir);
 
     let mut run_opts = mesh::RunOpts::new().with_watch(rx).with_poll(watcher.is_none());
+    if layout.is_external() {
+        run_opts = run_opts.with_state_dir(state_dir);
+    }
     if let Some(stop) = shutdown {
         run_opts = run_opts.with_shutdown(stop);
     }
     if let Some(tx) = telemetry_tx {
         run_opts = run_opts.with_telemetry(tx);
     }
-    mesh::run_with(session.conn, &dir, &mut peer, run_opts).await
+    mesh::run_with(session.conn, &content_root, &mut peer, run_opts).await
+}
+
+/// Extract `--state-dir <path>` from a slice of CLI arguments, returning the optional state dir
+/// and all remaining arguments in order.
+fn split_state_dir_flag(args: &[String]) -> (Option<std::path::PathBuf>, Vec<&str>) {
+    let mut state_dir = None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--state-dir" {
+            if let Some(v) = args.get(i + 1) {
+                state_dir = Some(std::path::PathBuf::from(v));
+                i += 2;
+                continue;
+            }
+        }
+        rest.push(args[i].as_str());
+        i += 1;
+    }
+    (state_dir, rest)
+}
+
+/// Resolve a CLI `<file|dir>` + optional `--state-dir` / `--file` into a prepared [`StateLayout`].
+fn resolve_cli_layout(raw_path: &str, opts: &Opts) -> riftpipe::net::Result<riftpipe::sync::layout::StateLayout> {
+    use riftpipe::sync::layout::{ContentTarget, StateLayout};
+    let p = std::path::Path::new(raw_path);
+    let is_file = opts.file || p.is_file();
+    if is_file {
+        let target = ContentTarget::File(p.to_path_buf()).validate_and_prepare()?;
+        let state_dir = match opts.state_dir.as_deref() {
+            Some(sd) => std::path::PathBuf::from(sd),
+            None => StateLayout::default_state_dir(&StateLayout::derive_share_id(&target)).map_err(anyerr)?,
+        };
+        let layout = StateLayout::external(target, state_dir);
+        layout.ensure_state_dir().map_err(anyerr)?;
+        Ok(layout)
+    } else if let Some(sd) = opts.state_dir.as_deref() {
+        let target = ContentTarget::Dir(p.to_path_buf()).validate_and_prepare()?;
+        let layout = StateLayout::external(target, sd);
+        layout.ensure_state_dir().map_err(anyerr)?;
+        Ok(layout)
+    } else {
+        let canon = riftpipe::sync::tree::prepare_dir(p)?;
+        Ok(StateLayout::in_tree(canon))
+    }
 }
 
 /// The `<dir>.ticket` sidecar for scripts: owner-only, sealed when `dir` holds the
