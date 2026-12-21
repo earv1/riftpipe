@@ -30,7 +30,7 @@ use wasm_bindgen::JsValue;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum WakeTrigger {
     Edit,
-    Invite,
+    RequestAccess,
 }
 
 pub struct GossipTreeSync {
@@ -65,6 +65,8 @@ pub struct GossipTreeSync {
     pub(super) last_server_sync_ms: Rc<std::cell::Cell<Option<u64>>>,
     /// Channel to notify the receive loop of local edits or explicit wake triggers.
     pub(super) wake_trigger_tx: futures_channel::mpsc::UnboundedSender<WakeTrigger>,
+    /// Whether this browser hosts the board (controls `riftpipe:host-ticket` updates).
+    pub(super) is_host: bool,
     /// `window` "online"/"offline" listeners, removed when dropped.
     pub(super) _online: Option<WindowListener>,
     pub(super) _offline: Option<WindowListener>,
@@ -229,6 +231,7 @@ impl GossipTreeSync {
         match self.auth.borrow_mut().request_access(name) {
             Some(m) => {
                 self.out.swarm(&m);
+                let _ = self.wake_trigger_tx.unbounded_send(WakeTrigger::RequestAccess);
                 true
             }
             None => false,
@@ -589,22 +592,47 @@ fn decode_hex32_js(s: &str, label: &str) -> Result<[u8; 32], JsValue> {
     Ok(out)
 }
 
-/// Enroll the active board on an on-demand board server (`GET /info` -> trust update -> `POST /admin/boards` -> wake).
+/// Dispatch a `riftpipe:host-ticket` CustomEvent on `window` so apps replace their hosted link
+/// immediately when a board server hint is added or removed.
+fn dispatch_host_ticket(ticket: &str) {
+    if ticket.is_empty() {
+        return;
+    }
+    if let Some(w) = web_sys::window() {
+        let init = web_sys::CustomEventInit::new();
+        init.set_detail(&JsValue::from_str(ticket));
+        if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict("riftpipe:host-ticket", &init) {
+            let _ = w.dispatch_event(&ev);
+        }
+    }
+}
+
+fn is_session_active(session: &Weak<()>) -> bool {
+    GOSSIP.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|bs| session.ptr_eq(&Rc::downgrade(&bs.session)))
+    })
+}
+
+/// Enroll the active board on an on-demand board server (`GET /info` -> trust update -> `POST /admin/boards` -> seed wake).
 pub(crate) async fn active_add_server(wake_url: String, admin_token: String) -> Result<String, JsValue> {
     let captured = GOSSIP.with(|c| {
         c.borrow().as_ref().map(|bs| {
             (
+                Rc::downgrade(&bs.session),
                 bs.board_secret,
                 bs.topic,
                 bs.text.clone(),
                 bs.auth.clone(),
                 bs._node.clone(),
-                bs.wake_trigger_tx.clone(),
                 bs.server_hint.clone(),
+                bs.last_server_sync_ms.clone(),
+                bs.is_host,
             )
         })
     });
-    let Some((board_secret, _topic, text, auth, node, wake_tx, server_hint)) = captured else {
+    let Some((session, board_secret, _topic, text, auth, node, server_hint, last_server_sync_ms, is_host)) = captured else {
         return Err(JsValue::from_str("no active board session"));
     };
     let Some(board_secret) = board_secret else {
@@ -614,6 +642,9 @@ pub(crate) async fn active_add_server(wake_url: String, admin_token: String) -> 
     let info = crate::wake::fetch_server_info(&wake_url, allow_dev)
         .await
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    if !is_session_active(&session) {
+        return Err(JsValue::from_str("board session changed while fetching server info"));
+    }
     let device_id = decode_hex32_js(&info.device_id, "server device_id")?;
     let enc_pubkey = decode_hex32_js(&info.enc_pubkey, "server enc_pubkey")?;
     let endpoint_id = decode_hex32_js(&info.endpoint_id, "server endpoint_id")?;
@@ -624,24 +655,15 @@ pub(crate) async fn active_add_server(wake_url: String, admin_token: String) -> 
         device_id,
     };
     let locked = auth.borrow().locked();
-    if locked {
-        if !auth.borrow().is_admin() {
-            return Err(JsValue::from_str("only an admin can add a server to a claimed board"));
-        }
-        auth.borrow_mut().learn_enc_pub(
-            device_id,
-            enc_pubkey,
-        );
-        let ok = lane_trust(text.clone(), TrustAction::AddServer(spec.clone())).await?;
-        if !ok {
-            return Err(JsValue::from_str("failed to record server in board trust log"));
-        }
+    if locked && !auth.borrow().is_admin() {
+        return Err(JsValue::from_str("only an admin can add a server to a claimed board"));
     }
-    let (claimed, trust_entries, seed_device_id) = {
+    let (claimed, trust_entries, seed_device_id, device_key) = {
         let a = auth.borrow();
         let claimed = a.locked();
         let entries = if claimed { Some(a.trust_entries().to_vec()) } else { None };
-        (claimed, entries, Some(hex32(&a.my_id())))
+        let dk = riftpipe_core::security::identity::DeviceKey::from_seed(&a.identity().seed());
+        (claimed, entries, Some(hex32(&a.my_id())), dk)
     };
     let addr = node.addr();
     let ticket = crate::network::iroh_link::ticket_of_with_server(
@@ -651,23 +673,73 @@ pub(crate) async fn active_add_server(wake_url: String, admin_token: String) -> 
         allow_dev,
     );
     let req = crate::wake::EnrollBoardRequest {
-        ticket,
+        ticket: ticket.clone(),
         claimed,
         trust_entries,
         seed_device_id,
     };
+    // Enroll via POST /admin/boards BEFORE mutating TrustLog so a wrong ADMIN_TOKEN
+    // or network error never pollutes the board's trust log with an unreachable server.
     let enrolled = crate::wake::enroll_board_admin(&wake_url, &admin_token, &req, allow_dev)
         .await
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    if !locked {
+    if !is_session_active(&session) {
+        return Err(JsValue::from_str("board session changed while enrolling server"));
+    }
+    if auth.borrow().locked() {
+        auth.borrow_mut().learn_enc_pub(
+            device_id,
+            enc_pubkey,
+        );
+        let ok = lane_trust(text.clone(), TrustAction::AddServer(spec.clone())).await?;
+        if !ok {
+            return Err(JsValue::from_str("failed to record server in board trust log"));
+        }
+        if !is_session_active(&session) {
+            return Err(JsValue::from_str("board session changed while recording server"));
+        }
+    } else {
         *server_hint.borrow_mut() = Some(riftpipe_core::security::ticket::ServerHint {
             wake_url: spec.wake_url.clone(),
             head_base_url: spec.head_base_url.clone(),
             endpoint_id: spec.endpoint_id,
         });
     }
-    let _ = wake_tx.unbounded_send(WakeTrigger::Invite);
+    if is_host {
+        dispatch_host_ticket(&ticket);
+    }
     notify_auth_change();
+    // Perform the initial authoritative "device" seed wake immediately so both claimed and
+    // unclaimed boards satisfy the server's pre-seed gate (`meta.auth_caught_up = true`)
+    // and publish the initial public head object before `addServer` resolves.
+    let seed_active = crate::wake::ActiveServer {
+        wake_url: spec.wake_url.clone(),
+        head_base_url: spec.head_base_url.clone(),
+        endpoint_id: spec.endpoint_id,
+        device_id: Some(spec.device_id),
+        trusted: true,
+    };
+    let outcome = crate::wake::send_wake(
+        &seed_active,
+        &board_secret,
+        Some(&device_key),
+        &addr,
+        crate::wake::WakeReason::Edit,
+        allow_dev,
+    )
+    .await
+    .map_err(|e| JsValue::from_str(&format!("server enrolled, but initial sync wake failed: {e}")))?;
+    let saved = matches!(
+        outcome,
+        crate::wake::WakeOutcome::Settled { saved: true, .. }
+            | crate::wake::WakeOutcome::Timeout { saved: true, .. }
+            | crate::wake::WakeOutcome::NoPeer { saved: true }
+    );
+    if saved && is_session_active(&session) {
+        last_server_sync_ms.set(Some(js_sys::Date::now() as u64));
+        notify_auth_change();
+    }
+
     Ok(serde_json::json!({
         "wakeUrl": wake_url,
         "headBaseUrl": spec.head_base_url,
@@ -676,6 +748,8 @@ pub(crate) async fn active_add_server(wake_url: String, admin_token: String) -> 
         "topic": enrolled.topic,
         "headId": enrolled.head_id,
         "headUrl": enrolled.head_url,
+        "ticket": ticket,
+        "saved": saved,
     })
     .to_string())
 }
@@ -684,11 +758,21 @@ pub(crate) async fn active_add_server(wake_url: String, admin_token: String) -> 
 /// and optionally calls `DELETE /admin/boards/{topic}` when `admin_token` is provided.
 pub(crate) async fn active_remove_server(admin_token: Option<String>) -> Result<bool, JsValue> {
     let captured = GOSSIP.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map(|bs| (bs.topic, bs.text.clone(), bs.auth.clone(), bs.server_hint.clone()))
+        c.borrow().as_ref().map(|bs| {
+            (
+                Rc::downgrade(&bs.session),
+                bs.board_secret,
+                bs.topic,
+                bs.text.clone(),
+                bs.auth.clone(),
+                bs._node.clone(),
+                bs.server_hint.clone(),
+                bs.last_server_sync_ms.clone(),
+                bs.is_host,
+            )
+        })
     });
-    let Some((topic, text, auth, server_hint)) = captured else {
+    let Some((session, board_secret, topic, text, auth, node, server_hint, last_server_sync_ms, is_host)) = captured else {
         return Ok(false);
     };
     let locked = auth.borrow().locked();
@@ -696,37 +780,58 @@ pub(crate) async fn active_remove_server(admin_token: Option<String>) -> Result<
         let spec = { auth.borrow().trust().server().cloned() };
         let Some(spec) = spec else {
             *server_hint.borrow_mut() = None;
+            last_server_sync_ms.set(None);
             return Ok(false);
         };
         if !auth.borrow().is_admin() {
             return Err(JsValue::from_str("only an admin can remove a server from a claimed board"));
         }
-        let cleared = lane_trust(text.clone(), TrustAction::ClearServer).await?;
         let should_revoke = {
             let a = auth.borrow();
             a.trust().founder() != Some(spec.device_id) && a.trust().is_authorized(&spec.device_id)
         };
         if should_revoke {
-            let _ = lane_trust(text, TrustAction::Revoke(spec.device_id)).await?;
+            let _ = lane_trust(text.clone(), TrustAction::Revoke(spec.device_id)).await?;
+            if !is_session_active(&session) {
+                return Ok(false);
+            }
+        }
+        let cleared = lane_trust(text, TrustAction::ClearServer).await?;
+        if !is_session_active(&session) {
+            return Ok(false);
         }
         *server_hint.borrow_mut() = None;
+        last_server_sync_ms.set(None);
+        if is_host {
+            if let Some(secret) = board_secret {
+                let ticket = crate::network::iroh_link::ticket_of(&secret, &node.addr(), &[]);
+                dispatch_host_ticket(&ticket);
+            }
+        }
+        notify_auth_change();
         if let Some(tok) = admin_token.filter(|s| !s.trim().is_empty()) {
             crate::wake::unenroll_board_admin(&spec.wake_url, &tok, &topic, crate::wake::allow_dev_urls())
                 .await
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
         }
-        notify_auth_change();
         Ok(cleared)
     } else {
         let Some(hint) = server_hint.borrow_mut().take() else {
             return Ok(false);
         };
+        last_server_sync_ms.set(None);
+        if is_host {
+            if let Some(secret) = board_secret {
+                let ticket = crate::network::iroh_link::ticket_of(&secret, &node.addr(), &[]);
+                dispatch_host_ticket(&ticket);
+            }
+        }
+        notify_auth_change();
         if let Some(tok) = admin_token.filter(|s| !s.trim().is_empty()) {
             crate::wake::unenroll_board_admin(&hint.wake_url, &tok, &topic, crate::wake::allow_dev_urls())
                 .await
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
         }
-        notify_auth_change();
         Ok(true)
     }
 }

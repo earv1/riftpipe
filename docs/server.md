@@ -30,7 +30,7 @@ The container binds `0.0.0.0:$PORT` (default `8080`). TLS terminates at the plat
 | `OPTIONS /wake`, `POST /wake` | Device sig or link MAC (ingress rate-limited) | Held-open wake & sync session (body cap `4 KiB`). |
 
 - **Admin auth:** `ADMIN_TOKEN` (≥ 32 random bytes, env var, never synced to any board or logged) compared in constant time via BLAKE3 keyed hash. Enforce `MAX_BOARDS` (default `64`, configurable).
-- **CORS:** `GET /info` and `OPTIONS`/`POST /wake` emit `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type`. No cookies (`credentials: "omit"` on browsers). Admin endpoints emit no wildcard CORS.
+- **CORS:** `GET /info` and `OPTIONS`/`POST /wake` emit `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type`. No cookies (`credentials: "omit"` on browsers). Admin endpoints never emit wildcard CORS; when `ADMIN_CORS_ORIGINS` is configured (or loopback `http://` origins under `ALLOW_DEV_URLS=1`), `/admin/*` echoes the exact allowlisted `Origin` with `Vary: Origin` and `Access-Control-Allow-Headers: Authorization, Content-Type` so browser admin UIs (such as `riftboard`'s Share → Add server) can enroll and unenroll boards.
 - **Log hygiene:** never log tickets, `BoardSecret`, `ADMIN_TOKEN`, or `SERVER_STORAGE_KEY`; identify boards by 8-hex topic fingerprint only (`SECURITY.md`).
 
 ### `POST /wake` Request & Auth

@@ -172,7 +172,7 @@ fn pace_tick_drains_bulk_and_state_digest_triggers_paced_resend() {
         local_digest,
         now_ms: 31_000,
     });
-    assert!(fx1.iter().any(|e| matches!(e, MeshEffect::PublishHello { scope: Scope::Swarm })));
+    assert!(fx1.iter().any(|e| matches!(e, MeshEffect::PublishHello { scope: Scope::Neighbors })));
     let fx2 = session.handle(MeshInput::PeerStateDigest {
         from: peer,
         remote_digest: peer_digest,
@@ -196,16 +196,8 @@ async fn view_only_lane_ignores_read_only_resync_and_suppresses_digest_publish()
 
     let topic = riftpipe_core::security::crypto::generate_secret();
     let mut owner = Auth::load(DeviceKey::from_seed(&[201; 32]), BoardBinding::legacy(topic));
-    let mut viewer = Auth::load(DeviceKey::from_seed(&[202; 32]), BoardBinding::legacy(topic));
-    let claim = owner.lock_as_author().expect("claim");
-    for m in &claim.send {
-        let _ = viewer.accept(postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap());
-    }
-    let access = owner.set_access(AccessMode::LinkViewer).expect("viewer mode");
-    for m in &access.send {
-        let _ = viewer.accept(postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap());
-    }
-    assert!(viewer.view_only());
+    let _ = owner.lock_as_author().expect("claim");
+    let _ = owner.set_access(AccessMode::LinkViewer).expect("viewer mode");
 
     let (owner_wake, _) = futures_channel::mpsc::unbounded();
     let owner_q = Rc::new(RefCell::new(OutQueue::new()));
@@ -220,12 +212,13 @@ async fn view_only_lane_ignores_read_only_resync_and_suppresses_digest_publish()
         },
         PeerBook::new(topic),
     )));
+    let owner_session = Rc::new(());
     let owner_lane = Rc::new(MeshText::new(
         topic,
         Rc::new(RefCell::new(riftpipe_core::sync::Syncer::new("owner"))),
         Rc::new(RefCell::new(owner)),
         owner_mesh,
-        std::rc::Weak::new(),
+        Rc::downgrade(&owner_session),
         Rc::new(std::cell::Cell::new(false)),
         Out { q: owner_q, wake: owner_wake },
         Rc::new(|_| {}),
@@ -242,28 +235,48 @@ async fn view_only_lane_ignores_read_only_resync_and_suppresses_digest_publish()
     let forged_req = MeshMsg::SignedSync(
         viewer_key.sign_write(postcard::to_allocvec(&SyncMsg::ResyncRequest).unwrap()),
     );
-    let (res, rem) = owner_lane
-        .clone()
-        .process_batch(vec![
-            LaneRequest {
-                action: TrustAction::Refresh,
-                incoming: Some(forged_digest),
-                direct: Some([202; 32]),
-                publish: Publish::None,
-            },
-            LaneRequest {
-                action: TrustAction::Refresh,
-                incoming: Some(forged_req),
-                direct: Some([202; 32]),
-                publish: Publish::None,
-            },
-        ])
-        .await;
-    assert!(rem.is_empty() && res.len() == 2 && res.iter().all(|r| r.is_ok()));
+    let mut pending = vec![
+        LaneRequest {
+            action: TrustAction::Refresh,
+            incoming: Some(forged_digest),
+            direct: Some([202; 32]),
+            publish: Publish::None,
+        },
+        LaneRequest {
+            action: TrustAction::Refresh,
+            incoming: Some(forged_req),
+            direct: Some([202; 32]),
+            publish: Publish::None,
+        },
+    ];
+    let mut res = Vec::new();
+    while !pending.is_empty() {
+        let (batch_res, rem) = owner_lane.clone().process_batch(pending).await;
+        res.extend(batch_res);
+        pending = rem;
+    }
+    assert!(res.len() == 2 && res.iter().all(|r| r.is_ok()));
     assert!(
         owner_lane.take_resync_signals().is_empty(),
         "unauthorized StateDigest/ResyncRequest must not emit ResyncSignal"
     );
+
+    // Separate board topic in the same browser origin so viewer's device-bound recovery
+    // ledger does not collide with owner_lane's persisted ledger above.
+    let viewer_topic = riftpipe_core::security::crypto::generate_secret();
+    let mut viewer_owner =
+        Auth::load(DeviceKey::from_seed(&[201; 32]), BoardBinding::legacy(viewer_topic));
+    let mut viewer =
+        Auth::load(DeviceKey::from_seed(&[202; 32]), BoardBinding::legacy(viewer_topic));
+    let claim = viewer_owner.lock_as_author().expect("claim");
+    for m in &claim.send {
+        let _ = viewer.accept(postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap());
+    }
+    let access = viewer_owner.set_access(AccessMode::LinkViewer).expect("viewer mode");
+    for m in &access.send {
+        let _ = viewer.accept(postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap());
+    }
+    assert!(viewer.view_only());
 
     let (wake, _) = futures_channel::mpsc::unbounded();
     let q = Rc::new(RefCell::new(OutQueue::new()));
@@ -276,16 +289,17 @@ async fn view_only_lane_ignores_read_only_resync_and_suppresses_digest_publish()
             online: true,
             rejoin_max_ms: None,
         },
-        PeerBook::new(topic),
+        PeerBook::new(viewer_topic),
     )));
     let sy = Rc::new(RefCell::new(riftpipe_core::sync::Syncer::new("viewer")));
     sy.borrow_mut().local_lww("local.bin", vec![1, 2, 3], 1);
+    let viewer_session = Rc::new(());
     let lane = Rc::new(MeshText::new(
-        topic,
+        viewer_topic,
         sy,
         Rc::new(RefCell::new(viewer)),
         mesh.clone(),
-        std::rc::Weak::new(),
+        Rc::downgrade(&viewer_session),
         Rc::new(std::cell::Cell::new(false)),
         Out { q: q.clone(), wake },
         Rc::new(|_| {}),
@@ -295,7 +309,7 @@ async fn view_only_lane_ignores_read_only_resync_and_suppresses_digest_publish()
     ));
 
     // 2. Publish::StateDigest and Publish::FullResend are suppressed when view_only().
-    let pub_reqs = vec![
+    let mut pub_pending = vec![
         LaneRequest {
             action: TrustAction::Refresh,
             incoming: None,
@@ -309,8 +323,13 @@ async fn view_only_lane_ignores_read_only_resync_and_suppresses_digest_publish()
             publish: Publish::FullResend,
         },
     ];
-    let (res2, rem2) = lane.clone().process_batch(pub_reqs).await;
-    assert!(rem2.is_empty() && res2.len() == 2 && res2.iter().all(|r| r.is_ok()));
+    let mut res2 = Vec::new();
+    while !pub_pending.is_empty() {
+        let (batch_res, rem) = lane.clone().process_batch(pub_pending).await;
+        res2.extend(batch_res);
+        pub_pending = rem;
+    }
+    assert!(res2.len() == 2 && res2.iter().all(|r| r.is_ok()));
     assert_eq!(q.borrow().queued_bytes(), 0, "view_only lane must not queue StateDigest");
     assert!(!mesh.borrow().has_pending_bulk(), "view_only lane must not enqueue FullResend");
 

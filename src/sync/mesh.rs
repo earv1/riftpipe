@@ -2187,12 +2187,16 @@ async fn run_inner(
                                     &peer.syncer().head_state_input(),
                                     peer.is_pending_member(),
                                 );
-                                let device_key = if active.trusted {
-                                    peer.device_key()
-                                        .map(|k| riftpipe_core::security::identity::DeviceKey::from_seed(&k.seed()))
-                                } else {
-                                    None
-                                };
+                                let device_key = peer
+                                    .device_key()
+                                    .filter(|k| {
+                                        riftpipe_core::network::wake::should_use_device_wake_auth(
+                                            &active,
+                                            peer.trust_log(),
+                                            &k.id(),
+                                        )
+                                    })
+                                    .map(|k| riftpipe_core::security::identity::DeviceKey::from_seed(&k.seed()));
                                 let client = wake_http.clone();
                                 let ep = endpoint.clone();
                                 let (tx, rx) = tokio::sync::oneshot::channel();

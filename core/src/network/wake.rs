@@ -485,6 +485,20 @@ impl WakeStreamLine {
     }
 }
 
+/// Whether this peer may authenticate `POST /wake` with `"device"` auth instead of `"link"` MAC.
+///
+/// Requires both a `TrustLog`-verified server (`active.trusted`) and this device being an
+/// authorized member in `trust`. Pending joiners and link-only viewers on a claimed board have
+/// `active.trusted == true` once `TrustLog` syncs, but are not authorized members: sending
+/// `"device"` auth would fail with `401 Unauthorized` on the server's post-seed check.
+pub fn should_use_device_wake_auth(
+    active: &ActiveServer,
+    trust: &TrustLog,
+    device_id: &DeviceId,
+) -> bool {
+    active.trusted && trust.is_authorized(device_id)
+}
+
 /// Build and authenticate a `POST /wake` request body.
 ///
 /// Signs with `"device"` **only** when `server.trusted && device_key.is_some()`, else uses a
@@ -787,6 +801,39 @@ mod tests {
 
         let req_no_key = build_wake_request(&trusted, &board, None, b"addr", WakeReason::Catchup, 1000, [3; 16]);
         assert!(matches!(req_no_key.auth, WakeAuthJson::Link { .. }));
+    }
+
+    #[test]
+    fn should_use_device_wake_auth_requires_trusted_server_and_authorized_member() {
+        let founder = DeviceKey::from_seed(&[31; 32]);
+        let member = DeviceKey::from_seed(&[32; 32]);
+        let pending = DeviceKey::from_seed(&[33; 32]);
+        let board = BoardSecret::CreatorBound { nonce: [0x55; 32], creator: founder.id() };
+        let topic = board.topic();
+        let mut trust = TrustLog::new();
+        trust.set_board(crate::security::identity::BoardBinding::from_secret(&board));
+        assert!(trust.apply(founder.bound_genesis(&topic, None)));
+        assert!(trust.apply(founder.grant(member.id(), crate::security::identity::Role::Member, [7; 16])));
+
+        let trusted = ActiveServer {
+            wake_url: "https://srv.example.com/wake".into(),
+            head_base_url: None,
+            endpoint_id: [0x77; 32],
+            device_id: Some([0x88; 32]),
+            trusted: true,
+        };
+        let untrusted = ActiveServer { trusted: false, device_id: None, ..trusted.clone() };
+
+        assert!(should_use_device_wake_auth(&trusted, &trust, &founder.id()));
+        assert!(should_use_device_wake_auth(&trusted, &trust, &member.id()));
+        assert!(
+            !should_use_device_wake_auth(&trusted, &trust, &pending.id()),
+            "pending joiner must fall back to link auth even after syncing TrustEntry::Server"
+        );
+        assert!(
+            !should_use_device_wake_auth(&untrusted, &trust, &founder.id()),
+            "untrusted hint must never use device auth"
+        );
     }
 
     #[test]
