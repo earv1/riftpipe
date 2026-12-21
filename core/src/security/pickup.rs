@@ -272,7 +272,8 @@ pub struct PickupEnvelopeV1 {
 /// Validate that a relative file path inside a pickup envelope is safe to materialize.
 ///
 /// Rejects empty paths, leading/trailing/repeated slashes, `.` and `..` segments, NUL bytes,
-/// backslashes, any `.riftpipe*` segment, and `invites` / `invites/...`.
+/// backslashes, Windows drive-letter prefixes, case-insensitive `.riftpipe*` and `.riftpipe-tmp`
+/// segments, and `invites` / `invites/...`.
 pub fn is_safe_pickup_path(path: &str) -> bool {
     if path.is_empty()
         || path.starts_with('/')
@@ -286,11 +287,22 @@ pub fn is_safe_pickup_path(path: &str) -> bool {
     let Some(first) = segments.next() else {
         return false;
     };
-    if first == "invites" {
+    let fb = first.as_bytes();
+    if fb.len() >= 2 && fb[0].is_ascii_alphabetic() && fb[1] == b':' {
+        return false;
+    }
+    if first.eq_ignore_ascii_case("invites") {
         return false;
     }
     for seg in core::iter::once(first).chain(segments) {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with(".riftpipe") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        let lower = seg.to_ascii_lowercase();
+        if lower.starts_with(".riftpipe")
+            || (lower.starts_with('.')
+                && (lower.contains(".riftpipe-tmp.") || lower.ends_with(".riftpipe-tmp")))
+        {
             return false;
         }
     }
@@ -956,9 +968,19 @@ mod tests {
             "a\0b",
             ".riftpipe",
             ".riftpipe-host",
+            ".RIFTPIPE-host",
             "sub/.riftpipe-state",
+            "sub/.RiftPipe-state",
+            ".foo.riftpipe-tmp",
+            ".foo.riftpipe-tmp.123",
+            "sub/.Bar.RIFTPIPE-TMP.456",
             "invites",
             "invites/abc.rec",
+            "INVITES",
+            "INVITES/a.rec",
+            "C:evil.txt",
+            "C:/evil.txt",
+            "d:file",
             "a//b",
             "a/",
         ] {
@@ -1007,6 +1029,141 @@ mod tests {
             sign_pickup_envelope(nested_name_env, &host, &keys, &inv),
             Err(PickupError::InvalidPath(_))
         ));
+
+        // Same path appearing in both env.files and env.blobs rejected.
+        let (manifest, _) = sample_manifest_and_chunks();
+        let mut overlap_env = base_dir_envelope(&inv);
+        overlap_env.files = vec![("dup.bin".into(), b"small".to_vec())];
+        overlap_env.blobs = vec![PickupBlobEntry {
+            path: "dup.bin".into(),
+            blinded_blob_id: keys.blinded_blob_id(&manifest.file_hash),
+            manifest: manifest.clone(),
+        }];
+        assert!(matches!(
+            sign_pickup_envelope(overlap_env, &host, &keys, &inv),
+            Err(PickupError::InvalidPath(_))
+        ));
+
+        // PickupTargetKind::File with 0 entries rejected.
+        let mut empty_file_env = base_dir_envelope(&inv);
+        empty_file_env.target_kind = PickupTargetKind::File { name: "only.txt".into() };
+        empty_file_env.files.clear();
+        empty_file_env.blobs.clear();
+        assert!(matches!(
+            sign_pickup_envelope(empty_file_env, &host, &keys, &inv),
+            Err(PickupError::InvalidPath(_))
+        ));
+
+        // PickupTargetKind::File with 1 file + 1 blob rejected.
+        let mut file_and_blob_env = base_dir_envelope(&inv);
+        file_and_blob_env.target_kind = PickupTargetKind::File { name: "only.txt".into() };
+        file_and_blob_env.files = vec![("only.txt".into(), b"x".to_vec())];
+        file_and_blob_env.blobs = vec![PickupBlobEntry {
+            path: "extra.bin".into(),
+            blinded_blob_id: keys.blinded_blob_id(&manifest.file_hash),
+            manifest: manifest.clone(),
+        }];
+        assert!(matches!(
+            sign_pickup_envelope(file_and_blob_env, &host, &keys, &inv),
+            Err(PickupError::InvalidPath(_))
+        ));
+
+        // PickupTargetKind::File with mismatched blobs[0].path rejected.
+        let mut mismatched_blob_env = base_dir_envelope(&inv);
+        mismatched_blob_env.target_kind = PickupTargetKind::File { name: "expected.bin".into() };
+        mismatched_blob_env.files.clear();
+        mismatched_blob_env.blobs = vec![PickupBlobEntry {
+            path: "other.bin".into(),
+            blinded_blob_id: keys.blinded_blob_id(&manifest.file_hash),
+            manifest,
+        }];
+        assert!(matches!(
+            sign_pickup_envelope(mismatched_blob_env, &host, &keys, &inv),
+            Err(PickupError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_blob_entry_tampering_and_envelope_header_mismatches() {
+        let inv = sample_invite();
+        let keys = PickupKeys::derive(&inv);
+        let host = sample_host_key();
+        let now_ms = inv.expires_ms - 1_000;
+        let (manifest, _) = sample_manifest_and_chunks();
+
+        // Blinded blob ID mismatch -> BlobManifestMismatch.
+        let mut bad_blinded_env = base_dir_envelope(&inv);
+        let mut wrong_blinded = keys.blinded_blob_id(&manifest.file_hash);
+        wrong_blinded[0] ^= 0x01;
+        bad_blinded_env.blobs.push(PickupBlobEntry {
+            path: "assets/video.bin".into(),
+            blinded_blob_id: wrong_blinded,
+            manifest: manifest.clone(),
+        });
+        assert!(matches!(
+            sign_pickup_envelope(bad_blinded_env.clone(), &host, &keys, &inv),
+            Err(PickupError::BlobManifestMismatch(_))
+        ));
+        assert!(matches!(
+            verify_pickup_envelope(&bad_blinded_env, &keys, &inv, now_ms),
+            Err(PickupError::BlobManifestMismatch(_))
+        ));
+
+        // Invalid BlobManifest (empty blob) -> BlobManifestMismatch.
+        let mut bad_manifest = manifest;
+        bad_manifest.total_len = 0;
+        bad_manifest.chunk_hashes.clear();
+        let mut invalid_manifest_env = base_dir_envelope(&inv);
+        invalid_manifest_env.blobs.push(PickupBlobEntry {
+            path: "assets/empty.bin".into(),
+            blinded_blob_id: keys.blinded_blob_id(&bad_manifest.file_hash),
+            manifest: bad_manifest,
+        });
+        assert!(matches!(
+            sign_pickup_envelope(invalid_manifest_env.clone(), &host, &keys, &inv),
+            Err(PickupError::BlobManifestMismatch(_))
+        ));
+        assert!(matches!(
+            verify_pickup_envelope(&invalid_manifest_env, &keys, &inv, now_ms),
+            Err(PickupError::BlobManifestMismatch(_))
+        ));
+
+        // UnsupportedVersion -> UnsupportedVersion(2).
+        let mut bad_ver = sign_pickup_envelope(base_dir_envelope(&inv), &host, &keys, &inv).unwrap();
+        bad_ver.version = PICKUP_ENVELOPE_VERSION + 1;
+        assert_eq!(
+            verify_pickup_envelope(&bad_ver, &keys, &inv, now_ms),
+            Err(PickupError::UnsupportedVersion(PICKUP_ENVELOPE_VERSION + 1))
+        );
+        let sealed_bad_ver = seal_pickup_envelope(&bad_ver, &inv, &keys, &sample_nonce(30)).unwrap();
+        assert_eq!(
+            open_pickup_envelope(&sealed_bad_ver, &inv, &keys, now_ms),
+            Err(PickupError::UnsupportedVersion(PICKUP_ENVELOPE_VERSION + 1))
+        );
+
+        // BoardMismatch on sign and verify.
+        let mut bad_board = base_dir_envelope(&inv);
+        bad_board.board_id[0] ^= 0xFF;
+        assert_eq!(
+            sign_pickup_envelope(bad_board.clone(), &host, &keys, &inv),
+            Err(PickupError::BoardMismatch)
+        );
+        assert_eq!(
+            verify_pickup_envelope(&bad_board, &keys, &inv, now_ms),
+            Err(PickupError::BoardMismatch)
+        );
+
+        // ExpiryMismatch on sign and verify.
+        let mut bad_exp = base_dir_envelope(&inv);
+        bad_exp.expires_at_ms += 1;
+        assert_eq!(
+            sign_pickup_envelope(bad_exp.clone(), &host, &keys, &inv),
+            Err(PickupError::ExpiryMismatch)
+        );
+        assert_eq!(
+            verify_pickup_envelope(&bad_exp, &keys, &inv, now_ms),
+            Err(PickupError::ExpiryMismatch)
+        );
     }
 
     #[test]
@@ -1070,6 +1227,9 @@ mod tests {
             "https://169.254.169.254",
             "https://127.0.0.1",
             "http://127.0.0.1:8080",
+            "https://user@sync.example.com",
+            "https://sync.example.com/?q=1",
+            "https://sync.example.com/#foo",
         ] {
             assert!(matches!(
                 format_offline_invite_url(bad, &inv, false),
@@ -1081,6 +1241,17 @@ mod tests {
                 Err(PickupError::InvalidServerUrl(_))
             ));
         }
+
+        // Double `#` fails closed in extract_invite_server_url (both allow_dev modes).
+        let double_hash = format!("https://sync.example.com/#foo#{}", inv.encode());
+        assert!(matches!(
+            extract_invite_server_url(&double_hash, false),
+            Err(PickupError::InvalidServerUrl(_))
+        ));
+        assert!(matches!(
+            extract_invite_server_url(&double_hash, true),
+            Err(PickupError::InvalidServerUrl(_))
+        ));
 
         // Plaintext non-loopback HTTP is rejected even when allow_dev = true.
         assert!(matches!(
