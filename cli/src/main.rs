@@ -5,6 +5,7 @@
 
 mod boards;
 mod invite;
+mod share;
 mod telemetry;
 
 
@@ -546,6 +547,10 @@ async fn main() {
                 }
             }
         }
+        "share" => std::process::exit(share::cmd_share(&args[2..]).await),
+        "join" => std::process::exit(share::cmd_join(&args[2..]).await),
+        "shares" => std::process::exit(share::cmd_shares(&args[2..]).await),
+        "peers" => std::process::exit(share::cmd_peers(&args[2..]).await),
         "pipe" => std::process::exit(cmd_pipe(&args[2..]).await),
         "host" => {
             let mut opts = parse(&args);
@@ -688,6 +693,13 @@ async fn main() {
             eprintln!("riftpipe — collaborative pipe");
             eprintln!("usage:");
             eprintln!("  riftpipe text                # eg-walker convergence demo (offline)");
+            eprintln!("  riftpipe share <file|dir> [--mode rw|ro|drop] [--ttl 72h] [--uses 1] [--auto-approve] [--format text|md|json] [--name <label>] [--service]");
+            eprintln!("                                      # share a file or folder via an expiring invite link (inv1.…); prints invite to stdout");
+            eprintln!("  riftpipe join <inv1...> [dest] [--once] [--timeout 120s] [--file] [--name <label>] [--service]");
+            eprintln!("                                      # join a shared file or folder from an invite link (continuous or --once)");
+            eprintln!("  riftpipe shares <list|status|stop>  # inspect or stop registered shares on this device");
+            eprintln!("  riftpipe peers <list|revoke>        # inspect or revoke authorized peers on a share");
+            eprintln!("  riftpipe invite <add|list|revoke|create|serve|join>  # manage expiring invite links (inv1.…)");
             eprintln!("  riftpipe pipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>] [--print-ticket]");
             eprintln!("                                      # writes the ticket to <file|dir>.ticket; --print-ticket also prints it (it holds the secret: keep it out of logs)");
             eprintln!("  riftpipe pipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
@@ -735,7 +747,7 @@ async fn main() {
             eprintln!("  riftpipe webrtc-echo <connection-id> [--signal ws://…] [--send <msg>]  # cross-stack bridge probe");
             eprintln!("  riftpipe query <dir> <table> [--where f=v]... [--sort f] [--desc] [--limit n]   # rows (<table>/<id>/row.toml) as JSON lines");
             eprintln!("  riftpipe boards <list|host|join|remove|link|run|status|reset-auth-mark|delegate-claim|claim>   # manage this device's board list and sync");
-            eprintln!("  riftpipe invite <create|list|revoke|serve|join>   # create, list, revoke, serve, or join expiring invite links (inv1.…)");
+            eprintln!("  riftpipe invite <add|create|list|revoke|serve|join>   # create, list, revoke, serve, or join expiring invite links (inv1.…)");
             eprintln!("  riftpipe telemetry collector <init|run|status>  # initialize, run, or inspect a Restricted telemetry collector");
             eprintln!("  riftpipe server [--always-on]       # run the on-demand (or --always-on) board server");
             eprintln!("\nedit the file in your $EDITOR; changes converge across peers.");

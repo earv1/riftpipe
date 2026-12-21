@@ -13,6 +13,12 @@ use riftpipe::security::invite::{
     InviteJoiner,
 };
 use riftpipe::sync::mesh::{load_or_create_device, read_host, HostFile};
+use riftpipe::sync::share_control;
+use riftpipe::sync::share_format::{self, OutputFormat};
+use riftpipe::sync::share_registry;
+use riftpipe::sync::share_session::{
+    self, DEFAULT_INVITE_MAX_USES, DEFAULT_INVITE_TTL_MS,
+};
 use riftpipe_core::security::identity::{DeviceId, DeviceKey};
 use riftpipe_core::security::invite::{ApprovalPolicy, InviteId, InviteOutcome, INVITE_TTL_MS};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -20,7 +26,8 @@ use url::Url;
 
 pub async fn run(args: &[String]) -> i32 {
     match args.get(2).map(String::as_str) {
-        Some("create" | "add") => cmd_create(&args[3..]),
+        Some("create") => cmd_create(&args[3..]),
+        Some("add") => cmd_add(&args[3..]),
         Some("list") => cmd_list(&args[3..]),
         Some("revoke") => cmd_revoke(&args[3..]),
         Some("serve") => cmd_serve(&args[3..]).await,
@@ -39,9 +46,10 @@ pub async fn run(args: &[String]) -> i32 {
 
 fn print_usage() {
     eprintln!("usage:");
-    eprintln!("  riftpipe invite create|add [<dir>] [--state-dir <path>] [--ttl <dur>] [--max-uses <N|unlimited>] [--auto-approve] [--target <name>] [--title <text>] [--by <name>]");
-    eprintln!("  riftpipe invite list [<dir>] [--state-dir <path>] [--json]");
-    eprintln!("  riftpipe invite revoke [<dir>] <invite-id> [--state-dir <path>]");
+    eprintln!("  riftpipe invite add [id] [--state-dir <path>] [--ttl <dur>] [--uses <N>] [--auto-approve] [--format <text|md|json>]");
+    eprintln!("  riftpipe invite create [<dir>] [--state-dir <path>] [--ttl <dur>] [--max-uses <N|unlimited>] [--auto-approve] [--target <name>] [--title <text>] [--by <name>]");
+    eprintln!("  riftpipe invite list [<id|dir>] [--state-dir <path>] [--json]");
+    eprintln!("  riftpipe invite revoke <invite-id> [<id>] [--state-dir <path>]  (or: revoke <dir> <invite-id>)");
     eprintln!("  riftpipe invite serve [<dir>] [--state-dir <path>] [--by <name>] [--approve <device-hex>]... [--deny <device-hex>]... [--relay <url>] [--pkarr-relay <url>]...");
     eprintln!("  riftpipe invite join <inv1-link> [--dir <dir>] [--name <text>] [--relay <url>] [--pkarr-relay <url>]...");
     eprintln!();
@@ -282,8 +290,129 @@ fn cmd_create(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_add(args: &[String]) -> i32 {
+    let mut id: Option<String> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut ttl_ms = DEFAULT_INVITE_TTL_MS;
+    let mut max_uses = DEFAULT_INVITE_MAX_USES;
+    let mut auto_approve = false;
+    let mut format = OutputFormat::Text;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] invite add: --state-dir requires a path");
+                    return 2;
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--ttl" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] invite add: --ttl requires a value");
+                    return 2;
+                };
+                match share_session::parse_duration_ms(v) {
+                    Ok(ms) => ttl_ms = ms,
+                    Err(e) => {
+                        eprintln!("[riftpipe] invite add: {e}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--uses" | "--max-uses" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] invite add: --uses requires an integer (0 = unlimited)");
+                    return 2;
+                };
+                if v.eq_ignore_ascii_case("unlimited") {
+                    max_uses = None;
+                } else {
+                    match v.parse::<u32>() {
+                        Ok(0) => max_uses = None,
+                        Ok(n) => max_uses = Some(n),
+                        Err(_) => {
+                            eprintln!("[riftpipe] invite add: invalid --uses {v:?} (expected non-negative integer; 0 = unlimited)");
+                            return 2;
+                        }
+                    }
+                }
+                i += 2;
+            }
+            "--auto-approve" => {
+                auto_approve = true;
+                i += 1;
+            }
+            "--format" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("[riftpipe] invite add: --format requires text|md|json");
+                    return 2;
+                };
+                match OutputFormat::parse(v) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("[riftpipe] invite add: {e}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("[riftpipe] invite add: unknown flag {s:?}");
+                return 2;
+            }
+            s if id.is_none() => {
+                id = Some(s.to_string());
+                i += 1;
+            }
+            s => {
+                eprintln!("[riftpipe] invite add: unexpected argument {s:?}");
+                return 2;
+            }
+        }
+    }
+
+    let cwd = std::env::current_dir().ok();
+    match share_control::add_share_invite(
+        id.as_deref(),
+        state_dir.as_deref(),
+        cwd.as_deref(),
+        ttl_ms,
+        max_uses,
+        auto_approve,
+    ) {
+        Ok(inv) => {
+            println!(
+                "{}",
+                share_format::format_invite_output(
+                    &inv.share_id,
+                    &inv.invite_link,
+                    &inv.invite_id,
+                    inv.expires_at_ms,
+                    inv.ttl_ms,
+                    inv.max_uses,
+                    inv.auto_approve,
+                    format,
+                )
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("[riftpipe] invite add: {e}");
+            1
+        }
+    }
+}
+
 fn cmd_list(args: &[String]) -> i32 {
-    let mut dir: Option<PathBuf> = None;
+    let mut query: Option<String> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut json = false;
 
@@ -310,8 +439,8 @@ fn cmd_list(args: &[String]) -> i32 {
                 eprintln!("[riftpipe] invite list: unknown flag {s:?}");
                 return 2;
             }
-            s if dir.is_none() => {
-                dir = Some(PathBuf::from(s));
+            s if query.is_none() => {
+                query = Some(s.to_string());
                 i += 1;
             }
             s => {
@@ -321,10 +450,31 @@ fn cmd_list(args: &[String]) -> i32 {
         }
     }
 
-    let Some(dir) = state_dir.or(dir) else {
-        eprintln!("[riftpipe] invite list: <dir> or --state-dir is required");
-        print_usage();
-        return 2;
+    let dir = if let Some(sd) = state_dir {
+        sd
+    } else if let Some(ref q) = query {
+        let p = PathBuf::from(q);
+        if p.is_dir() && read_host(&p).ok().flatten().is_some() {
+            p
+        } else {
+            let cwd = std::env::current_dir().ok();
+            match share_registry::resolve_share(Some(q), None, cwd.as_deref()) {
+                Ok((entry, _)) => entry.state_dir,
+                Err(e) => {
+                    eprintln!("[riftpipe] invite list: {e}");
+                    return 1;
+                }
+            }
+        }
+    } else {
+        let cwd = std::env::current_dir().ok();
+        match share_registry::resolve_share(None, None, cwd.as_deref()) {
+            Ok((entry, _)) => entry.state_dir,
+            Err(e) => {
+                eprintln!("[riftpipe] invite list: {e}");
+                return 1;
+            }
+        }
     };
 
     let host = match load_board_host(&dir) {
@@ -418,16 +568,67 @@ fn cmd_revoke(args: &[String]) -> i32 {
         }
     }
 
-    let (dir_buf, id_s): (PathBuf, &str) = match (state_dir, pos.as_slice()) {
-        (Some(sd), [id]) => (sd, *id),
-        (Some(sd), [_dir, id]) => (sd, *id),
-        (None, [dir_s, id]) => (PathBuf::from(dir_s), *id),
-        _ => {
-            eprintln!("[riftpipe] invite revoke: expected [<dir>] <invite-id> [--state-dir <path>]");
-            print_usage();
-            return 2;
+    let cwd = std::env::current_dir().ok();
+
+    // Share-registry-aware resolution for `invite revoke <invite-id> [id] [--state-dir <path>]`
+    // while preserving 100% backwards compatibility with legacy `invite revoke <dir> <invite-id>`.
+    let legacy_pair: Option<(PathBuf, &str)> = match (&state_dir, pos.as_slice()) {
+        (Some(sd), [id]) => {
+            if share_registry::ShareMetadata::load(sd).ok().flatten().is_some() {
+                None
+            } else {
+                Some((sd.clone(), *id))
+            }
         }
+        (Some(sd), [_dir, id]) => Some((sd.clone(), *id)),
+        (None, [dir_s, id])
+            if Path::new(dir_s).is_dir() && read_host(Path::new(dir_s)).ok().flatten().is_some() =>
+        {
+            Some((PathBuf::from(dir_s), *id))
+        }
+        _ => None,
     };
+
+    if legacy_pair.is_none() {
+        let (invite_q, share_q): (&str, Option<&str>) = match (&state_dir, pos.as_slice()) {
+            (Some(_), [inv_id]) => (*inv_id, None),
+            (None, [inv_id]) => (*inv_id, None),
+            (None, [a, b]) => {
+                // Support both `<invite-id> <share-id>` and `<share-id> <32-hex-invite-id>`.
+                if parse_hex::<16>(b).is_some() && parse_hex::<16>(a).is_none() {
+                    (*b, Some(*a))
+                } else {
+                    (*a, Some(*b))
+                }
+            }
+            _ => {
+                eprintln!("[riftpipe] invite revoke: expected <invite-id> [<id>] [--state-dir <path>] (or [<dir>] <invite-id>)");
+                print_usage();
+                return 2;
+            }
+        };
+        return match share_control::revoke_share_invite(
+            invite_q,
+            share_q,
+            state_dir.as_deref(),
+            cwd.as_deref(),
+        ) {
+            Ok(true) => {
+                println!("revoked {invite_q}");
+                0
+            }
+            Ok(false) => {
+                eprintln!("[riftpipe] invite revoke: invite {invite_q} not found or not revocable");
+                1
+            }
+            Err(e) => {
+                eprintln!("[riftpipe] invite revoke: {e}");
+                1
+            }
+        };
+    }
+
+    let (dir_buf, id_s) = legacy_pair.expect("checked is_some");
 
     let dir = dir_buf.as_path();
     let Some(invite_id): Option<InviteId> = parse_hex::<16>(id_s) else {
