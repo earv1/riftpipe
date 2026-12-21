@@ -4,17 +4,17 @@
 #   SERVER_STORAGE_KEY=<64 lowercase hex chars, e.g. `openssl rand -hex 32`>
 #   ADMIN_TOKEN=<random >=32-byte token, e.g. `openssl rand -hex 32`>
 #   HEAD_BASE_URL=https://riftpipe-server.example.com/heads   # or http://localhost:9000/riftpipe/heads with ALLOW_DEV_URLS=1
+#   MINIO_ROOT_PASSWORD=<strong password>
 #
 # Optional overrides:
-#   RIFTPIPE_IMAGE=ghcr.io/earv1/riftpipe-server:0.1.23
+#   RIFTPIPE_IMAGE=ghcr.io/earv1/riftpipe-server:v0.1.23
 #   MINIO_ROOT_USER=riftpipe
-#   MINIO_ROOT_PASSWORD=<strong password>
 #   ALLOW_DEV_URLS=0
 
 services:
   minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
+    image: cgr.dev/chainguard/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
     restart: unless-stopped
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-riftpipe}
@@ -25,17 +25,11 @@ services:
       - "127.0.0.1:9001:9001"
     volumes:
       - minio-data:/data
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 5s
-      retries: 12
 
   minio-init:
-    image: minio/mc:latest
+    image: cgr.dev/chainguard/minio-client:latest-dev
     depends_on:
-      minio:
-        condition: service_healthy
+      - minio
     restart: "no"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-riftpipe}
@@ -45,7 +39,16 @@ services:
       - -eu
       - -c
       - |
-        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        export MC_HOST_local="http://$${MINIO_ROOT_USER}:$${MINIO_ROOT_PASSWORD}@minio:9000"
+        i=0
+        until mc ready local >/dev/null 2>&1; do
+          i=$$((i + 1))
+          if [ "$$i" -ge 30 ]; then
+            echo "minio not ready after 30s" >&2
+            exit 1
+          fi
+          sleep 1
+        done
         mc mb --ignore-existing local/riftpipe
         # Keep server/*, meta/*, and bundles/* strictly private; expose ONLY heads/* read-only.
         mc anonymous set none local/riftpipe
