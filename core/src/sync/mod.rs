@@ -27,6 +27,7 @@ pub mod progress;
 pub mod recovery;
 pub mod resync;
 pub mod session;
+pub mod share_mode;
 pub mod status;
 pub mod telemetry;
 pub mod telemetry_manifest;
@@ -66,6 +67,7 @@ pub use paths::{
     DurableKind, DurablePath, Restored,
 };
 pub use progress::{InFlightFile, PeerProgress, SyncProgressSnapshot, TransferDirection};
+pub use share_mode::{ShareMode, ShareModeError};
 pub use syncer::{Applied, Change, HeadStateInput, HeadWalEntry, LocalImage, Syncer, WalObserved};
 pub use telemetry_manifest::{
     clamp_telemetry_interval_ms, device_id_short, is_valid_board_fp, parse_collector_invite,

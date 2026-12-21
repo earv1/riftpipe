@@ -29,8 +29,8 @@ pub use riftpipe_core::sync::telemetry_manifest;
 pub use riftpipe_core::sync::{
     parse_ignore_file, CommittedOffset, ConsumerCheckpoint, IgnoreRule, InFlightFile,
     OutboundAllowList, PathAllowList, PathConfirm, PathFilter, PathFilterConfig, PeerProgress,
-    PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, SyncProgressSnapshot,
-    TransferDirection, CHECKPOINT_VERSION, DEFAULT_IGNORE_PATTERNS,
+    PeerSyncConfirm, ShareMode, ShareModeError, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode,
+    SyncProgressSnapshot, TransferDirection, CHECKPOINT_VERSION, DEFAULT_IGNORE_PATTERNS,
 };
 
 #[cfg(feature = "tree")]
@@ -73,6 +73,12 @@ pub(crate) mod recovery;
 pub mod restricted_host;
 #[cfg(feature = "mesh")]
 pub use restricted_host::{RestrictedHost, RestrictedHostConfig};
+#[cfg(all(feature = "mesh", feature = "tree"))]
+pub mod service;
+#[cfg(all(feature = "mesh", feature = "tree"))]
+pub mod share_format;
+#[cfg(all(feature = "mesh", feature = "tree"))]
+pub mod share_registry;
 #[cfg(feature = "tree")]
 pub mod status;
 #[cfg(feature = "mesh")]

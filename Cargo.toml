@@ -13,7 +13,7 @@ events = ["dep:sha2"]
 # Local file-tree sync driver (`sync::tree`, `sync::checkpoint`, `sync::control`, `sync::status`, `sync::events`).
 tree = ["events", "dep:notify"]
 # Gossip mesh driver (`sync::mesh`, `net::rendezvous` over n0/pkarr relays).
-mesh = ["tree", "dep:iroh-gossip", "dep:iroh-dns"]
+mesh = ["tree", "dep:iroh-gossip", "dep:iroh-dns", "dep:toml"]
 # Client-only BitTorrent DHT discovery backend (`net::dht`, `--direct-dht`).
 dht = ["dep:mainline", "dep:iroh-dns"]
 # Native WebRTC DataChannel transport and upgrade (`net::webrtc`, WebRTC rung in `net::negotiate`).

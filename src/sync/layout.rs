@@ -120,6 +120,11 @@ impl StateLayout {
                 format!("invalid share_id: {share_id:?}"),
             ));
         }
+        if let Some(cfg) = std::env::var_os("RIFTPIPE_CONFIG_DIR") {
+            if !cfg.is_empty() {
+                return Ok(PathBuf::from(cfg).join("shares").join(share_id));
+            }
+        }
         let base = default_data_home()?;
         Ok(base.join("riftpipe").join("shares").join(share_id))
     }
@@ -228,12 +233,21 @@ mod tests {
     #[test]
     fn default_state_dir_respects_xdg_and_rejects_traversal() {
         let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_cfg = std::env::var_os("RIFTPIPE_CONFIG_DIR");
         let old_xdg = std::env::var_os("XDG_DATA_HOME");
         let old_home = std::env::var_os("HOME");
+        std::env::remove_var("RIFTPIPE_CONFIG_DIR");
 
-        // Absolute XDG_DATA_HOME is respected.
+        // RIFTPIPE_CONFIG_DIR takes precedence over XDG_DATA_HOME and HOME.
+        let cfg_root = tmp_dir("cfg-override");
         let xdg_root = tmp_dir("xdg-abs");
+        std::env::set_var("RIFTPIPE_CONFIG_DIR", &cfg_root);
         std::env::set_var("XDG_DATA_HOME", &xdg_root);
+        let cfg_dir = StateLayout::default_state_dir("share_cfg").expect("valid share_id");
+        assert_eq!(cfg_dir, cfg_root.join("shares").join("share_cfg"));
+
+        // Empty RIFTPIPE_CONFIG_DIR falls back to XDG_DATA_HOME.
+        std::env::set_var("RIFTPIPE_CONFIG_DIR", "");
         let dir = StateLayout::default_state_dir("share_1.test-ok").expect("valid share_id");
         assert_eq!(dir, xdg_root.join("riftpipe").join("shares").join("share_1.test-ok"));
 
@@ -251,6 +265,10 @@ mod tests {
         }
 
         // Restore env.
+        match old_cfg {
+            Some(v) => std::env::set_var("RIFTPIPE_CONFIG_DIR", v),
+            None => std::env::remove_var("RIFTPIPE_CONFIG_DIR"),
+        }
         match old_xdg {
             Some(v) => std::env::set_var("XDG_DATA_HOME", v),
             None => std::env::remove_var("XDG_DATA_HOME"),
@@ -259,6 +277,7 @@ mod tests {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
         }
+        std::fs::remove_dir_all(&cfg_root).ok();
         std::fs::remove_dir_all(&xdg_root).ok();
         std::fs::remove_dir_all(&home_root).ok();
     }
