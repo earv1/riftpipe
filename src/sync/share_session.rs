@@ -1,0 +1,898 @@
+//! High-level library session drivers for `riftpipe share` ([`ShareHostSession`])
+//! and `riftpipe join` ([`ShareJoinSession`]).
+//!
+//! Combines [`RestrictedHost`], [`MeshNode`], [`InviteJoiner`], [`StateLayout`],
+//! [`crate::sync::share_registry`], and [`crate::sync::wait_converged`] behind a
+//! clean public API so `cli/` stays razor-thin.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use notify::RecommendedWatcher;
+use riftpipe_core::security::epoch::AccessMode;
+use riftpipe_core::security::identity::BoardBinding;
+use riftpipe_core::security::invite::{board_id_of, ApprovalPolicy, InviteLink, InviteOutcome};
+use riftpipe_core::sync::confirm::SyncConfirmSnapshot;
+use riftpipe_core::sync::filter::{PathFilter, PathFilterConfig};
+use riftpipe_core::sync::mode::SyncMode;
+use riftpipe_core::sync::progress::SyncProgressSnapshot;
+use riftpipe_core::sync::share_mode::ShareMode;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use url::Url;
+
+use crate::net::rendezvous::DiscoveryConfig;
+use crate::net::transport::IrohNet;
+use crate::net::{anyerr, Result};
+use crate::security::invite::{CreateInviteOpts, InviteJoinConfig, InviteJoiner};
+use crate::sync::layout::{ContentTarget, StateLayout};
+use crate::sync::mesh::{self, RunOpts};
+use crate::sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
+use crate::sync::progress::{wait_converged, ConvergeError, ConvergeOpts};
+use crate::sync::restricted_host::{RestrictedHost, RestrictedHostConfig};
+use crate::sync::share_format::ShareOutputInfo;
+use crate::sync::share_registry::{
+    self, ShareMetadata, ShareRole, ShareTargetKind,
+};
+use crate::sync::tree::{watch_target_filtered, TreePeer};
+
+/// Default invite time-to-live (`72h`).
+pub const DEFAULT_INVITE_TTL_MS: u64 = 72 * 60 * 60 * 1000;
+
+/// Default invite use limit (`1` single-use invite).
+pub const DEFAULT_INVITE_MAX_USES: Option<u32> = Some(1);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn target_path_and_kind(target: &ContentTarget) -> (PathBuf, ShareTargetKind) {
+    match target {
+        ContentTarget::Dir(d) => (d.clone(), ShareTargetKind::Dir),
+        ContentTarget::File(f) => (f.clone(), ShareTargetKind::File),
+    }
+}
+
+/// Parse a human duration (`30s`, `15m`, `2h`, `7d`, `500ms`, or plain seconds) into milliseconds.
+pub fn parse_duration_ms(s: &str) -> std::result::Result<u64, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty duration".into());
+    }
+    let (num_str, mult_ms): (&str, u64) = if let Some(v) = s.strip_suffix("ms") {
+        (v, 1)
+    } else if let Some(v) = s.strip_suffix('s') {
+        (v, 1_000)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 60_000)
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, 3_600_000)
+    } else if let Some(v) = s.strip_suffix('d') {
+        (v, 86_400_000)
+    } else {
+        (s, 1_000)
+    };
+    let n: u64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid duration {s:?}: expected e.g. 30s, 15m, 2h, 7d"))?;
+    n.checked_mul(mult_ms)
+        .filter(|&ms| ms > 0)
+        .ok_or_else(|| format!("invalid duration {s:?}: must be > 0"))
+}
+
+/// Resolve an existing local path to a [`ContentTarget`] (directory or regular file) for hosting.
+pub fn resolve_host_target(path: &Path) -> std::result::Result<ContentTarget, String> {
+    let meta = std::fs::metadata(path).map_err(|_| {
+        format!(
+            "path does not exist or is neither a file nor directory: {}",
+            path.display()
+        )
+    })?;
+    if meta.is_dir() {
+        Ok(ContentTarget::Dir(path.to_path_buf()))
+    } else if meta.is_file() {
+        Ok(ContentTarget::File(path.to_path_buf()))
+    } else {
+        Err(format!(
+            "path does not exist or is neither a file nor directory: {}",
+            path.display()
+        ))
+    }
+}
+
+/// Resolve an optional destination path for `riftpipe join` into a [`ContentTarget`].
+///
+/// Rules:
+/// - `dest == None` -> `ContentTarget::Dir(cwd.join(default_dir_name))`.
+/// - `explicit_file == true` -> `ContentTarget::File(resolved)` (rejecting existing dirs).
+/// - Existing directory or raw path ending with `'/'` / `MAIN_SEPARATOR` -> `ContentTarget::Dir`.
+/// - Existing regular file -> `ContentTarget::File`.
+/// - Non-existent path with a file extension -> `ContentTarget::File`; otherwise `ContentTarget::Dir`.
+pub fn resolve_join_target(
+    dest: Option<&Path>,
+    explicit_file: bool,
+    default_dir_name: &str,
+    cwd: &Path,
+) -> std::result::Result<ContentTarget, String> {
+    let Some(raw) = dest else {
+        return Ok(ContentTarget::Dir(cwd.join(default_dir_name)));
+    };
+    let raw_str = raw.to_string_lossy();
+    let trailing_sep = raw_str.ends_with('/') || raw_str.ends_with(std::path::MAIN_SEPARATOR);
+    let resolved = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        cwd.join(raw)
+    };
+
+    if explicit_file {
+        if resolved.is_dir() {
+            return Err(format!(
+                "cannot use --file with an existing directory: {}",
+                resolved.display()
+            ));
+        }
+        return Ok(ContentTarget::File(resolved));
+    }
+    if resolved.is_dir() || trailing_sep {
+        return Ok(ContentTarget::Dir(resolved));
+    }
+    if resolved.is_file() {
+        return Ok(ContentTarget::File(resolved));
+    }
+    if resolved.extension().is_some() {
+        Ok(ContentTarget::File(resolved))
+    } else {
+        Ok(ContentTarget::Dir(resolved))
+    }
+}
+
+/// Build an optional [`PathFilter`] from CLI include/exclude patterns and default-ignore setting.
+///
+/// Returns `Ok(None)` when default ignores are disabled and no explicit patterns are provided.
+pub fn build_path_filter(
+    includes: &[String],
+    excludes: &[String],
+    no_default_ignore: bool,
+) -> std::result::Result<Option<PathFilter>, String> {
+    if no_default_ignore && includes.is_empty() && excludes.is_empty() {
+        return Ok(None);
+    }
+    let cfg = PathFilterConfig {
+        no_default_ignore,
+        ignore_file_rules: Vec::new(),
+        exclude_patterns: excludes.to_vec(),
+        include_patterns: includes.to_vec(),
+    };
+    Ok(Some(PathFilter::from_config(&cfg)))
+}
+
+/// Options for starting a [`ShareHostSession`].
+#[derive(Clone, Debug)]
+pub struct ShareHostOptions {
+    pub target: ContentTarget,
+    pub mode: ShareMode,
+    pub ttl_ms: u64,
+    pub max_uses: Option<u32>,
+    pub auto_approve: bool,
+    pub state_dir: Option<PathBuf>,
+    pub share_id: Option<String>,
+    pub name: Option<String>,
+    pub discovery: DiscoveryConfig,
+    pub iroh_net: Option<IrohNet>,
+    pub relay_only: bool,
+    pub allowed_relays: Vec<Url>,
+    pub path_filter: Option<PathFilter>,
+    pub large_file_threshold: Option<u64>,
+    /// Create a fresh invite on startup (`true` by default; `false` for `--resume` daemon restarts).
+    pub create_initial_invite: bool,
+}
+
+impl ShareHostOptions {
+    /// Default host options for `target` (`rw`, `72h` TTL, `1` use, manual approval, initial invite).
+    pub fn new(target: ContentTarget) -> Self {
+        Self {
+            target,
+            mode: ShareMode::Rw,
+            ttl_ms: DEFAULT_INVITE_TTL_MS,
+            max_uses: DEFAULT_INVITE_MAX_USES,
+            auto_approve: false,
+            state_dir: None,
+            share_id: None,
+            name: None,
+            discovery: DiscoveryConfig::default(),
+            iroh_net: None,
+            relay_only: false,
+            allowed_relays: Vec::new(),
+            path_filter: None,
+            large_file_threshold: None,
+            create_initial_invite: true,
+        }
+    }
+}
+
+/// A live host share session combining a [`RestrictedHost`], persisted [`ShareMetadata`],
+/// initial [`ShareOutputInfo`], and live [`SyncProgressSnapshot`] receiver.
+pub struct ShareHostSession {
+    host: RestrictedHost,
+    info: ShareOutputInfo,
+    meta: ShareMetadata,
+    progress_rx: watch::Receiver<SyncProgressSnapshot>,
+}
+
+impl ShareHostSession {
+    /// Start (or resume) a hosted share according to `opts`.
+    ///
+    /// Fails closed on unsupported [`ShareMode`] variants (`ro`, `drop`) before
+    /// creating any state on disk or opening network sockets.
+    pub async fn start(opts: ShareHostOptions) -> std::result::Result<Self, String> {
+        opts.mode.ensure_supported().map_err(|e| e.to_string())?;
+
+        let target = opts
+            .target
+            .validate_and_prepare()
+            .map_err(|e| format!("invalid target: {e}"))?;
+        let share_id = opts
+            .share_id
+            .unwrap_or_else(|| StateLayout::derive_share_id(&target));
+        let state_dir = match opts.state_dir {
+            Some(sd) => sd,
+            None => StateLayout::default_state_dir(&share_id)
+                .map_err(|e| format!("resolve state_dir: {e}"))?,
+        };
+        std::fs::create_dir_all(&state_dir)
+            .map_err(|e| format!("create state_dir {}: {e}", state_dir.display()))?;
+
+        let host_file = mesh::load_or_create_host(&state_dir, false)
+            .map_err(|e| format!("load host identity: {e}"))?;
+
+        let node = MeshNode::bind(MeshNodeConfig {
+            secret_key: Some(host_file.secret_key()),
+            discovery: opts.discovery,
+            iroh_net: opts.iroh_net,
+            relay_only: opts.relay_only,
+            allowed_relays: opts.allowed_relays,
+            online_timeout: Duration::from_secs(10),
+        })
+        .await
+        .map_err(|e| format!("bind mesh node: {e}"))?;
+
+        let (progress_tx, progress_rx) = mesh::progress_channel();
+        let by_name = opts
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "host".to_string());
+
+        let mut cfg = RestrictedHostConfig::new(target);
+        cfg.state_dir = Some(state_dir.clone());
+        cfg.share_id = Some(share_id.clone());
+        cfg.access_mode = AccessMode::Restricted;
+        cfg.sync_mode = SyncMode::ReadWrite;
+        cfg.by_name = by_name.clone();
+        cfg.progress_tx = Some(progress_tx);
+        cfg.path_filter = opts.path_filter;
+        cfg.large_file_threshold = opts.large_file_threshold;
+
+        let host = match RestrictedHost::start(node.clone(), cfg).await {
+            Ok(h) => h,
+            Err(e) => {
+                node.shutdown().await;
+                return Err(format!("start restricted host: {e}"));
+            }
+        };
+
+        let approval = if opts.auto_approve {
+            ApprovalPolicy::Auto
+        } else {
+            ApprovalPolicy::Manual
+        };
+
+        let (invite_link, invite_id, expires_at_ms) = if opts.create_initial_invite {
+            match host.create_invite(CreateInviteOpts {
+                ttl_ms: opts.ttl_ms,
+                target: None,
+                title: opts.name.as_deref(),
+                by_name: Some(&by_name),
+                max_uses: opts.max_uses,
+                approval,
+            }) {
+                Ok((link, _rec)) => (link.encode(), hex_bytes(&link.id()), link.expires_ms),
+                Err(e) => {
+                    host.shutdown().await;
+                    node.shutdown().await;
+                    return Err(format!("create initial invite: {e}"));
+                }
+            }
+        } else {
+            (String::new(), String::new(), 0)
+        };
+
+        let (target_path, target_kind) = target_path_and_kind(host.layout().target());
+        let board_id = hex_bytes(&host.board_id());
+        let existing_meta = ShareMetadata::load(host.layout().state_dir()).ok().flatten();
+        let name = opts
+            .name
+            .or_else(|| existing_meta.as_ref().and_then(|m| m.name.clone()));
+        let created_at_ms = existing_meta
+            .as_ref()
+            .map_or_else(now_ms, |m| m.created_at_ms);
+        let service_installed = existing_meta
+            .as_ref()
+            .is_some_and(|m| m.service_installed);
+        let service_label = existing_meta.and_then(|m| m.service_label);
+
+        let meta = ShareMetadata {
+            version: 1,
+            id: share_id.clone(),
+            name: name.clone(),
+            role: ShareRole::Host,
+            target_path: target_path.clone(),
+            target_kind,
+            mode: opts.mode.as_str().to_string(),
+            board_id: board_id.clone(),
+            created_at_ms,
+            sealed_ticket: None,
+            service_installed,
+            service_label: service_label.clone(),
+        };
+
+        if let Err(e) = share_registry::register_share(&meta, host.layout().state_dir()) {
+            host.shutdown().await;
+            node.shutdown().await;
+            return Err(format!("register share: {e}"));
+        }
+
+        let info = ShareOutputInfo {
+            share_id,
+            name,
+            target_path,
+            target_kind,
+            mode: opts.mode,
+            state_dir: host.layout().state_dir().to_path_buf(),
+            board_id,
+            invite_link,
+            invite_id,
+            expires_at_ms,
+            ttl_ms: opts.ttl_ms,
+            max_uses: opts.max_uses,
+            auto_approve: opts.auto_approve,
+            service_label,
+        };
+
+        Ok(Self {
+            host,
+            info,
+            meta,
+            progress_rx,
+        })
+    }
+
+    /// Initialize host keys, auth state, initial invite, and registry entries, then shut down
+    /// the temporary host so an OS background service can take the peer lock without conflict.
+    pub async fn prepare_for_service(
+        opts: ShareHostOptions,
+    ) -> std::result::Result<(ShareOutputInfo, ShareMetadata, PathBuf), String> {
+        let session = Self::start(opts).await?;
+        let info = session.info.clone();
+        let meta = session.meta.clone();
+        let state_dir = session.host.layout().state_dir().to_path_buf();
+        session.shutdown().await;
+        Ok((info, meta, state_dir))
+    }
+
+    pub fn info(&self) -> &ShareOutputInfo {
+        &self.info
+    }
+
+    pub fn meta(&self) -> &ShareMetadata {
+        &self.meta
+    }
+
+    pub fn host(&self) -> &RestrictedHost {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut RestrictedHost {
+        &mut self.host
+    }
+
+    pub fn progress_rx(&self) -> watch::Receiver<SyncProgressSnapshot> {
+        self.progress_rx.clone()
+    }
+
+    pub async fn wait_exit(&mut self) -> Result<()> {
+        self.host.wait_exit().await
+    }
+
+    /// Shut down the hosted share and its underlying [`MeshNode`].
+    pub async fn shutdown(self) {
+        let node = self.host.node().clone();
+        self.host.shutdown().await;
+        node.shutdown().await;
+    }
+}
+
+/// Errors returned by [`ShareJoinSession`] operations.
+#[derive(Debug)]
+pub enum ShareJoinError {
+    InvalidInvite(String),
+    Denied(String),
+    Expired,
+    Cancelled,
+    Converge(ConvergeError),
+    Transport(String),
+    Storage(String),
+}
+
+impl fmt::Display for ShareJoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInvite(msg) => write!(f, "invalid invite link: {msg}"),
+            Self::Denied(msg) => write!(f, "invite denied: {msg}"),
+            Self::Expired => write!(f, "invite expired"),
+            Self::Cancelled => write!(f, "join cancelled"),
+            Self::Converge(e) => write!(f, "{e}"),
+            Self::Transport(msg) => write!(f, "transport error: {msg}"),
+            Self::Storage(msg) => write!(f, "storage error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ShareJoinError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Converge(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Options for joining or resuming a share via [`ShareJoinSession`].
+#[derive(Clone, Debug)]
+pub struct ShareJoinOptions {
+    /// `Some("inv1....")` for a fresh join; `None` for `--resume` from persisted sealed ticket.
+    pub invite_link: Option<String>,
+    pub target: ContentTarget,
+    /// Display name sent in the invite request and stored as the share label.
+    pub name: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    pub discovery: DiscoveryConfig,
+    pub iroh_net: Option<IrohNet>,
+    pub relay_only: bool,
+    pub allowed_relays: Vec<Url>,
+    pub path_filter: Option<PathFilter>,
+    pub large_file_threshold: Option<u64>,
+    pub once: bool,
+    pub converge: ConvergeOpts,
+}
+
+impl ShareJoinOptions {
+    /// Default join options for `invite_link` and `target`.
+    pub fn new(invite_link: Option<String>, target: ContentTarget) -> Self {
+        Self {
+            invite_link,
+            target,
+            name: None,
+            state_dir: None,
+            discovery: DiscoveryConfig::default(),
+            iroh_net: None,
+            relay_only: false,
+            allowed_relays: Vec::new(),
+            path_filter: None,
+            large_file_threshold: None,
+            once: false,
+            converge: ConvergeOpts::default(),
+        }
+    }
+}
+
+/// A live joiner share session running gossip sync on an external [`StateLayout`].
+pub struct ShareJoinSession {
+    node: MeshNode,
+    layout: StateLayout,
+    meta: ShareMetadata,
+    confirm_rx: watch::Receiver<SyncConfirmSnapshot>,
+    progress_rx: watch::Receiver<SyncProgressSnapshot>,
+    shutdown_tx: watch::Sender<bool>,
+    mesh_task: Option<JoinHandle<Result<()>>>,
+    _watcher: Option<RecommendedWatcher>,
+}
+
+impl Drop for ShareJoinSession {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+impl ShareJoinSession {
+    /// Redeem an `inv1.` invite link, persist the sealed reconnect ticket in `share.toml`,
+    /// and register the share in `shares.toml`.
+    pub async fn redeem_invite(
+        opts: &ShareJoinOptions,
+        on_safety_code: impl FnOnce(&str),
+    ) -> std::result::Result<(String, ShareMetadata, PathBuf), ShareJoinError> {
+        let link_str = opts
+            .invite_link
+            .as_deref()
+            .ok_or_else(|| ShareJoinError::InvalidInvite("missing invite link".into()))?;
+        InviteLink::parse(link_str).ok_or_else(|| {
+            ShareJoinError::InvalidInvite("expected an inv1.<key>.<board>.<expires> link".into())
+        })?;
+
+        let target = opts
+            .target
+            .validate_and_prepare()
+            .map_err(|e| ShareJoinError::Storage(format!("invalid target: {e}")))?;
+        let share_id = StateLayout::derive_share_id(&target);
+        let state_dir = match &opts.state_dir {
+            Some(sd) => sd.clone(),
+            None => StateLayout::default_state_dir(&share_id)
+                .map_err(|e| ShareJoinError::Storage(format!("resolve state_dir: {e}")))?,
+        };
+        std::fs::create_dir_all(&state_dir).map_err(|e| {
+            ShareJoinError::Storage(format!("create state_dir {}: {e}", state_dir.display()))
+        })?;
+
+        let device_key = mesh::load_or_create_device(&state_dir)
+            .map_err(|e| ShareJoinError::Storage(format!("load device key: {e}")))?;
+        let display_name = opts
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "peer".to_string());
+
+        let joiner = InviteJoiner::start(InviteJoinConfig {
+            link: link_str.to_string(),
+            name: display_name,
+            device_key,
+            discovery: opts.discovery.clone(),
+            iroh_net: opts.iroh_net.clone(),
+        })
+        .await
+        .map_err(ShareJoinError::Transport)?;
+
+        on_safety_code(joiner.safety_code());
+
+        let ticket = match joiner.wait().await {
+            InviteOutcome::Approved { link, .. } => link,
+            InviteOutcome::Denied { by_name } => {
+                let reason = if by_name.is_empty() {
+                    "invite denied or exhausted".to_string()
+                } else {
+                    format!("invite denied by {by_name}")
+                };
+                return Err(ShareJoinError::Denied(reason));
+            }
+            InviteOutcome::Revoked => {
+                return Err(ShareJoinError::Denied("invite was revoked".into()));
+            }
+            InviteOutcome::Expired => return Err(ShareJoinError::Expired),
+        };
+
+        let decoded = mesh::decode_ticket(&ticket)
+            .ok_or_else(|| ShareJoinError::Transport("approved board ticket is invalid".into()))?;
+        let board_id = hex_bytes(&board_id_of(&decoded.board.topic()));
+        let (target_path, target_kind) = target_path_and_kind(&target);
+
+        let existing_meta = ShareMetadata::load(&state_dir).ok().flatten();
+        let created_at_ms = existing_meta
+            .as_ref()
+            .map_or_else(now_ms, |m| m.created_at_ms);
+        let service_installed = existing_meta
+            .as_ref()
+            .is_some_and(|m| m.service_installed);
+        let service_label = existing_meta.and_then(|m| m.service_label);
+
+        let mut meta = ShareMetadata {
+            version: 1,
+            id: share_id,
+            name: opts.name.clone(),
+            role: ShareRole::Joiner,
+            target_path,
+            target_kind,
+            mode: ShareMode::Rw.as_str().to_string(),
+            board_id,
+            created_at_ms,
+            sealed_ticket: None,
+            service_installed,
+            service_label,
+        };
+        meta.set_ticket(&ticket)
+            .map_err(|e| ShareJoinError::Storage(format!("seal reconnect ticket: {e}")))?;
+        share_registry::register_share(&meta, &state_dir)
+            .map_err(|e| ShareJoinError::Storage(format!("register joined share: {e}")))?;
+
+        Ok((ticket, meta, state_dir))
+    }
+
+    /// Start the joiner's live gossip sync loop for an already-redeemed `ticket` and `meta`.
+    pub async fn start_sync(
+        opts: ShareJoinOptions,
+        ticket: String,
+        meta: ShareMetadata,
+        state_dir: PathBuf,
+    ) -> std::result::Result<Self, ShareJoinError> {
+        let target = opts
+            .target
+            .validate_and_prepare()
+            .map_err(|e| ShareJoinError::Storage(format!("invalid target: {e}")))?;
+        let layout = StateLayout::external(target, state_dir);
+        layout
+            .ensure_state_dir()
+            .map_err(|e| ShareJoinError::Storage(format!("ensure state_dir: {e}")))?;
+
+        let decoded = mesh::decode_ticket(&ticket)
+            .ok_or_else(|| ShareJoinError::Transport("invalid board ticket".into()))?;
+        let device_key = mesh::load_or_create_device(layout.state_dir())
+            .map_err(|e| ShareJoinError::Storage(format!("load device key: {e}")))?;
+        let endpoint_key = mesh::load_or_create_endpoint_key(layout.state_dir())
+            .map_err(|e| ShareJoinError::Storage(format!("load endpoint key: {e}")))?;
+
+        let mut peer = TreePeer::new();
+        peer.set_layout(layout.clone());
+        peer.set_sync_mode(SyncMode::ReadWrite);
+        if let Some(ref filter) = opts.path_filter {
+            peer.set_path_filter(filter.clone());
+        }
+        if let Some(threshold) = opts.large_file_threshold {
+            peer.set_large_file_threshold(threshold);
+        }
+
+        // Open the control tailer BEFORE taking `.riftpipe-peer.lock` so any command
+        // (e.g. `stop`) appended as soon as `peer_running` turns true is never missed.
+        let control = crate::sync::control::Control::open(layout.state_dir());
+        peer.lock_mesh_tree(layout.content_root())
+            .map_err(|e| ShareJoinError::Storage(format!("lock mesh tree: {e}")))?;
+        peer.set_board(BoardBinding::from_secret(&decoded.board));
+        peer.lock_recovery_namespace(layout.content_root())
+            .map_err(|e| ShareJoinError::Storage(format!("lock recovery namespace: {e}")))?;
+        peer.set_identity(device_key, true);
+        let restore = peer.restore_auth(layout.content_root());
+        let mark = mesh::read_auth_mark(layout.state_dir());
+        mesh::check_restricted_resume(
+            layout.state_dir(),
+            false,
+            &restore,
+            peer.founder(),
+            peer.device_id(),
+            mark,
+        )
+        .map_err(|e| ShareJoinError::Storage(format!("auth resume check failed: {e}")))?;
+        peer.track_auth_mark();
+        peer.recover_auth(layout.content_root())
+            .map_err(|e| ShareJoinError::Storage(format!("recover auth: {e}")))?;
+
+        let node = MeshNode::bind(MeshNodeConfig {
+            secret_key: Some(endpoint_key),
+            discovery: opts.discovery,
+            iroh_net: opts.iroh_net,
+            relay_only: opts.relay_only,
+            allowed_relays: opts.allowed_relays,
+            online_timeout: Duration::from_secs(10),
+        })
+        .await
+        .map_err(|e| ShareJoinError::Transport(format!("bind joiner node: {e}")))?;
+
+        let peers = mesh::load_peer_book(layout.state_dir(), decoded.board.topic());
+        let conn = match node
+            .join_topic(TopicJoinOpts {
+                board: decoded.board,
+                bootstrap: Some(decoded.addr),
+                peers,
+                discovery: None,
+            })
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                node.shutdown().await;
+                return Err(ShareJoinError::Transport(format!("join topic: {e}")));
+            }
+        };
+
+        let effective_filter = opts
+            .path_filter
+            .clone()
+            .unwrap_or_else(PathFilter::allow_all);
+        let (watcher, watch_rx) = watch_target_filtered(layout.target(), effective_filter);
+        let poll = watcher.is_none();
+
+        let (confirm_tx, confirm_rx) = mesh::confirm_channel();
+        let (progress_tx, progress_rx) = mesh::progress_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let mut run_opts = RunOpts::new()
+            .with_watch(watch_rx)
+            .with_poll(poll)
+            .with_state_dir(layout.state_dir().to_path_buf())
+            .with_shutdown_watch(shutdown_rx)
+            .with_control(control)
+            .with_confirm(confirm_tx)
+            .with_progress(progress_tx);
+        if let Some(filter) = opts.path_filter {
+            run_opts = run_opts.with_path_filter(filter);
+        }
+        if let Some(threshold) = opts.large_file_threshold {
+            run_opts = run_opts.with_large_file_threshold(threshold);
+        }
+
+        let content_root = layout.content_root().to_path_buf();
+        let mesh_task = tokio::spawn(async move {
+            mesh::run_with(conn, &content_root, &mut peer, run_opts).await
+        });
+
+        Ok(Self {
+            node,
+            layout,
+            meta,
+            confirm_rx,
+            progress_rx,
+            shutdown_tx,
+            mesh_task: Some(mesh_task),
+            _watcher: watcher,
+        })
+    }
+
+    /// Join a share (redeeming `opts.invite_link`) or resume an existing joined share
+    /// (`opts.invite_link == None`, unsealing `sealed_ticket` from `<state_dir>/share.toml`)
+    /// and start live sync.
+    pub async fn join_and_sync(
+        opts: ShareJoinOptions,
+        on_safety_code: impl FnOnce(&str),
+    ) -> std::result::Result<Self, ShareJoinError> {
+        if opts.invite_link.is_some() {
+            let (ticket, meta, state_dir) = Self::redeem_invite(&opts, on_safety_code).await?;
+            Self::start_sync(opts, ticket, meta, state_dir).await
+        } else {
+            let state_dir = match &opts.state_dir {
+                Some(sd) => sd.clone(),
+                None => {
+                    let target = opts
+                        .target
+                        .validate_and_prepare()
+                        .map_err(|e| ShareJoinError::Storage(format!("invalid target: {e}")))?;
+                    let share_id = StateLayout::derive_share_id(&target);
+                    StateLayout::default_state_dir(&share_id)
+                        .map_err(|e| ShareJoinError::Storage(format!("resolve state_dir: {e}")))?
+                }
+            };
+            let meta = ShareMetadata::load(&state_dir)
+                .map_err(|e| ShareJoinError::Storage(format!("load share.toml: {e}")))?
+                .ok_or_else(|| {
+                    ShareJoinError::Storage(format!(
+                        "no share metadata found in {}",
+                        state_dir.display()
+                    ))
+                })?;
+            let ticket = meta
+                .unseal_ticket()
+                .map_err(|e| ShareJoinError::Storage(format!("unseal reconnect ticket: {e}")))?
+                .ok_or_else(|| {
+                    ShareJoinError::Storage(format!(
+                        "no saved reconnect ticket in {}",
+                        state_dir.display()
+                    ))
+                })?;
+            Self::start_sync(opts, ticket, meta, state_dir).await
+        }
+    }
+
+    /// Wait until initial sync converges according to `converge`, then shut down cleanly
+    /// (even if convergence fails or times out).
+    pub async fn wait_once(
+        mut self,
+        converge: &ConvergeOpts,
+    ) -> std::result::Result<SyncProgressSnapshot, ShareJoinError> {
+        let res = wait_converged(
+            &mut self.confirm_rx,
+            &mut self.progress_rx,
+            converge.clone(),
+        )
+        .await;
+        self.shutdown().await;
+        res.map_err(ShareJoinError::Converge)
+    }
+
+    pub fn progress_rx(&self) -> watch::Receiver<SyncProgressSnapshot> {
+        self.progress_rx.clone()
+    }
+
+    pub fn meta(&self) -> &ShareMetadata {
+        &self.meta
+    }
+
+    pub fn layout(&self) -> &StateLayout {
+        &self.layout
+    }
+
+    /// Wait until the background mesh sync task exits on its own.
+    pub async fn wait_exit(&mut self) -> Result<()> {
+        let Some(task) = self.mesh_task.take() else {
+            return Ok(());
+        };
+        match task.await {
+            Ok(res) => res,
+            Err(e) => Err(anyerr(format!("mesh task panicked: {e}"))),
+        }
+    }
+
+    /// Cooperatively shut down the sync loop and underlying [`MeshNode`].
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.mesh_task.take() {
+            let _ = task.await;
+        }
+        self.node.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_duration_ms_handles_units_and_rejects_invalid() {
+        assert_eq!(parse_duration_ms("500ms").unwrap(), 500);
+        assert_eq!(parse_duration_ms("30s").unwrap(), 30_000);
+        assert_eq!(parse_duration_ms("15m").unwrap(), 900_000);
+        assert_eq!(parse_duration_ms("72h").unwrap(), DEFAULT_INVITE_TTL_MS);
+        assert_eq!(parse_duration_ms("2d").unwrap(), 2 * 86_400_000);
+        assert_eq!(parse_duration_ms("45").unwrap(), 45_000);
+        assert!(parse_duration_ms("").is_err());
+        assert!(parse_duration_ms("0s").is_err());
+        assert!(parse_duration_ms("abc").is_err());
+    }
+
+    #[test]
+    fn resolve_join_target_distinguishes_dirs_and_files() {
+        let root = std::env::temp_dir().join(format!(
+            "riftpipe-resolve-join-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let existing_dir = root.join("existing_dir");
+        let existing_file = root.join("existing.txt");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        std::fs::write(&existing_file, b"hi").unwrap();
+
+        assert_eq!(
+            resolve_join_target(None, false, "shared", &root).unwrap(),
+            ContentTarget::Dir(root.join("shared"))
+        );
+        assert_eq!(
+            resolve_join_target(Some(Path::new("existing_dir")), false, "shared", &root).unwrap(),
+            ContentTarget::Dir(existing_dir.clone())
+        );
+        assert_eq!(
+            resolve_join_target(Some(Path::new("existing.txt")), false, "shared", &root).unwrap(),
+            ContentTarget::File(existing_file.clone())
+        );
+        assert_eq!(
+            resolve_join_target(Some(Path::new("newfile.md")), false, "shared", &root).unwrap(),
+            ContentTarget::File(root.join("newfile.md"))
+        );
+        assert_eq!(
+            resolve_join_target(Some(Path::new("newdir")), false, "shared", &root).unwrap(),
+            ContentTarget::Dir(root.join("newdir"))
+        );
+        assert_eq!(
+            resolve_join_target(Some(Path::new("out/")), false, "shared", &root).unwrap(),
+            ContentTarget::Dir(root.join("out/"))
+        );
+        assert_eq!(
+            resolve_join_target(Some(Path::new("noext")), true, "shared", &root).unwrap(),
+            ContentTarget::File(root.join("noext"))
+        );
+        assert!(resolve_join_target(Some(&existing_dir), true, "shared", &root).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
