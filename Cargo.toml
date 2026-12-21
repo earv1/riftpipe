@@ -130,6 +130,10 @@ required-features = ["mesh", "http-server"]
 name = "large_file_transfer"
 required-features = ["mesh", "tree"]
 
+[[test]]
+name = "share_ergonomics"
+required-features = ["mesh", "tree"]
+
 # Debug and test builds keep file:line in backtraces and nothing more, and dependencies carry no debug info:
 # smaller objects, faster links, a smaller target/ (docs/ci.md → Measured → Lean builds).
 [profile.dev]

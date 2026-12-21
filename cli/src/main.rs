@@ -59,6 +59,14 @@ struct Opts {
     state_dir: Option<String>,
     /// Explicitly treat the target path as a single file (`--file`).
     file: bool,
+    /// `connect` / `host`: repeatable glob patterns to include even if ignored (`--include <glob>`).
+    include: Vec<String>,
+    /// `connect` / `host`: repeatable glob patterns to exclude from sync (`--exclude <glob>`).
+    exclude: Vec<String>,
+    /// `connect` / `host`: disable built-in default ignore rules (`--no-default-ignore`, alias `--include-ignored`).
+    no_default_ignore: bool,
+    /// `connect <ticket> <dir>`: sync until verified convergence, then exit 0 (`--once`).
+    once: bool,
 }
 
 /// Parse `args[2..]` into positionals + flags. `--metrics`/`--manifest`/
@@ -84,6 +92,10 @@ fn parse(args: &[String]) -> Opts {
         print_ticket: false,
         state_dir: None,
         file: false,
+        include: Vec::new(),
+        exclude: Vec::new(),
+        no_default_ignore: false,
+        once: false,
     };
     let mut i = 2;
     while i < args.len() {
@@ -96,6 +108,20 @@ fn parse(args: &[String]) -> Opts {
             "--direct-dht" => o.direct_dht = true,
             "--print-ticket" => o.print_ticket = true,
             "--file" => o.file = true,
+            "--no-default-ignore" | "--include-ignored" => o.no_default_ignore = true,
+            "--once" => o.once = true,
+            "--include" => {
+                if let Some(v) = args.get(i + 1).cloned() {
+                    o.include.push(v);
+                }
+                i += 1;
+            }
+            "--exclude" => {
+                if let Some(v) = args.get(i + 1).cloned() {
+                    o.exclude.push(v);
+                }
+                i += 1;
+            }
             "--state-dir" => {
                 o.state_dir = args.get(i + 1).cloned();
                 i += 1;
@@ -547,10 +573,14 @@ async fn main() {
                     std::process::exit(2);
                 }
             };
+            if opts.once {
+                eprintln!("[riftpipe] --once is only supported when joining a board: riftpipe connect <ticket> <dir> --once");
+                std::process::exit(2);
+            }
             let res = match opts.pos.first() {
                 Some(path) => connect_accept(path, &opts, discovery, None, None).await,
                 None => {
-                    eprintln!("usage: riftpipe host <file|dir> [--state-dir <path>] [--file] [--new-board] [--restricted | --access <restricted|viewer|editor>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
+                    eprintln!("usage: riftpipe host <file|dir> [--state-dir <path>] [--file] [--include <glob>]... [--exclude <glob>]... [--no-default-ignore] [--new-board] [--restricted | --access <restricted|viewer|editor>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
                     return;
                 }
             };
@@ -568,11 +598,15 @@ async fn main() {
                     std::process::exit(2);
                 }
             };
+            if let Err(msg) = validate_connect_opts(&opts) {
+                eprintln!("[riftpipe] {msg}");
+                std::process::exit(2);
+            }
             let res = if opts.accept {
                 match opts.pos.first() {
                     Some(dir) => connect_accept(dir, &opts, discovery, None, None).await,
                     None => {
-                        eprintln!("usage: riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
+                        eprintln!("usage: riftpipe connect --accept <dir> [--include <glob>]... [--exclude <glob>]... [--no-default-ignore] [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
                         return;
                     }
                 }
@@ -580,8 +614,8 @@ async fn main() {
                 match (opts.pos.first(), opts.pos.get(1)) {
                     (Some(target), Some(dir)) => connect_dial(target, dir, &opts, discovery, None, None).await,
                     _ => {
-                        eprintln!("usage: riftpipe connect <ticket|browser-link|connection-id> <dir> [--signal ws://…] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
-                        eprintln!("       riftpipe connect --accept <dir> [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
+                        eprintln!("usage: riftpipe connect <ticket|browser-link|connection-id> <dir> [--once] [--include <glob>]... [--exclude <glob>]... [--no-default-ignore] [--signal ws://…] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
+                        eprintln!("       riftpipe connect --accept <dir> [--include <glob>]... [--exclude <glob>]... [--no-default-ignore] [--new-board] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
                         return;
                     }
                 }
@@ -673,14 +707,17 @@ async fn main() {
             eprintln!("  riftpipe share <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>] [--print-ticket]");
             eprintln!("                                      # writes the ticket to <file|dir>.ticket; --print-ticket also prints it (it holds the secret: keep it out of logs)");
             eprintln!("  riftpipe join <ticket> <file|dir> [--pipe] [--memory] [--metrics <path>] [--manifest <path>] [--process <path>]");
-            eprintln!("  riftpipe connect <ticket|browser-link|connection-id> <dir> [--signal ws://127.0.0.1:9000] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
+            eprintln!("  riftpipe connect <ticket|browser-link|connection-id> <dir> [--once] [--include <glob>]... [--exclude <glob>]... [--no-default-ignore] [--signal ws://127.0.0.1:9000] [--metrics <path>] [--discovery n0|dht|both] [--pkarr-relay <url>|none]...");
             eprintln!("                                      # tree-sync a dir with a peer. a mesh ticket (from `connect --accept`, or a");
             eprintln!("                                      # browser share link's hex ticket after '#') joins that folder's iroh-gossip");
             eprintln!("                                      # mesh natively — same protocol browsers speak, no signaling server. anything");
             eprintln!("                                      # else is a signaling connection-id — WebRTC via --signal (byte totals on exit)");
+            eprintln!("                                      # --once: sync until verified convergence (including large files), then exit 0");
+            eprintln!("                                      # --include <glob> / --exclude <glob>: repeatable filter rules (last match wins)");
+            eprintln!("                                      # --no-default-ignore (alias --include-ignored): disable built-in ignore list");
             eprintln!("                                      # --restricted [--name <text>]: joins a restricted board and asks for access");
             eprintln!("                                      # automatically — a signed request carrying <text> + a safety code to compare out-of-band");
-            eprintln!("  riftpipe connect --accept <dir> [--new-board] [--restricted | --access <restricted|viewer|editor>] [--grant <device-id>]... [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
+            eprintln!("  riftpipe connect --accept <dir> [--include <glob>]... [--exclude <glob>]... [--no-default-ignore] [--new-board] [--restricted | --access <restricted|viewer|editor>] [--grant <device-id>]... [--discovery n0|dht|both] [--pkarr-relay <url>|none]... [--print-ticket]");
             eprintln!("                                      # host a gossip-mesh swarm for <dir>: writes a mesh ticket to <dir>.ticket that a browser OR CLI");
             eprintln!("                                      # peer joins with `connect <ticket> <dir>` — one protocol, N peers, no signaling.");
             eprintln!("                                      # --print-ticket: also print the ticket (it holds the board secret — logs keep it)");
@@ -986,8 +1023,10 @@ async fn connect_dial(
         let layout = resolve_cli_layout(dir, opts)?;
         let content_root = layout.content_root().to_path_buf();
         let state_dir = layout.state_dir().to_path_buf();
-        let (watcher, rx) = riftpipe::sync::tree::watch_target(layout.target());
+        let path_filter = build_path_filter(&content_root, opts);
+        let (watcher, rx) = riftpipe::sync::tree::watch_target_filtered(layout.target(), path_filter.clone());
         let mut peer = riftpipe::sync::tree::TreePeer::new();
+        peer.set_path_filter(path_filter.clone());
         if layout.is_external() || matches!(layout.target(), riftpipe::sync::layout::ContentTarget::File(_)) {
             peer.set_layout(layout.clone());
         }
@@ -1000,14 +1039,32 @@ async fn connect_dial(
             decoded.addr.id,
             content_root.display()
         );
+        let (confirm_tx, mut confirm_rx) = riftpipe::sync::mesh::confirm_channel();
+        let (progress_tx, progress_rx) = riftpipe::sync::mesh::progress_channel();
+        let mut reporter_rx = progress_rx.clone();
+        let reporter_task = tokio::spawn(async move {
+            let mut last_line: Option<String> = None;
+            loop {
+                let snap = reporter_rx.borrow_and_update().clone();
+                if let Some(line) = format_progress_line(&snap) {
+                    if last_line.as_deref() != Some(line.as_str()) {
+                        eprintln!("{line}");
+                        last_line = Some(line);
+                    }
+                }
+                if reporter_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
         let mut run_opts = riftpipe::sync::mesh::RunOpts::new()
             .with_watch(rx)
-            .with_poll(watcher.is_none());
+            .with_poll(watcher.is_none())
+            .with_path_filter(path_filter)
+            .with_confirm(confirm_tx)
+            .with_progress(progress_tx);
         if layout.is_external() {
             run_opts = run_opts.with_state_dir(state_dir);
-        }
-        if let Some(stop) = shutdown {
-            run_opts = run_opts.with_shutdown(stop);
         }
         if let Some(tx) = telemetry_tx {
             run_opts = run_opts.with_telemetry(tx);
@@ -1016,7 +1073,55 @@ async fn connect_dial(
         if let Some(hint) = decoded.server_hint(allow_dev) {
             run_opts = run_opts.with_server_hint(hint).with_fresh_invite(true);
         }
-        return riftpipe::sync::mesh::join_and_run_with_opts(
+        let once_handle = if opts.once {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let effective_shutdown = match shutdown {
+                Some(ext_stop) => {
+                    let (merged_tx, merged_rx) = tokio::sync::oneshot::channel();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = ext_stop => {}
+                            _ = stop_rx => {}
+                        }
+                        let _ = merged_tx.send(());
+                    });
+                    merged_rx
+                }
+                None => stop_rx,
+            };
+            run_opts = run_opts.with_shutdown(effective_shutdown);
+            let mut once_progress_rx = progress_rx;
+            Some(tokio::spawn(async move {
+                let res = riftpipe::sync::wait_converged(
+                    &mut confirm_rx,
+                    &mut once_progress_rx,
+                    riftpipe::sync::ConvergeOpts::default(),
+                )
+                .await;
+                match &res {
+                    Ok(final_snap) => {
+                        eprintln!(
+                            "[riftpipe] converged — ↑{} files ({}B) ↓{} files ({}B), exiting (--once)",
+                            final_snap.files_sent,
+                            final_snap.bytes_sent,
+                            final_snap.files_received,
+                            final_snap.bytes_received,
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[riftpipe] --once failed: {e}");
+                    }
+                }
+                let _ = stop_tx.send(());
+                res
+            }))
+        } else {
+            if let Some(stop) = shutdown {
+                run_opts = run_opts.with_shutdown(stop);
+            }
+            None
+        };
+        let run_res = riftpipe::sync::mesh::join_and_run_with_opts(
             decoded.board,
             decoded.addr,
             discovery,
@@ -1025,6 +1130,17 @@ async fn connect_dial(
             run_opts,
         )
         .await;
+        reporter_task.abort();
+        if let Some(handle) = once_handle {
+            let once_res = handle.await;
+            run_res?;
+            match once_res {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(e)) => return Err(anyerr(e)),
+                Err(e) => return Err(anyerr(e)),
+            }
+        }
+        return run_res;
     }
     if riftpipe_core::security::ticket::is_prefixed_link(target) {
         return Err(riftpipe::net::anyerr("invalid or unsupported board ticket (t2./inv1.)"));
@@ -1210,7 +1326,9 @@ async fn connect_accept(
     let layout = resolve_cli_layout(dir, opts)?;
     let content_root = layout.content_root().to_path_buf();
     let state_dir = layout.state_dir().to_path_buf();
+    let path_filter = build_path_filter(&content_root, opts);
     let mut peer = tree::TreePeer::new();
+    peer.set_path_filter(path_filter.clone());
     if layout.is_external() || matches!(layout.target(), riftpipe::sync::layout::ContentTarget::File(_)) {
         peer.set_layout(layout.clone());
     }
@@ -1222,7 +1340,7 @@ async fn connect_accept(
     let host = mesh::load_or_create_host(&state_dir, opts.new_board)?;
     let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&host.board);
     apply_auth(&mut peer, &state_dir, opts, AuthRole::Host { resuming }, binding)?; // founder: genesis + any --grant ids
-    let (watcher, rx) = tree::watch_target(layout.target());
+    let (watcher, rx) = tree::watch_target_filtered(layout.target(), path_filter.clone());
 
     // Go online (best-effort relay home) so the ticket dials cross-network.
     let Some(session) = (match shutdown.as_mut() {
@@ -1251,7 +1369,10 @@ async fn connect_accept(
     );
     eprintln!("hosting {} on the gossip mesh (sealed); waiting for peers...", dir);
 
-    let mut run_opts = mesh::RunOpts::new().with_watch(rx).with_poll(watcher.is_none());
+    let mut run_opts = mesh::RunOpts::new()
+        .with_watch(rx)
+        .with_poll(watcher.is_none())
+        .with_path_filter(path_filter);
     if layout.is_external() {
         run_opts = run_opts.with_state_dir(state_dir);
     }
@@ -1888,5 +2009,182 @@ fn demo_text() {
         "  converged: {}",
         if a.content() == b.content() { "YES" } else { "NO" }
     );
+}
+
+fn validate_connect_opts(opts: &Opts) -> Result<(), &'static str> {
+    if opts.accept && opts.once {
+        return Err("--once is only supported when joining a board: riftpipe connect <ticket> <dir> --once");
+    }
+    Ok(())
+}
+
+fn build_path_filter(content_root: &std::path::Path, opts: &Opts) -> riftpipe_core::sync::PathFilter {
+    let filter_cfg = riftpipe_core::sync::filter::PathFilterConfig {
+        no_default_ignore: opts.no_default_ignore,
+        ignore_file_rules: Vec::new(),
+        exclude_patterns: opts.exclude.clone(),
+        include_patterns: opts.include.clone(),
+    };
+    riftpipe::sync::tree::filter::load_path_filter(content_root, &filter_cfg)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_progress_line(snap: &riftpipe_core::sync::SyncProgressSnapshot) -> Option<String> {
+    use riftpipe_core::sync::progress::TransferDirection;
+    use riftpipe_core::sync::telemetry::ConnKind;
+    if snap.files_sent == 0
+        && snap.files_received == 0
+        && snap.bytes_sent == 0
+        && snap.bytes_received == 0
+        && snap.in_flight.is_empty()
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if snap.files_received > 0 || snap.bytes_received > 0 {
+        parts.push(format!(
+            "↓{} files ({})",
+            snap.files_received,
+            format_bytes(snap.bytes_received)
+        ));
+    }
+    if snap.files_sent > 0 || snap.bytes_sent > 0 {
+        parts.push(format!(
+            "↑{} files ({})",
+            snap.files_sent,
+            format_bytes(snap.bytes_sent)
+        ));
+    }
+    if let Some(first) = snap.in_flight.first() {
+        let pct = if first.total_bytes > 0 {
+            ((first.transferred_bytes as u128 * 100) / first.total_bytes as u128).min(100)
+        } else {
+            100
+        };
+        let arrow = match first.direction {
+            TransferDirection::Receiving => "↓",
+            TransferDirection::Sending => "↑",
+        };
+        parts.push(format!(
+            "{arrow}{} {pct}% ({}/{} chunks)",
+            first.path, first.chunks_done, first.chunks_total
+        ));
+    }
+    if !snap.peers.is_empty() {
+        let kind_label = if snap.peers.iter().any(|p| p.conn_kind == ConnKind::Direct) {
+            "direct"
+        } else if snap.peers.iter().any(|p| p.conn_kind == ConnKind::Relay) {
+            "relay"
+        } else {
+            "unknown"
+        };
+        let noun = if snap.peers.len() == 1 { "peer" } else { "peers" };
+        parts.push(format!("{} {noun} ({kind_label})", snap.peers.len()));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("[riftpipe] {}", parts.join(" | ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use riftpipe_core::sync::progress::{InFlightFile, PeerProgress, SyncProgressSnapshot, TransferDirection};
+    use riftpipe_core::sync::telemetry::ConnKind;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_ergonomics_flags_and_aliases() {
+        let opts = parse(&s(&[
+            "riftpipe",
+            "connect",
+            "t2.abc",
+            "/tmp/dst",
+            "--include",
+            "*.env",
+            "--include",
+            "dist/**",
+            "--exclude",
+            "*.bak",
+            "--no-default-ignore",
+            "--once",
+        ]));
+        assert_eq!(opts.pos, vec!["t2.abc", "/tmp/dst"]);
+        assert_eq!(opts.include, vec!["*.env", "dist/**"]);
+        assert_eq!(opts.exclude, vec!["*.bak"]);
+        assert!(opts.no_default_ignore);
+        assert!(opts.once);
+
+        let alias = parse(&s(&[
+            "riftpipe",
+            "connect",
+            "t2.abc",
+            "/tmp/dst",
+            "--include-ignored",
+        ]));
+        assert!(alias.no_default_ignore);
+        assert!(!alias.once);
+    }
+
+    #[test]
+    fn validate_connect_opts_rejects_accept_with_once() {
+        let bad = parse(&s(&["riftpipe", "connect", "--accept", "/tmp/src", "--once"]));
+        assert!(validate_connect_opts(&bad).is_err());
+
+        let ok_join = parse(&s(&["riftpipe", "connect", "t2.abc", "/tmp/dst", "--once"]));
+        assert!(validate_connect_opts(&ok_join).is_ok());
+
+        let ok_accept = parse(&s(&["riftpipe", "connect", "--accept", "/tmp/src"]));
+        assert!(validate_connect_opts(&ok_accept).is_ok());
+    }
+
+    #[test]
+    fn format_progress_line_renders_in_flight_and_peer_kind() {
+        assert_eq!(format_progress_line(&SyncProgressSnapshot::default()), None);
+        let snap = SyncProgressSnapshot {
+            files_received: 2,
+            bytes_received: 18 * 1024 * 1024,
+            in_flight: vec![InFlightFile {
+                path: "assets/model.bin".to_string(),
+                direction: TransferDirection::Receiving,
+                total_bytes: 52 * 1024 * 1024,
+                transferred_bytes: 18 * 1024 * 1024,
+                chunks_done: 37,
+                chunks_total: 104,
+            }],
+            peers: vec![PeerProgress {
+                peer_id: [1u8; 32],
+                conn_kind: ConnKind::Direct,
+                bytes_sent: 0,
+                bytes_received: 18 * 1024 * 1024,
+                in_sync: false,
+            }],
+            ..SyncProgressSnapshot::default()
+        };
+        let line = format_progress_line(&snap).expect("progress line");
+        assert!(line.contains("↓2 files (18.0 MiB)"), "line was {line}");
+        assert!(line.contains("assets/model.bin 34% (37/104 chunks)"), "line was {line}");
+        assert!(line.contains("1 peer (direct)"), "line was {line}");
+    }
 }
 
