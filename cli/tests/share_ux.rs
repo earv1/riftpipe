@@ -3,9 +3,10 @@
 //! and `riftpipe peers list|revoke`).
 //!
 //! All tests run strictly against `env!("CARGO_BIN_EXE_riftpipe")` with an
-//! in-process loopback `iroh_relay::server::Server`, `LocalPkarrRelay`, and
-//! isolated `RIFTPIPE_CONFIG_DIR` / `RIFTPIPE_SECRETS_DIR` / `RIFTPIPE_DATA_DIR`
-//! directories — zero external network traffic and zero OS keychain interaction.
+//! in-process loopback `iroh_relay::server::Server`, `LocalPkarrRelay`, an
+//! isolated `RIFTPIPE_CONFIG_DIR`, `RIFTPIPE_KEYSTORE=file`, and
+//! `RIFTPIPE_PORTMAPPER=off` — zero external network/LAN probes and zero OS
+//! keychain interaction.
 
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -36,8 +37,6 @@ struct HermeticEnv {
     pkarr_url: String,
     root: PathBuf,
     config_dir: PathBuf,
-    secrets_dir: PathBuf,
-    data_dir: PathBuf,
 }
 
 impl HermeticEnv {
@@ -61,11 +60,7 @@ impl HermeticEnv {
             rand::random::<u64>()
         ));
         let config_dir = root.join("config");
-        let secrets_dir = root.join("secrets");
-        let data_dir = root.join("data");
         std::fs::create_dir_all(&config_dir).expect("create config_dir");
-        std::fs::create_dir_all(&secrets_dir).expect("create secrets_dir");
-        std::fs::create_dir_all(&data_dir).expect("create data_dir");
 
         Self {
             relay_server: Some(relay_server),
@@ -74,8 +69,6 @@ impl HermeticEnv {
             pkarr_url,
             root,
             config_dir,
-            secrets_dir,
-            data_dir,
         }
     }
 
@@ -97,8 +90,8 @@ impl HermeticEnv {
     fn base_cmd(&self) -> Command {
         let mut cmd = Command::new(bin());
         cmd.env("RIFTPIPE_CONFIG_DIR", &self.config_dir)
-            .env("RIFTPIPE_SECRETS_DIR", &self.secrets_dir)
-            .env("RIFTPIPE_DATA_DIR", &self.data_dir)
+            .env("RIFTPIPE_KEYSTORE", "file")
+            .env("RIFTPIPE_PORTMAPPER", "off")
             .env_remove("RIFTPIPE_IROH_RELAY")
             .env_remove("RIFTPIPE_IROH_PKARR");
         cmd
@@ -120,23 +113,7 @@ impl HermeticEnv {
     }
 
     async fn run(&self, args: &[&str], cwd: Option<&Path>) -> Output {
-        let mut cmd = self.base_cmd();
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
-        let desc = format!("riftpipe {}", args.join(" "));
-        tokio::time::timeout(
-            CMD_TIMEOUT,
-            tokio::task::spawn_blocking(move || cmd.output()),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("command timed out after {CMD_TIMEOUT:?}: {desc}"))
-        .expect("spawn_blocking join")
-        .unwrap_or_else(|e| panic!("failed to execute {desc}: {e}"))
+        self.spawn_bg(args, cwd).wait_output(CMD_TIMEOUT).await
     }
 
     async fn shutdown(mut self) {
@@ -159,8 +136,8 @@ struct ChildGuard {
     desc: String,
     stdout_buf: Arc<Mutex<String>>,
     stderr_buf: Arc<Mutex<String>>,
-    _stdout_thread: Option<std::thread::JoinHandle<()>>,
-    _stderr_thread: Option<std::thread::JoinHandle<()>>,
+    stdout_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ChildGuard {
@@ -201,8 +178,8 @@ impl ChildGuard {
             desc,
             stdout_buf,
             stderr_buf,
-            _stdout_thread: stdout_thread,
-            _stderr_thread: stderr_thread,
+            stdout_thread,
+            stderr_thread,
         }
     }
 
@@ -296,6 +273,22 @@ impl ChildGuard {
                 self.stderr_snapshot()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    /// Wait for the child to exit cleanly within `timeout`, join pipe drainers,
+    /// and return its full [`Output`]. On timeout, `Drop` kills and reaps the child.
+    async fn wait_output(mut self, timeout: Duration) -> Output {
+        let status = self.wait_exit(timeout).await;
+        if let Some(t) = self.stdout_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.stderr_thread.take() {
+            let _ = t.join();
+        }
+        Output {
+            status,
+            stdout: self.stdout_snapshot().into_bytes(),
+            stderr: self.stderr_snapshot().into_bytes(),
         }
     }
 }
