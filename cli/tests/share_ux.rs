@@ -195,16 +195,24 @@ impl ChildGuard {
         self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
     }
 
-    /// Wait until stdout parses as a complete JSON object.
+    /// Wait until stdout contains a complete top-level JSON object (skipping any
+    /// interleaved `SYNCED:` / `DELETED:` breadcrumb lines emitted by `TreePeer`).
     async fn wait_stdout_json(&mut self, timeout: Duration) -> serde_json::Value {
         let deadline = Instant::now() + timeout;
         loop {
             let out = self.stdout_snapshot();
-            if let Some(Ok(val)) = serde_json::Deserializer::from_str(&out)
-                .into_iter::<serde_json::Value>()
-                .next()
-            {
-                return val;
+            for (idx, _) in out.match_indices('{') {
+                if idx > 0 && !out.as_bytes()[idx - 1].is_ascii_whitespace() {
+                    continue;
+                }
+                if let Some(Ok(val)) = serde_json::Deserializer::from_str(&out[idx..])
+                    .into_iter::<serde_json::Value>()
+                    .next()
+                {
+                    if val.is_object() {
+                        return val;
+                    }
+                }
             }
             if let Some(status) = self.try_exit_status() {
                 panic!(
