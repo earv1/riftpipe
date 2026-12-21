@@ -37,7 +37,7 @@ kubectl create secret generic riftpipe-server-secret \
 ## Usage
 
 Create an overlay `kustomization.yaml` referencing this directory, pinning a
-release tag (e.g. `0.1.23`), and patching the hostnames in `deployment.yaml`,
+release tag (e.g. `v0.1.23`), and patching the hostnames in `deployment.yaml`,
 `httpscaledobject.yaml`, and `ingress.yaml`:
 
 ```yaml
@@ -48,7 +48,7 @@ resources:
   - https://github.com/earv1/riftpipe//deploy/k8s?ref=v0.1.23
 images:
   - name: ghcr.io/earv1/riftpipe-server
-    newTag: "0.1.23"
+    newTag: "v0.1.23"
 ```
 
 To run **always-on** without KEDA, omit `httpscaledobject.yaml`, point the
