@@ -81,6 +81,14 @@ features = [
     "WritableStream",
     "File",
     "Blob",
+    "Request",
+    "RequestInit",
+    "RequestCredentials",
+    "RequestRedirect",
+    "Headers",
+    "Response",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
 ]
 
 [dev-dependencies]

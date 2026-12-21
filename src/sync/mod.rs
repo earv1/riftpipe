@@ -57,6 +57,8 @@ pub mod telemetry_postgres;
 pub mod telemetry_producer;
 #[cfg(feature = "tree")]
 pub mod tree;
+#[cfg(feature = "server")]
+pub mod wake_client;
 #[cfg(feature = "manifest")]
 pub mod workspace;
 

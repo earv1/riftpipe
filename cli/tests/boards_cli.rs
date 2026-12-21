@@ -1080,6 +1080,7 @@ fn status_shows_each_boards_link() {
         connected_since: Some(now - 30),
         last_peer_at: None,
         blocked: None,
+        last_server_sync_ms: None,
     };
     let b = SyncStatus {
         state: "reconnecting".into(),
@@ -1135,6 +1136,7 @@ fn status_json_reports_each_boards_topic_and_health() {
         connected_since: Some(now - 30),
         last_peer_at: None,
         blocked: None,
+        last_server_sync_ms: None,
     };
     std::fs::write(root.join("a").join(SYNC_FILE), serde_json::to_vec(&a).unwrap()).unwrap();
     let _a_lock = riftpipe::sync::control::lock_peer(&root.join("a")).unwrap();

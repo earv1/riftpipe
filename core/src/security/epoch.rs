@@ -310,6 +310,11 @@ impl EpochBook {
         self.directory.insert(req.device_id, req.enc_pub);
         true
     }
+    /// Record a device's X25519 encryption key from a trusted out-of-band source
+    /// (for example, the board server's `GET /info` response during admin enrollment).
+    pub fn learn_enc_pub(&mut self, device: DeviceId, enc_pub: EncPublic) {
+        self.directory.insert(device, enc_pub);
+    }
 
     /// Ingest one announce. Accepted only if signed by a current Admin in `trust`;
     /// a valid signature from a not-(yet)-Admin is held in `pending` and retried by

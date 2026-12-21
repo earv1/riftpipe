@@ -272,6 +272,173 @@ pub fn open_head_state(
     let updated_ms = u64::from_be_bytes(pt[32..40].try_into().ok()?);
     Some(StatePayload { state_digest, updated_ms })
 }
+/// Result of fetching and comparing the public head object against local board state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadCheck {
+    /// Server head matches local auth and state digests (carries server's `updated_ms`).
+    UpToDate { updated_ms: u64 },
+    /// Server head differs from local state (or 404 / unreadable inner box) — wake is needed.
+    NeedsWake,
+    /// `Admit::Pending` joiner whose `auth_digest` matches the server's — no new grant/epoch.
+    PendingNoChange,
+    /// Head object could not be checked (no `head_base_url`, network/5xx error, or bad outer blob).
+    Unavailable,
+}
+
+/// Build the public head object URL `{head_base_url}/{head_id_hex}` (stripping trailing slashes).
+pub fn head_object_url(head_base_url: &str, board: &BoardSecret) -> String {
+    format!("{}/{}", head_base_url.trim_end_matches('/'), head_id_hex(board))
+}
+
+/// Evaluate a fetched public head blob against local board state (`docs/server.md` §2).
+///
+/// - Invalid length or outer AEAD failure returns [`HeadCheck::Unavailable`].
+/// - For `is_pending == true` (`Admit::Pending` joiners or revoked devices), compares only the
+///   outer `auth_digest` (requiring an established local `TrustLog` founder so first-open joiners
+///   always wake to pull `TrustLog` and deposit their `JoinRequest`).
+/// - For admitted / open peers, compares both `auth_digest` and the inner `state_digest`
+///   (decrypted under `epochs.latest_held()` on `Restricted` or `BoardSecret` on Open).
+pub fn evaluate_head_blob(
+    blob: &[u8],
+    board: &BoardSecret,
+    mode: AccessMode,
+    trust: &TrustLog,
+    epochs: &EpochBook,
+    state_input: &HeadStateInput,
+    is_pending: bool,
+) -> HeadCheck {
+    let Some(outer) = open_head_outer(board, blob) else {
+        return HeadCheck::Unavailable;
+    };
+    let local_auth = auth_digest(board, trust, epochs);
+    if is_pending {
+        return if trust.founder().is_some() && outer.auth_digest == local_auth {
+            HeadCheck::PendingNoChange
+        } else {
+            HeadCheck::NeedsWake
+        };
+    }
+    if outer.auth_digest != local_auth {
+        return HeadCheck::NeedsWake;
+    }
+    let Some(payload) = open_head_state(board, mode, &outer, epochs) else {
+        return HeadCheck::NeedsWake;
+    };
+    let epoch_key = if mode.seals_content() {
+        epochs.latest_held().and_then(|(_, eid)| epochs.epoch_key(eid))
+    } else {
+        None
+    };
+    let local_state = state_digest(board, mode, epoch_key, &local_auth, state_input);
+    if payload.state_digest == local_state {
+        HeadCheck::UpToDate { updated_ms: payload.updated_ms }
+    } else {
+        HeadCheck::NeedsWake
+    }
+}
+/// Pre-computed, `Send + Sync + Clone` snapshot of local board state for async head-check
+/// evaluation (avoids borrowing or cloning `Syncer`/`TrustLog`/`EpochBook` across `.await`).
+#[derive(Clone, Debug)]
+pub struct HeadCheckSnapshot {
+    pub board: BoardSecret,
+    pub mode: AccessMode,
+    pub has_founder: bool,
+    pub local_auth: [u8; 32],
+    pub local_state: [u8; 32],
+    pub latest_epoch: Option<(EpochId, EpochKey)>,
+    pub is_pending: bool,
+}
+
+impl HeadCheckSnapshot {
+    pub fn capture(
+        board: BoardSecret,
+        mode: AccessMode,
+        trust: &TrustLog,
+        epochs: Option<&EpochBook>,
+        state_input: &HeadStateInput,
+        is_pending: bool,
+    ) -> Self {
+        let trust_ids = trust.applied_entry_ids();
+        let announce_ids = epochs.map(EpochBook::accepted_announce_ids).unwrap_or_default();
+        let bytes = postcard::to_allocvec(&("riftpipe-head-auth-v1", &trust_ids, &announce_ids))
+            .expect("encode head auth input");
+        let local_auth = *blake3::keyed_hash(&head_auth_mac_key(&board), &bytes).as_bytes();
+        let latest_epoch = epochs.and_then(|book| {
+            let (_, eid) = book.latest_held()?;
+            let ek = book.epoch_key(eid)?;
+            Some((eid, *ek))
+        });
+        let epoch_key = if mode.seals_content() {
+            latest_epoch.as_ref().map(|(_, ek)| ek)
+        } else {
+            None
+        };
+        let local_state = state_digest(&board, mode, epoch_key, &local_auth, state_input);
+        Self {
+            board,
+            mode,
+            has_founder: trust.founder().is_some(),
+            local_auth,
+            local_state,
+            latest_epoch,
+            is_pending,
+        }
+    }
+
+    pub fn evaluate(&self, blob: &[u8]) -> HeadCheck {
+        let Some(outer) = open_head_outer(&self.board, blob) else {
+            return HeadCheck::Unavailable;
+        };
+        if self.is_pending {
+            return if self.has_founder && outer.auth_digest == self.local_auth {
+                HeadCheck::PendingNoChange
+            } else {
+                HeadCheck::NeedsWake
+            };
+        }
+        if outer.auth_digest != self.local_auth {
+            return HeadCheck::NeedsWake;
+        }
+        let state_key = if !self.mode.seals_content() {
+            if outer.epoch_id != [0u8; 8] {
+                return HeadCheck::NeedsWake;
+            }
+            open_state_aead_key(&self.board)
+        } else {
+            let Some((latest_eid, ref ek)) = self.latest_epoch else {
+                return HeadCheck::NeedsWake;
+            };
+            if outer.epoch_id != latest_eid {
+                return HeadCheck::NeedsWake;
+            }
+            epoch_state_aead_key(ek)
+        };
+        let (nonce_bytes, ct) = outer.state_box.split_at(NONCE_LEN);
+        let Ok(nonce) = XNonce::try_from(nonce_bytes) else {
+            return HeadCheck::NeedsWake;
+        };
+        let aad = inner_aad(&head_id(&self.board), &outer.epoch_id, &outer.auth_digest);
+        let Ok(pt) = XChaCha20Poly1305::new(&Key::from(state_key))
+            .decrypt(&nonce, Payload { msg: ct, aad: &aad })
+        else {
+            return HeadCheck::NeedsWake;
+        };
+        if pt.len() != STATE_PAYLOAD_LEN {
+            return HeadCheck::NeedsWake;
+        }
+        let mut sd = [0u8; 32];
+        sd.copy_from_slice(&pt[..32]);
+        let Ok(ms_bytes) = pt[32..40].try_into() else {
+            return HeadCheck::NeedsWake;
+        };
+        let updated_ms = u64::from_be_bytes(ms_bytes);
+        if sd == self.local_state {
+            HeadCheck::UpToDate { updated_ms }
+        } else {
+            HeadCheck::NeedsWake
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -582,5 +749,72 @@ mod tests {
             b.receive(msg);
         }
         assert_eq!(a.sync_digest(), b.sync_digest());
+    }
+    #[test]
+    fn evaluate_head_blob_matches_open_restricted_and_pending() {
+        let (board, _admin, _member, trust, admin_eb, member_eb) = setup_restricted_with_two_members();
+        let mut s = Syncer::new("peer");
+        let _ = s.local_text("note.md", "hello\n").unwrap();
+        let input = s.head_state_input();
+        let ad = auth_digest(&board, &trust, &admin_eb);
+        let (_, eid) = admin_eb.latest_held().unwrap();
+        let ek = admin_eb.epoch_key(eid).unwrap();
+        let sd = state_digest(&board, AccessMode::Restricted, Some(ek), &ad, &input);
+        let blob = seal_head(&board, AccessMode::Restricted, Some((eid, ek)), ad, sd, 12_345);
+
+        // Admitted member matches both auth and state digests -> UpToDate.
+        assert_eq!(
+            evaluate_head_blob(&blob, &board, AccessMode::Restricted, &trust, &member_eb, &input, false),
+            HeadCheck::UpToDate { updated_ms: 12_345 }
+        );
+
+        // Divergent local edit -> NeedsWake.
+        let _ = s.local_text("note.md", "hello edited\n").unwrap();
+        assert_eq!(
+            evaluate_head_blob(
+                &blob,
+                &board,
+                AccessMode::Restricted,
+                &trust,
+                &member_eb,
+                &s.head_state_input(),
+                false,
+            ),
+            HeadCheck::NeedsWake
+        );
+
+        // Pending joiner who already synced TrustLog sees matching auth_digest -> PendingNoChange.
+        let outsider = DeviceKey::from_seed(&[99; 32]);
+        let mut outsider_eb = EpochBook::new(&outsider);
+        for a in admin_eb.announces() {
+            outsider_eb.ingest(a.clone(), &trust);
+        }
+        assert_eq!(
+            evaluate_head_blob(&blob, &board, AccessMode::Restricted, &trust, &outsider_eb, &input, true),
+            HeadCheck::PendingNoChange
+        );
+
+        // Fresh pending joiner with empty TrustLog -> NeedsWake.
+        let empty_trust = TrustLog::new();
+        assert_eq!(
+            evaluate_head_blob(
+                &blob,
+                &board,
+                AccessMode::Restricted,
+                &empty_trust,
+                &EpochBook::new(&outsider),
+                &input,
+                true,
+            ),
+            HeadCheck::NeedsWake
+        );
+
+        // Corrupt blob -> Unavailable.
+        let mut bad = blob;
+        bad[0] ^= 0xff;
+        assert_eq!(
+            evaluate_head_blob(&bad, &board, AccessMode::Restricted, &trust, &member_eb, &input, false),
+            HeadCheck::Unavailable
+        );
     }
 }

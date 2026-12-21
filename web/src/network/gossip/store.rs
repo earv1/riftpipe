@@ -8,13 +8,13 @@ use crate::sync::recovery::RecoveryLock;
 use crate::sync::recovery::with_recovery_lock;
 use riftpipe_core::network::reconnect::PeerBook;
 use riftpipe_core::security::auth_session::{
-    evaluate_trust_action, ordered_auth as core_ordered_auth, AuthConfig, AuthSession,
-    TrustAction as CoreTrustAction, TrustDraftInput,
+    evaluate_trust_action, ordered_auth_with_dev as core_ordered_auth_with_dev, AuthConfig,
+    AuthSession, TrustAction as CoreTrustAction, TrustDraftInput,
 };
 use riftpipe_core::security::auth_store::{announce_id, trust_id, union_by};
 use riftpipe_core::security::epoch::{AccessMode, EpochAnnounce};
 use riftpipe_core::security::identity::{
-    BoardBinding, ClaimDelegation, DeviceKey, TrustEntry, TrustLog,
+    BoardBinding, ClaimDelegation, DeviceKey, ServerSpec, TrustEntry, TrustLog,
 };
 use riftpipe_core::security::onboard::JoinRequest;
 use riftpipe_core::security::passkey::{PasskeyAssertion, PasskeyCredential};
@@ -64,7 +64,12 @@ impl InstalledTrust {
 }
 
 pub(super) fn ordered_auth(binding: BoardBinding, seed: [u8; 32], entries: &[TrustEntry]) -> Result<Auth, JsValue> {
-    let session = core_ordered_auth(binding, DeviceKey::from_seed(&seed), entries)
+    let session = core_ordered_auth_with_dev(
+        binding,
+        DeviceKey::from_seed(&seed),
+        entries,
+        crate::wake::allow_dev_urls(),
+    )
         .map_err(|e| storage_error(&e))?;
     Ok(Auth::from_session(session))
 }
@@ -79,6 +84,7 @@ pub(super) async fn load_trust_locked(lock: &RecoveryLock, binding: BoardBinding
     if state.accepted_trust().is_none() {
         // Seed once from supported localStorage trust; the v1 text journal is not migrated.
         let mut a = AuthSession::with_identity(DeviceKey::from_seed(&[0; 32]), binding, AuthConfig::browser());
+        a.set_allow_dev_urls(crate::wake::allow_dev_urls());
         for e in load_trust_entries(&binding, &device, false) { a.add_trust(e); }
         let seeded = a.trust_entries().to_vec();
         state = lock.update(device, move |s| {
@@ -89,7 +95,12 @@ pub(super) async fn load_trust_locked(lock: &RecoveryLock, binding: BoardBinding
     if let Some(intent) = state.prepared_revoke() {
         let intent = intent.clone();
         state = lock.update(device, move |s| {
-            let mut a = core_ordered_auth(binding, DeviceKey::from_seed(&[0; 32]), s.accepted_trust().expect("initialized trust"))
+            let mut a = core_ordered_auth_with_dev(
+                binding,
+                DeviceKey::from_seed(&[0; 32]),
+                s.accepted_trust().expect("initialized trust"),
+                crate::wake::allow_dev_urls(),
+            )
                 .map_err(|e| storage_error(&e))?;
             a.add_trust(intent.entry.clone());
             if !a.trust().holds(&intent.entry) { return Err(storage_error("prepared revoke not authorized")); }
@@ -112,6 +123,8 @@ pub(super) enum TrustAction {
     Access(AccessMode),
     ClaimPasskey(PasskeyCredential),
     LinkPasskey { cred_id: Vec<u8>, nonce: [u8; 16], assertion: PasskeyAssertion },
+    AddServer(ServerSpec),
+    ClearServer,
 }
 
 pub(super) async fn update_trust_locked(
@@ -179,6 +192,8 @@ pub(super) async fn update_trust_locked(
             TrustAction::LinkPasskey { cred_id, nonce, assertion } => {
                 CoreTrustAction::LinkByPasskey { cred_id, nonce, assertion }
             }
+            TrustAction::AddServer(spec) => CoreTrustAction::AddServer(spec),
+            TrustAction::ClearServer => CoreTrustAction::ClearServer,
             TrustAction::Revoke(_) => unreachable!(),
         };
         let outcome = evaluate_trust_action(TrustDraftInput {
@@ -190,6 +205,7 @@ pub(super) async fn update_trust_locked(
             deferred,
             action: core_action,
             nonces: [Auth::fresh_nonce(), Auth::fresh_nonce()],
+            allow_dev_urls: crate::wake::allow_dev_urls(),
         })
         .map_err(|e| storage_error(&e))?;
         deferred = outcome.deferred;

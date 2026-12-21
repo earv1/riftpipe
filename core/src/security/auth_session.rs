@@ -19,9 +19,10 @@ use crate::security::epoch::{
     OpenError, Writer,
 };
 use crate::security::identity::{
-    passkey_link_challenge, BoardBinding, ClaimDelegation, DeviceId, DeviceKey, Role, TrustEntry,
-    TrustLog,
+    passkey_link_challenge, BoardBinding, ClaimDelegation, DeviceId, DeviceKey, Role, ServerSpec,
+    TrustEntry, TrustLog,
 };
+use crate::security::keywrap::EncPublic;
 use crate::security::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
 use crate::security::passkey::{PasskeyAssertion, PasskeyCredential};
 use crate::sync::outqueue::Scope;
@@ -115,6 +116,8 @@ pub enum TrustAction {
         nonce: [u8; 16],
         assertion: PasskeyAssertion,
     },
+    AddServer(ServerSpec),
+    ClearServer,
 }
 
 /// Informational/diagnostic events emitted by `AuthSession` for platform shells to log
@@ -475,6 +478,14 @@ impl AuthSession {
 
     pub fn trust(&self) -> &TrustLog {
         &self.trust
+    }
+    pub fn allow_dev_urls(&self) -> bool {
+        self.trust.allow_dev_urls()
+    }
+    pub fn learn_enc_pub(&mut self, device: DeviceId, pubkey: EncPublic) {
+        if let Some(ep) = &mut self.epochs {
+            ep.learn_enc_pub(device, pubkey);
+        }
     }
 
     pub fn trust_entries(&self) -> &[TrustEntry] {
@@ -1397,6 +1408,94 @@ impl AuthSession {
         Some(self.apply_prepared_access(entry, mode))
     }
 
+    /// Admin action: register an on-demand board server on a claimed board.
+    /// Records the server's X25519 `enc_pub`, grants `spec.device_id` `Role::Member`
+    /// if not already authorized, appends `TrustEntry::Server { server: Some(spec) }`,
+    /// and runs `after_trust_change` (which wraps the current epoch key for the server).
+    pub fn add_server(
+        &mut self,
+        spec: ServerSpec,
+        enc_pub: EncPublic,
+        nonce_grant: [u8; 16],
+        nonce_server: [u8; 16],
+    ) -> Option<AuthEffects> {
+        if self.identity.is_none() || !self.is_admin() {
+            return None;
+        }
+        let board = self.binding.as_ref()?.topic;
+        if !spec.validate_urls(self.trust.allow_dev_urls()) {
+            return None;
+        }
+        let before = self.view_key();
+        let was_held = self.writes_held();
+        let mut effects = AuthEffects::default();
+
+        if let Some(book) = self.epochs.as_mut() {
+            book.learn_enc_pub(spec.device_id, enc_pub);
+        }
+
+        if !self.trust.is_authorized(&spec.device_id) && self.trust.founder() != Some(spec.device_id) {
+            let grant = self
+                .identity
+                .as_ref()?
+                .grant(spec.device_id, Role::Member, nonce_grant);
+            self.add_trust_inner(grant.clone(), &mut effects);
+            effects.push_swarm(MeshMsg::Trust(grant));
+        }
+
+        let clock = self.trust.next_server_clock();
+        let server_entry = self
+            .identity
+            .as_ref()?
+            .set_server(&board, Some(spec), clock, nonce_server);
+        if !self.add_trust_inner(server_entry.clone(), &mut effects) {
+            return None;
+        }
+        effects.push_swarm(MeshMsg::Trust(server_entry));
+        effects.merge(self.after_trust_change_inner(was_held));
+        Some(self.finish_effects(&before, effects))
+    }
+
+    /// Admin action: remove the active on-demand board server.
+    /// Appends `TrustEntry::Server { server: None }`, revokes the server's `device_id`
+    /// (unless it is the founder), and runs `after_trust_change` (which rotates the epoch).
+    pub fn remove_server(
+        &mut self,
+        nonce_revoke: [u8; 16],
+        nonce_server: [u8; 16],
+    ) -> Option<AuthEffects> {
+        if self.identity.is_none() || !self.is_admin() {
+            return None;
+        }
+        let board = self.binding.as_ref()?.topic;
+        let server_device = self.trust.server()?.device_id;
+        let before = self.view_key();
+        let was_held = self.writes_held();
+        let mut effects = AuthEffects::default();
+
+        let clock = self.trust.next_server_clock();
+        let clear_entry = self
+            .identity
+            .as_ref()?
+            .set_server(&board, None, clock, nonce_server);
+        if !self.add_trust_inner(clear_entry.clone(), &mut effects) {
+            return None;
+        }
+        effects.push_swarm(MeshMsg::Trust(clear_entry));
+
+        if self.trust.founder() != Some(server_device) && self.trust.is_authorized(&server_device) {
+            let revoke = self
+                .identity
+                .as_ref()?
+                .revoke(server_device, nonce_revoke);
+            self.add_trust_inner(revoke.clone(), &mut effects);
+            effects.push_swarm(MeshMsg::Trust(revoke));
+        }
+
+        effects.merge(self.after_trust_change_inner(was_held));
+        Some(self.finish_effects(&before, effects))
+    }
+
     /// Register `cred` as a board passkey conferring Admin.
     pub fn register_passkey(
         &mut self,
@@ -1555,7 +1654,18 @@ pub fn ordered_auth(
     identity: DeviceKey,
     entries: &[TrustEntry],
 ) -> Result<AuthSession, String> {
+    ordered_auth_with_dev(binding, identity, entries, false)
+}
+
+/// Same as [`ordered_auth`], with explicit `allow_dev_urls` for local-development server URLs.
+pub fn ordered_auth_with_dev(
+    binding: BoardBinding,
+    identity: DeviceKey,
+    entries: &[TrustEntry],
+    allow_dev_urls: bool,
+) -> Result<AuthSession, String> {
     let mut session = AuthSession::with_identity(identity, binding, AuthConfig::browser());
+    session.set_allow_dev_urls(allow_dev_urls);
     for e in entries {
         let n = session.trust_entries().len();
         session.add_trust(e.clone());
@@ -1577,6 +1687,7 @@ pub struct TrustDraftInput<'a> {
     pub deferred: Vec<TrustEntry>,
     pub action: TrustAction,
     pub nonces: [[u8; 16]; 2],
+    pub allow_dev_urls: bool,
 }
 
 /// Pure result of evaluating a non-`Revoke` [`TrustAction`] over an authoritative trust log.
@@ -1602,7 +1713,12 @@ pub struct TrustDraftOutcome {
 /// trust ledger (used by browser `update_trust_locked` under `RecoveryLock`).
 pub fn evaluate_trust_action(input: TrustDraftInput<'_>) -> Result<TrustDraftOutcome, String> {
     let device = input.identity.id();
-    let mut draft = ordered_auth(input.binding, input.identity, input.accepted_entries)?;
+    let mut draft = ordered_auth_with_dev(
+        input.binding,
+        input.identity,
+        input.accepted_entries,
+        input.allow_dev_urls,
+    )?;
     draft.claimed_hint = input.claimed_hint;
     draft.delegation = input.delegation;
 
@@ -1658,11 +1774,32 @@ pub fn evaluate_trust_action(input: TrustDraftInput<'_>) -> Result<TrustDraftOut
                 deferred.push(entry);
             }
         }
+        TrustAction::AddServer(spec) if draft.is_admin() => {
+            let board = input.binding.topic;
+            if let Some(key) = draft.identity().map(|k| DeviceKey::from_seed(&k.seed())) {
+                if !draft.trust().is_authorized(&spec.device_id) {
+                    let grant = key.grant(spec.device_id, Role::Member, input.nonces[0]);
+                    draft.add_trust(grant.clone());
+                    proposed.push(grant);
+                }
+                let clock = draft.trust().next_server_clock();
+                proposed.push(key.set_server(&board, Some(spec), clock, input.nonces[1]));
+            }
+        }
+        TrustAction::ClearServer if draft.is_admin() && draft.trust().server().is_some() => {
+            let board = input.binding.topic;
+            if let Some(key) = draft.identity() {
+                let clock = draft.trust().next_server_clock();
+                proposed.push(key.set_server(&board, None, clock, input.nonces[0]));
+            }
+        }
         TrustAction::Refresh
         | TrustAction::Revoke(_)
         | TrustAction::Claim { .. }
         | TrustAction::Grant(_)
-        | TrustAction::SetAccess(_) => {}
+        | TrustAction::SetAccess(_)
+        | TrustAction::AddServer(_)
+        | TrustAction::ClearServer => {}
     }
 
     for e in deferred.iter().chain(&proposed) {
@@ -2000,6 +2137,7 @@ mod tests {
             deferred: vec![],
             action: TrustAction::Receive(grant.clone()),
             nonces: [nonce(10), nonce(11)],
+            allow_dev_urls: false,
         })
         .unwrap();
         assert!(!out1.changed);
@@ -2017,6 +2155,7 @@ mod tests {
             deferred: out1.deferred,
             action: TrustAction::Receive(genesis),
             nonces: [nonce(12), nonce(13)],
+            allow_dev_urls: false,
         })
         .unwrap();
         assert!(out2.changed);
@@ -2034,6 +2173,7 @@ mod tests {
             deferred: vec![],
             action: TrustAction::SetAccess(AccessMode::LinkViewer),
             nonces: [nonce(14), nonce(15)],
+            allow_dev_urls: false,
         })
         .unwrap();
         assert!(out3.ok && out3.changed && !out3.rotate);
@@ -2047,6 +2187,7 @@ mod tests {
             deferred: vec![],
             action: TrustAction::SetAccess(AccessMode::Restricted),
             nonces: [nonce(16), nonce(17)],
+            allow_dev_urls: false,
         })
         .unwrap();
         assert!(out4.ok && out4.changed && out4.rotate);

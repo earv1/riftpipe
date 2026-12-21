@@ -32,6 +32,9 @@ pub struct SyncStatus {
     /// Why local edits don't reach anyone even with a neighbor (`AuthSession::write_block`):
     /// "view-only" | "not-approved" | "no-key"; `None` when they go out.
     pub blocked: Option<String>,
+    /// Last confirmed server sync timestamp from `check_head` or `POST /wake` (unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_server_sync_ms: Option<u64>,
 }
 
 impl SyncStatus {
@@ -56,6 +59,7 @@ impl SyncModel {
     /// session's snapshot (`prev`, its [`SyncStatus::last_peer_seen`]) and `book_last_seen` (the
     /// PeerBook's newest seen time, 0 = none).
     pub fn start(pid: u32, now: u64, prev: Option<&SyncStatus>, book_last_seen: u64, blocked: Option<&str>) -> Self {
+        let prev_server_sync_ms = prev.and_then(|p| p.last_server_sync_ms);
         let prev = prev.and_then(SyncStatus::last_peer_seen);
         let book = (book_last_seen > 0).then_some(book_last_seen);
         SyncModel {
@@ -68,6 +72,7 @@ impl SyncModel {
                 connected_since: None,
                 last_peer_at: prev.max(book),
                 blocked: blocked.map(str::to_string),
+                last_server_sync_ms: prev_server_sync_ms,
             },
             ever: false,
         }
@@ -97,6 +102,11 @@ impl SyncModel {
     /// Why local edits are held now (`AuthSession::write_block`), or `None`.
     pub fn set_blocked(&mut self, blocked: Option<&str>) {
         self.status.blocked = blocked.map(str::to_string);
+    }
+    /// Record the latest confirmed server sync timestamp (unix ms).
+    pub fn set_last_server_sync_ms(&mut self, ms: u64) {
+        let next = self.status.last_server_sync_ms.map_or(ms, |cur| cur.max(ms));
+        self.status.last_server_sync_ms = Some(next);
     }
 
     /// The session ended at `now`.
@@ -307,6 +317,7 @@ mod tests {
             connected_since: Some(100),
             last_peer_at: None,
             blocked: None,
+            last_server_sync_ms: None,
         }
     }
 

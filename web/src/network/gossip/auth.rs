@@ -82,7 +82,9 @@ pub struct Auth {
 
 impl Auth {
     pub(super) fn new(identity: DeviceKey, binding: BoardBinding) -> Self {
-        Self::from_session(AuthSession::with_identity(identity, binding, AuthConfig::browser()))
+        let mut session = AuthSession::with_identity(identity, binding, AuthConfig::browser());
+        session.set_allow_dev_urls(crate::wake::allow_dev_urls());
+        Self::from_session(session)
     }
 
     pub(super) fn from_session(session: AuthSession) -> Self {
@@ -114,12 +116,31 @@ impl Auth {
         self.binding().topic
     }
 
-    pub(super) fn trust(&self) -> &TrustLog {
+    pub(crate) fn trust(&self) -> &TrustLog {
         self.session.trust()
     }
 
     pub(super) fn session(&self) -> &AuthSession {
         &self.session
+    }
+    pub(super) fn trust_entries(&self) -> &[TrustEntry] {
+        self.session.trust_entries()
+    }
+
+    pub(super) fn inbox_overflow(&self) -> bool {
+        self.session.inbox_overflow()
+    }
+
+    pub(super) fn is_pending_member(&self) -> bool {
+        self.locked() && !self.authorized()
+    }
+
+    pub(super) fn learn_enc_pub(
+        &mut self,
+        device: [u8; 32],
+        pubkey: riftpipe_core::security::keywrap::EncPublic,
+    ) {
+        self.session.learn_enc_pub(device, pubkey);
     }
 
     #[cfg(test)]

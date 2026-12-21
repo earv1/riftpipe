@@ -58,6 +58,18 @@ pub struct DecodedTicket {
     pub exts: Vec<(u8, Vec<u8>)>,
 }
 
+impl DecodedTicket {
+    /// Extract the validated `ServerHint` carried in TLV tag `EXT_SERVER_HINT = 1`, if any.
+    pub fn server_hint(&self, allow_dev: bool) -> Option<riftpipe_core::security::ticket::ServerHint> {
+        self.exts
+            .iter()
+            .find(|(tag, _)| *tag == riftpipe_core::security::ticket::EXT_SERVER_HINT)
+            .and_then(|(_, bytes)| {
+                riftpipe_core::security::ticket::ServerHint::decode_ext(bytes, allow_dev)
+            })
+    }
+}
+
 /// Encode a share ticket via `riftpipe_core::security::ticket`. Legacy extension-free boards stay
 /// bare hex; creator-bound boards or tickets with extensions encode as `t2.<base64url>`.
 /// Byte-identical to the native `encode_ticket`, so a browser link opens on the CLI and
@@ -65,6 +77,27 @@ pub struct DecodedTicket {
 pub fn ticket_of(board: &BoardSecret, addr: &EndpointAddr, exts: &[(u8, Vec<u8>)]) -> String {
     let host = postcard::to_allocvec(addr).unwrap_or_default();
     riftpipe_core::security::ticket::encode(board, &host, exts).unwrap_or_default()
+}
+
+/// Encode a share ticket with an optional board-server [`ServerHint`] extension (`EXT_SERVER_HINT = 1`).
+pub fn ticket_of_with_server(
+    board: &BoardSecret,
+    addr: &EndpointAddr,
+    server: Option<&riftpipe_core::security::identity::ServerSpec>,
+    allow_dev: bool,
+) -> String {
+    let mut exts = Vec::new();
+    if let Some(spec) = server {
+        let hint = riftpipe_core::security::ticket::ServerHint {
+            wake_url: spec.wake_url.clone(),
+            head_base_url: spec.head_base_url.clone(),
+            endpoint_id: spec.endpoint_id,
+        };
+        if let Ok(ext) = hint.encode_ext(allow_dev) {
+            exts.push(ext);
+        }
+    }
+    ticket_of(board, addr, &exts)
 }
 
 /// Decode a share ticket into its board, address, and extensions — the inverse of

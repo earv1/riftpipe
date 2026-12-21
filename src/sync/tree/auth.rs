@@ -1,10 +1,11 @@
 use std::path::Path;
 
 use riftpipe_core::security::auth_session::{AuthEffects, AuthNotice, SignLocalOutcome};
-use riftpipe_core::security::epoch::{AccessMode, EpochAnnounce};
+use riftpipe_core::security::epoch::{AccessMode, EpochAnnounce, EpochBook};
 use riftpipe_core::security::identity::{
-    BoardBinding, ClaimDelegation, DeviceKey, Role, TrustEntry, TrustLog,
+    BoardBinding, ClaimDelegation, DeviceKey, Role, ServerSpec, TrustEntry, TrustLog,
 };
+use riftpipe_core::security::keywrap::EncPublic;
 use riftpipe_core::security::onboard::JoinRequest;
 use riftpipe_core::sync::recovery::{RecoveryState, RevokeIntent};
 use riftpipe_core::sync::{MeshMsg, SyncMsg};
@@ -110,6 +111,21 @@ impl TreePeer {
     /// Current verified `TrustLog`.
     pub fn trust_log(&self) -> &TrustLog {
         self.auth.trust()
+    }
+
+    /// Current device signing key, if an identity is configured.
+    pub fn device_key(&self) -> Option<&DeviceKey> {
+        self.auth.identity()
+    }
+
+    /// Current epoch book, if an identity is configured.
+    pub fn epochs(&self) -> Option<&EpochBook> {
+        self.auth.epochs()
+    }
+
+    /// Whether this peer is pending admission on a restricted board (cannot open state boxes yet).
+    pub fn is_pending_member(&self) -> bool {
+        self.mode() == AccessMode::Restricted && !self.auth.can_read()
     }
 
     /// Applied `TrustEntry` list held for catch-up and bundle persistence.
@@ -864,6 +880,42 @@ impl TreePeer {
         eprintln!("[auth] approving request from {name} device={}", hex32(&id));
         self.grant_device(id, dir)
     }
+    /// Admin action: enroll an on-demand board server into the `TrustLog`, wrap the
+    /// current epoch key for its X25519 `enc_pub`, and persist auth state to `dir`.
+    pub fn add_server(
+        &mut self,
+        spec: ServerSpec,
+        enc_pub: EncPublic,
+        dir: &Path,
+    ) -> Option<Vec<MeshMsg>> {
+        if self.recovery_auth_blocked {
+            return None;
+        }
+        let effects = self.auth.add_server(
+            spec,
+            enc_pub,
+            rand::random::<[u8; 16]>(),
+            rand::random::<[u8; 16]>(),
+        )?;
+        let out = self.apply_auth_effects(effects, dir, false).swarm;
+        self.save_auth(dir);
+        Some(out)
+    }
+
+    /// Admin action: remove the active board server (`TrustEntry::Server { server: None }`,
+    /// revoke its `device_id`, rotate the epoch) and persist auth state to `dir`.
+    pub fn remove_server(&mut self, dir: &Path) -> Option<Vec<MeshMsg>> {
+        if self.recovery_auth_blocked {
+            return None;
+        }
+        let effects = self.auth.remove_server(
+            rand::random::<[u8; 16]>(),
+            rand::random::<[u8; 16]>(),
+        )?;
+        let out = self.apply_auth_effects(effects, dir, false).swarm;
+        self.save_auth(dir);
+        Some(out)
+    }
 
     /// Machine-local snapshot of this peer's auth state for `.riftpipe-auth.json`
     /// (ids, names, roles, safety codes — never keys). `None` without an identity.
@@ -901,6 +953,14 @@ impl TreePeer {
             .my_request()
             .filter(|_| self.mode() != AccessMode::LinkEditor && !self.me_authorized())
             .map(|r| serde_json::json!({ "name": r.name, "safety": r.safety_code() }));
+        let server = self.auth.trust().server().map(|s| {
+            serde_json::json!({
+                "wakeUrl": s.wake_url,
+                "headBaseUrl": s.head_base_url,
+                "endpointId": hex32(&s.endpoint_id),
+                "deviceId": hex32(&s.device_id),
+            })
+        });
         Some(serde_json::json!({
             "version": 1,
             "device": hex32(&me),
@@ -915,6 +975,7 @@ impl TreePeer {
             "requests": requests,
             "inboxOverflow": self.auth.inbox_overflow(),
             "myRequest": my_request,
+            "server": server,
         }))
     }
 }

@@ -269,6 +269,14 @@ fn is_denied_ipv6(ip: Ipv6Addr) -> bool {
     }
     false
 }
+/// Whether an IP address falls in the SSRF deny-list (loopback, private, link-local,
+/// unspecified, multicast, broadcast, ULA, NAT64, or IPv4-mapped/translated private).
+pub fn is_denied_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_denied_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_denied_ipv6(v6),
+    }
+}
 
 fn is_valid_dns_label(label: &str) -> bool {
     !label.is_empty()
@@ -670,6 +678,11 @@ impl TrustLog {
     /// Allow loopback/dev server URLs (`http://localhost`, private IPs) during tests and local dev.
     pub fn set_allow_dev_urls(&mut self, allow: bool) {
         self.allow_dev_urls = allow;
+    }
+
+    /// Whether loopback/dev server URLs are currently permitted.
+    pub fn allow_dev_urls(&self) -> bool {
+        self.allow_dev_urls
     }
 
     fn server_winner(&self) -> Option<&ServerSetting> {
