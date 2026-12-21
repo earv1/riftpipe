@@ -2,7 +2,7 @@
 # Live scale-to-zero smoke verification for `riftpipe server` on Kubernetes.
 #
 # Required env vars:
-#   WAKE_URL       Base URL of the board server (e.g. https://riftpipe-server.example.com)
+#   WAKE_URL       Wake endpoint or base URL (e.g. https://riftpipe-server.example.com/wake)
 #   HEAD_BASE_URL  Public base URL of head objects (e.g. https://riftpipe-server.example.com/heads)
 #   ADMIN_TOKEN    Admin bearer token for /admin/boards
 #   RIFTPIPE_BIN   Path to riftpipe CLI binary (default: riftpipe)
@@ -22,10 +22,11 @@ RIFTPIPE_BIN="${RIFTPIPE_BIN:-riftpipe}"
 KUBECTL_NS="${KUBECTL_NS:-}"
 KUBECTL_DEPLOY="${KUBECTL_DEPLOY:-riftpipe-server}"
 SCALEDOWN_WAIT_SECS="${SCALEDOWN_WAIT_SECS:-150}"
-ADMIN_BASE_URL="${ADMIN_BASE_URL:-$WAKE_URL}"
-
 WAKE_URL="${WAKE_URL%/}"
+BASE_URL="${WAKE_URL%/wake}"
+WAKE_ENDPOINT="${BASE_URL}/wake"
 HEAD_BASE_URL="${HEAD_BASE_URL%/}"
+ADMIN_BASE_URL="${ADMIN_BASE_URL:-$BASE_URL}"
 ADMIN_BASE_URL="${ADMIN_BASE_URL%/}"
 
 TMP_DIR="$(mktemp -d)"
@@ -44,22 +45,26 @@ cleanup() {
 trap cleanup EXIT
 
 get_ready_replicas() {
-  kubectl -n "$KUBECTL_NS" get deploy "$KUBECTL_DEPLOY" \
-    -o jsonpath='{.status.readyReplicas}' 2>/dev/null | awk '{print ($1 == "" ? 0 : $1)}'
+  local v
+  v="$(kubectl -n "$KUBECTL_NS" get deploy "$KUBECTL_DEPLOY" \
+    -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+  printf '%s\n' "${v:-0}"
 }
 
 get_spec_replicas() {
-  kubectl -n "$KUBECTL_NS" get deploy "$KUBECTL_DEPLOY" \
-    -o jsonpath='{.spec.replicas}' 2>/dev/null | awk '{print ($1 == "" ? 0 : $1)}'
+  local v
+  v="$(kubectl -n "$KUBECTL_NS" get deploy "$KUBECTL_DEPLOY" \
+    -o jsonpath='{.spec.replicas}' 2>/dev/null || true)"
+  printf '%s\n' "${v:-0}"
 }
 
 echo "[smoke] 1. Verify /healthz is NOT exposed externally"
-HEALTH_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "${WAKE_URL}/healthz" || true)"
+HEALTH_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/healthz" || true)"
 if [[ "$HEALTH_CODE" == "200" ]]; then
-  echo "FAIL: ${WAKE_URL}/healthz returned 200 (must be kubelet-only, never exposed via Ingress)" >&2
+  echo "FAIL: ${BASE_URL}/healthz returned 200 (must be kubelet-only, never exposed via Ingress)" >&2
   exit 1
 fi
-echo "[smoke]    OK: GET ${WAKE_URL}/healthz -> HTTP ${HEALTH_CODE} (not 200)"
+echo "[smoke]    OK: GET ${BASE_URL}/healthz -> HTTP ${HEALTH_CODE} (not 200)"
 
 if [[ -n "$KUBECTL_NS" ]]; then
   echo "[smoke] 2. Verify deployment starts scaled to 0"
@@ -101,7 +106,8 @@ if [[ ! -f "${BOARD_DIR}/.riftpipe-host.v2" && ! -f "${BOARD_DIR}/.riftpipe-host
   exit 1
 fi
 
-ADD_JSON="$("$RIFTPIPE_BIN" server add "$BOARD_DIR" --url "$WAKE_URL" --token "$ADMIN_TOKEN")"
+ADD_OUT="$("$RIFTPIPE_BIN" server add "$BOARD_DIR" --url "$WAKE_ENDPOINT" --token "$ADMIN_TOKEN")"
+ADD_JSON="$(printf '%s\n' "$ADD_OUT" | grep -E '^\{' | tail -n 1)"
 echo "[smoke]    server add response: ${ADD_JSON}"
 
 ENROLLED_TOPIC="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["topic"])' <<<"$ADD_JSON")"
