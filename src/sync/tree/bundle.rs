@@ -113,10 +113,7 @@ impl TreePeer {
                 match self.syncer.current_path_write(path).change {
                     Some(Change::Write { bytes, .. }) => {
                         let full = recovery::tree_path(dir, path)?;
-                        if let Some(parent) = full.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        std::fs::write(&full, &bytes)?;
+                        super::atomic::atomic_write(&full, &bytes)?;
                         self.note_installed(path, std::str::from_utf8(&bytes).ok());
                     }
                     _ => {
@@ -134,10 +131,7 @@ impl TreePeer {
                 continue;
             }
             let full = dir.join(&path);
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&full, &bytes)?;
+            super::atomic::atomic_write(&full, &bytes)?;
             let meta = std::fs::metadata(&full).ok();
             self.set_seen_stat(&path, meta.as_ref());
             self.seen.insert(path, *blake3::hash(&bytes).as_bytes());

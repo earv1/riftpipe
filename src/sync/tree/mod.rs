@@ -17,6 +17,7 @@
 //! caller owns the state ([`TreePeer`]) and the watcher channel; [`run`] is a
 //! single `tokio::select!` loop — no spawned tasks, no shared-state locks.
 
+pub(crate) mod atomic;
 mod auth;
 #[cfg(feature = "server")]
 mod bundle;
@@ -45,6 +46,7 @@ use crate::sync::recovery::TextRecovery;
 use auth::RevokeStop;
 use fs_watch::safety_scan_interval;
 
+pub use atomic::{atomic_write, is_riftpipe_temp_name, is_riftpipe_temp_path, sweep_stale_temps, AtomicTempWriter};
 pub use auth::{AuthRestore, PendingRequest, StartupAccess, StartupGrant, REQUEST_INBOX_CAP};
 #[cfg(feature = "server")]
 pub use bundle::{BundleSnapshot, WAKE_DEPOSIT_CAP_PER_CALLER, WAKE_DEPOSIT_CAP_PER_SESSION};
@@ -419,6 +421,9 @@ impl TreePeer {
     /// Whether relative wire path `rel` is allowed by the configured [`ContentTarget`]
     /// (`true` when no layout is configured or for `ContentTarget::Dir`).
     pub(super) fn allows_target_rel(&self, rel: &str) -> bool {
+        if atomic::is_riftpipe_temp_path(Path::new(rel)) {
+            return false;
+        }
         self.layout.as_ref().is_none_or(|l| l.target().allows_rel(rel))
     }
 

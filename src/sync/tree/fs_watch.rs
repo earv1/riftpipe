@@ -16,7 +16,8 @@ pub(super) fn escapes(path: &str) -> bool {
 /// — the per-machine site id — nested `tickets/.hidden`, editor droppings) and
 /// must never cross the wire, in EITHER direction.
 pub(super) fn hidden(rel: &str) -> bool {
-    rel.split('/').any(|c| c.starts_with('.'))
+    super::atomic::is_riftpipe_temp_path(Path::new(rel))
+        || rel.split('/').any(|c| c.starts_with('.'))
 }
 
 /// Never-synced dot-dir holding one durable record per path (`<record_name>.rec`):
@@ -67,8 +68,10 @@ pub(super) fn load_records(records: &Path) -> HashMap<String, DurablePath> {
 
 /// Whether `path` is a dot path below `root` (see [`hidden`]).
 pub(super) fn hidden_under(path: &Path, root: &Path) -> bool {
-    path.strip_prefix(root)
-        .is_ok_and(|rel| rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')))
+    path.strip_prefix(root).is_ok_and(|rel| {
+        super::atomic::is_riftpipe_temp_path(rel)
+            || rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    })
 }
 
 pub(super) fn rel_of(full: &Path, dir: &Path) -> Option<String> {
@@ -181,7 +184,7 @@ pub fn watch_target(
                                 return;
                             }
                             for p in ev.paths {
-                                if p == exact {
+                                if p == exact && !super::atomic::is_riftpipe_temp_path(&p) {
                                     let _ = tx.send(p);
                                 }
                             }
@@ -231,7 +234,9 @@ pub(super) fn scan_target(target: &crate::sync::layout::ContentTarget) -> Vec<Pa
 pub(crate) fn scan_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
-        if e.file_name().to_string_lossy().starts_with('.') {
+        let name = e.file_name();
+        let name_lossy = name.to_string_lossy();
+        if name_lossy.starts_with('.') || super::atomic::is_riftpipe_temp_name(&name_lossy) {
             continue;
         }
         let p = e.path();

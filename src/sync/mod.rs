@@ -69,6 +69,8 @@ pub mod telemetry_postgres;
 pub mod telemetry_producer;
 #[cfg(feature = "tree")]
 pub mod tree;
+#[cfg(feature = "tree")]
+pub use tree::{atomic_write, is_riftpipe_temp_name, is_riftpipe_temp_path, AtomicTempWriter};
 #[cfg(feature = "server")]
 pub mod wake_client;
 #[cfg(feature = "manifest")]

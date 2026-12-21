@@ -367,12 +367,7 @@ impl TreePeer {
     fn write_merged(&mut self, dir: &Path, path: String, bytes: Vec<u8>) {
         debug_assert!(!is_text_path(&path), "managed text is always journaled");
         let full = dir.join(&path);
-        let result = (|| {
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&full, &bytes)
-        })();
+        let result = super::atomic::atomic_write(&full, &bytes);
         match result {
             Ok(()) => {
                 self.failed_writes.remove(&path);
@@ -396,12 +391,7 @@ impl TreePeer {
     /// `failed_writes` for a retry (`write_wal_merged`).
     fn write_wal_file(&mut self, dir: &Path, rel: &str, bytes: &[u8]) -> bool {
         let full = dir.join(rel);
-        if let Some(parent) = full.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tmp = full.with_file_name(format!(".{name}.riftpipe-tmp"));
-        match std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &full)) {
+        match super::atomic::atomic_write(&full, bytes) {
             Ok(()) => {
                 let meta = std::fs::metadata(&full).ok();
                 let state = WalFileState::from_bytes(bytes, meta.as_ref());
@@ -412,7 +402,6 @@ impl TreePeer {
                 true
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
                 eprintln!("[sync] writing {rel} failed: {e} — retrying on the next message");
                 self.wal_state.remove(rel);
                 self.seen_stat.remove(rel);
