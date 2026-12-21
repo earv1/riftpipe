@@ -1,0 +1,87 @@
+# Docker Compose stack for running `riftpipe server` with MinIO on a plain host.
+#
+# Required environment variables (put in `.env` beside this file):
+#   SERVER_STORAGE_KEY=<64 lowercase hex chars, e.g. `openssl rand -hex 32`>
+#   ADMIN_TOKEN=<random >=32-byte token, e.g. `openssl rand -hex 32`>
+#   HEAD_BASE_URL=https://riftpipe-server.example.com/heads   # or http://localhost:9000/riftpipe/heads with ALLOW_DEV_URLS=1
+#
+# Optional overrides:
+#   RIFTPIPE_IMAGE=ghcr.io/earv1/riftpipe-server:0.1.23
+#   MINIO_ROOT_USER=riftpipe
+#   MINIO_ROOT_PASSWORD=<strong password>
+#   ALLOW_DEV_URLS=0
+
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-riftpipe}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      MINIO_API_CORS_ALLOW_ORIGIN: "*"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-riftpipe}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing local/riftpipe
+        # Keep server/*, meta/*, and bundles/* strictly private; expose ONLY heads/* read-only.
+        mc anonymous set none local/riftpipe
+        mc anonymous set download local/riftpipe/heads
+
+  riftpipe-server:
+    image: ${RIFTPIPE_IMAGE:-ghcr.io/earv1/riftpipe-server:latest}
+    # Always-on mode for a plain VPS/box.
+    # For on-demand wake mode (e.g. behind a scale-to-zero proxy), use:
+    # command: ["server"]
+    command: ["server", "--always-on"]
+    restart: unless-stopped
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    stop_grace_period: 90s
+    environment:
+      RIFTPIPE_PORTMAPPER: "off"
+      PORT: "8080"
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: riftpipe
+      S3_REGION: us-east-1
+      S3_PATH_STYLE: "true"
+      S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-riftpipe}
+      S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      HEAD_BASE_URL: ${HEAD_BASE_URL:?set HEAD_BASE_URL in .env}
+      SERVER_STORAGE_KEY: ${SERVER_STORAGE_KEY:?set SERVER_STORAGE_KEY in .env}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      ALLOW_DEV_URLS: ${ALLOW_DEV_URLS:-0}
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 && head -n1 <&3 | grep -q '200'"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  minio-data:
