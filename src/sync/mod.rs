@@ -27,8 +27,9 @@
 pub use riftpipe_core::sync::telemetry;
 pub use riftpipe_core::sync::telemetry_manifest;
 pub use riftpipe_core::sync::{
-    CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
-    PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
+    parse_ignore_file, CommittedOffset, ConsumerCheckpoint, IgnoreRule, OutboundAllowList,
+    PathAllowList, PathConfirm, PathFilter, PathFilterConfig, PeerSyncConfirm, SyncConfirmSnapshot,
+    SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION, DEFAULT_IGNORE_PATTERNS,
 };
 
 #[cfg(feature = "tree")]

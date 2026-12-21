@@ -32,6 +32,7 @@ pub mod security;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod sync;
+pub use sync::{IgnoreRule, PathFilter, PathFilterConfig, DEFAULT_IGNORE_PATTERNS};
 #[cfg(feature = "tree")]
 pub use sync::layout::{ContentTarget, StateLayout};
 #[cfg(feature = "mesh")]
