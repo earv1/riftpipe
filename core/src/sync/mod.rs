@@ -23,6 +23,7 @@ pub mod head;
 pub mod mode;
 pub mod outqueue;
 pub mod pacer;
+pub mod progress;
 pub mod recovery;
 pub mod resync;
 pub mod session;
@@ -64,6 +65,7 @@ pub use paths::{
     fingerprint, is_image_path, is_record_path, is_text_path, is_wal_path, record_name,
     DurableKind, DurablePath, Restored,
 };
+pub use progress::{InFlightFile, PeerProgress, SyncProgressSnapshot, TransferDirection};
 pub use syncer::{Applied, Change, HeadStateInput, HeadWalEntry, LocalImage, Syncer, WalObserved};
 pub use telemetry_manifest::{
     clamp_telemetry_interval_ms, device_id_short, is_valid_board_fp, parse_collector_invite,

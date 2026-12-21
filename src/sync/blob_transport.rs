@@ -31,7 +31,8 @@ use riftpipe_core::sync::blob::{
     RestrictedBlobAuth, BLOB_ALPN, LARGE_FILE_TRANSPORT_VERSION, MAX_CHUNK_REQUEST_BATCH,
     MAX_HANDSHAKE_REPLY_BYTES, MAX_STREAM_OPEN_BYTES, MAX_WIRE_FRAME_BYTES,
 };
-use tokio::sync::Semaphore;
+use riftpipe_core::sync::progress::TransferDirection;
+use tokio::sync::{mpsc, Semaphore};
 
 use crate::sync::blob_store::{read_verified_chunk, BlobStaging, BlobStoreError};
 
@@ -128,16 +129,33 @@ impl BoardAuthSnapshot {
     }
 }
 
+/// Live chunk-level transfer progress event emitted by [`BlobRouter`] (serving)
+/// and [`fetch_blob_staged_with_progress`] (fetching).
+#[derive(Debug, Clone)]
+pub struct BlobProgressEvent {
+    pub peer_id: [u8; 32],
+    pub file_hash: BlobHash,
+    pub path: Option<String>,
+    pub direction: TransferDirection,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub chunks_done: u32,
+    pub chunks_total: u32,
+    pub finished: bool,
+}
+
 /// Live per-board authorization & active-blob context registered with a [`BlobRouter`].
 #[derive(Debug)]
 pub struct BoardBlobContext {
     snapshot: RwLock<Arc<BoardAuthSnapshot>>,
+    progress_tx: RwLock<Option<mpsc::UnboundedSender<BlobProgressEvent>>>,
 }
 
 impl BoardBlobContext {
     pub fn new(initial: BoardAuthSnapshot) -> Self {
         Self {
             snapshot: RwLock::new(Arc::new(initial)),
+            progress_tx: RwLock::new(None),
         }
     }
 
@@ -147,6 +165,16 @@ impl BoardBlobContext {
 
     pub fn snapshot(&self) -> Arc<BoardAuthSnapshot> {
         Arc::clone(&self.snapshot.read().unwrap())
+    }
+
+    pub fn set_progress_tx(&self, tx: Option<mpsc::UnboundedSender<BlobProgressEvent>>) {
+        *self.progress_tx.write().unwrap() = tx;
+    }
+
+    pub(crate) fn emit_progress(&self, event: BlobProgressEvent) {
+        if let Some(tx) = self.progress_tx.read().unwrap().as_ref() {
+            let _ = tx.send(event);
+        }
     }
 }
 
@@ -383,6 +411,36 @@ impl BlobRouter {
         let mut c2s_seq: u64 = 0;
         let mut s2c_seq: u64 = 0;
 
+        struct ServeProgressGuard {
+            ctx: Arc<BoardBlobContext>,
+            peer_id: [u8; 32],
+            active: HashMap<BlobHash, (u32, u64, u64, u32)>,
+        }
+        impl Drop for ServeProgressGuard {
+            fn drop(&mut self) {
+                for (file_hash, (chunks_done, transferred_bytes, total_bytes, chunks_total)) in
+                    self.active.drain()
+                {
+                    self.ctx.emit_progress(BlobProgressEvent {
+                        peer_id: self.peer_id,
+                        file_hash,
+                        path: None,
+                        direction: TransferDirection::Sending,
+                        total_bytes,
+                        transferred_bytes,
+                        chunks_done,
+                        chunks_total,
+                        finished: true,
+                    });
+                }
+            }
+        }
+        let mut serve_guard = ServeProgressGuard {
+            ctx: Arc::clone(&ctx),
+            peer_id: remote_id,
+            active: HashMap::new(),
+        };
+
         while let Some(ct) = read_len_prefixed(&mut recv, MAX_WIRE_FRAME_BYTES + 64).await? {
             let aad = blob_frame_aad(
                 &board_binding,
@@ -538,6 +596,30 @@ impl BlobRouter {
                                 .await?;
                                 self.counters.chunks_sent.fetch_add(1, Ordering::Relaxed);
                                 self.counters.bytes_sent.fetch_add(n, Ordering::Relaxed);
+                                let chunks_total = manifest.chunk_count() as u32;
+                                let total_bytes = manifest.total_len;
+                                let entry = serve_guard
+                                    .active
+                                    .entry(file_hash)
+                                    .or_insert((0, 0, total_bytes, chunks_total));
+                                entry.0 = entry.0.saturating_add(1).min(chunks_total);
+                                entry.1 = entry.1.saturating_add(n).min(total_bytes);
+                                let (chunks_done, transferred_bytes) = (entry.0, entry.1);
+                                let finished = chunks_done >= chunks_total;
+                                if finished {
+                                    serve_guard.active.remove(&file_hash);
+                                }
+                                ctx.emit_progress(BlobProgressEvent {
+                                    peer_id: remote_id,
+                                    file_hash,
+                                    path: None,
+                                    direction: TransferDirection::Sending,
+                                    total_bytes,
+                                    transferred_bytes,
+                                    chunks_done,
+                                    chunks_total,
+                                    finished,
+                                });
                             }
                             Err(BlobStoreError::Missing) | Err(BlobStoreError::Io(_)) => {
                                 send_sealed_response(
@@ -710,6 +792,21 @@ pub async fn fetch_blob_from_peer(
     staging: &mut BlobStaging,
     counters: Option<&BlobTransferCounters>,
 ) -> Result<(usize, u64), BlobFetchError> {
+    fetch_blob_from_peer_with_progress(endpoint, peer_id, auth, staging, counters, None, None).await
+}
+
+/// Same as [`fetch_blob_from_peer`], emitting live chunk-level [`BlobProgressEvent`]s to
+/// `progress_tx` when provided.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_blob_from_peer_with_progress(
+    endpoint: &Endpoint,
+    peer_id: EndpointId,
+    auth: &BlobFetchAuth,
+    staging: &mut BlobStaging,
+    counters: Option<&BlobTransferCounters>,
+    path: Option<&str>,
+    progress_tx: Option<&mpsc::UnboundedSender<BlobProgressEvent>>,
+) -> Result<(usize, u64), BlobFetchError> {
     let missing = staging.missing_indices();
     if missing.is_empty() {
         return Ok((0, 0));
@@ -777,6 +874,29 @@ pub async fn fetch_blob_from_peer(
                         c.chunks_recv.fetch_add(1, Ordering::Relaxed);
                         c.bytes_recv.fetch_add(n, Ordering::Relaxed);
                     }
+                    if let Some(tx) = progress_tx {
+                        let m = staging.manifest();
+                        let chunks_done = staging.have_count() as u32;
+                        let chunks_total = m.chunk_count() as u32;
+                        let transferred_bytes = if staging.is_complete() {
+                            m.total_len
+                        } else {
+                            (chunks_done as u64)
+                                .saturating_mul(m.chunk_size as u64)
+                                .min(m.total_len)
+                        };
+                        let _ = tx.send(BlobProgressEvent {
+                            peer_id: *peer_id.as_bytes(),
+                            file_hash,
+                            path: path.map(ToString::to_string),
+                            direction: TransferDirection::Receiving,
+                            total_bytes: m.total_len,
+                            transferred_bytes,
+                            chunks_done,
+                            chunks_total,
+                            finished: staging.is_complete(),
+                        });
+                    }
                 }
                 BlobResponse::Missing { index, .. } => {
                     return Err(BlobFetchError::MissingChunk(index));
@@ -827,6 +947,36 @@ pub async fn fetch_blob_staged(
     local_blobs: &[(PathBuf, BlobManifest)],
     counters: Option<&BlobTransferCounters>,
 ) -> Result<(BlobStaging, FetchSummary), BlobFetchError> {
+    fetch_blob_staged_with_progress(
+        endpoint,
+        candidates,
+        auth,
+        state_dir,
+        seed_target,
+        manifest,
+        local_blobs,
+        counters,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Same as [`fetch_blob_staged`], emitting live chunk-level [`BlobProgressEvent`]s to
+/// `progress_tx` when provided.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_blob_staged_with_progress(
+    endpoint: &Endpoint,
+    candidates: &[EndpointId],
+    auth: &BlobFetchAuth,
+    state_dir: &Path,
+    seed_target: Option<&Path>,
+    manifest: &BlobManifest,
+    local_blobs: &[(PathBuf, BlobManifest)],
+    counters: Option<&BlobTransferCounters>,
+    path: Option<&str>,
+    progress_tx: Option<&mpsc::UnboundedSender<BlobProgressEvent>>,
+) -> Result<(BlobStaging, FetchSummary), BlobFetchError> {
     let mut staging = BlobStaging::open(state_dir, manifest).map_err(BlobFetchError::Io)?;
 
     let mut chunks_reused_local = seed_target
@@ -852,7 +1002,17 @@ pub async fn fetch_blob_staged(
             if staging.is_complete() {
                 break;
             }
-            match fetch_blob_from_peer(endpoint, peer_id, auth, &mut staging, counters).await {
+            match fetch_blob_from_peer_with_progress(
+                endpoint,
+                peer_id,
+                auth,
+                &mut staging,
+                counters,
+                path,
+                progress_tx,
+            )
+            .await
+            {
                 Ok((c, b)) => {
                     total_fetched += c;
                     total_bytes += b;

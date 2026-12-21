@@ -24,6 +24,7 @@ pub mod sync;
 
 pub use file_types::text::EgWalkerText;
 pub use sync::{
-    CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
-    PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
+    CommittedOffset, ConsumerCheckpoint, InFlightFile, OutboundAllowList, PathAllowList,
+    PathConfirm, PeerProgress, PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode,
+    SyncProgressSnapshot, TransferDirection, CHECKPOINT_VERSION,
 };

@@ -27,9 +27,10 @@
 pub use riftpipe_core::sync::telemetry;
 pub use riftpipe_core::sync::telemetry_manifest;
 pub use riftpipe_core::sync::{
-    parse_ignore_file, CommittedOffset, ConsumerCheckpoint, IgnoreRule, OutboundAllowList,
-    PathAllowList, PathConfirm, PathFilter, PathFilterConfig, PeerSyncConfirm, SyncConfirmSnapshot,
-    SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION, DEFAULT_IGNORE_PATTERNS,
+    parse_ignore_file, CommittedOffset, ConsumerCheckpoint, IgnoreRule, InFlightFile,
+    OutboundAllowList, PathAllowList, PathConfirm, PathFilter, PathFilterConfig, PeerProgress,
+    PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, SyncProgressSnapshot,
+    TransferDirection, CHECKPOINT_VERSION, DEFAULT_IGNORE_PATTERNS,
 };
 
 #[cfg(feature = "tree")]
@@ -62,6 +63,10 @@ pub mod mesh_node;
 pub use mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
 pub mod mirror;
 pub mod pipe;
+pub mod progress;
+pub use progress::{
+    is_converged, wait_converged, ConvergeError, ConvergeOpts, ProgressTracker,
+};
 #[cfg(feature = "tree")]
 pub(crate) mod recovery;
 #[cfg(feature = "mesh")]
