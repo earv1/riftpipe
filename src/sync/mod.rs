@@ -39,6 +39,10 @@ pub mod control;
 pub mod events;
 #[cfg(feature = "manifest")]
 pub mod folder;
+#[cfg(feature = "tree")]
+pub mod layout;
+#[cfg(feature = "tree")]
+pub use layout::{ContentTarget, StateLayout};
 #[cfg(feature = "manifest")]
 pub mod manifest;
 #[cfg(feature = "mesh")]

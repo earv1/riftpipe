@@ -942,6 +942,9 @@ pub struct RunOpts {
     /// Override the no-peer missing-state delay (seconds) before waking a board server
     /// (`None` falls back to `RIFTPIPE_WAKE_MISSING_SECS`, default `5`).
     pub wake_missing_secs: Option<u64>,
+    /// Optional external state directory separating machine-local `.riftpipe-*` /
+    /// `.riftpipe-sync/` state from `dir` (`None` uses `peer.layout()` or `dir`).
+    pub state_dir: Option<PathBuf>,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1069,6 +1072,12 @@ impl RunOpts {
     pub fn with_wake_delays(mut self, edit_secs: u64, missing_secs: u64) -> Self {
         self.wake_edit_secs = Some(edit_secs);
         self.wake_missing_secs = Some(missing_secs);
+        self
+    }
+
+    /// Set an explicit external `state_dir` for machine-local riftpipe state files.
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
         self
     }
 }
@@ -1483,6 +1492,7 @@ pub async fn run(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1512,6 +1522,7 @@ pub async fn run_with(
         opts.allow_dev_urls,
         opts.wake_edit_secs,
         opts.wake_missing_secs,
+        opts.state_dir,
     )
     .await
 }
@@ -1628,6 +1639,7 @@ async fn run_inner(
     allow_dev_urls: Option<bool>,
     wake_edit_secs: Option<u64>,
     wake_missing_secs: Option<u64>,
+    state_dir_opt: Option<PathBuf>,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -1654,6 +1666,23 @@ async fn run_inner(
     let out = Out::new();
     let net_counters = Arc::new(Counters::default());
     let _drain = spawn_drain_with_counters(sender.clone(), cipher.clone(), out.clone(), Some(net_counters.clone()));
+    if peer.layout().is_none() {
+        if let Some(ref sd) = state_dir_opt {
+            if sd != dir {
+                peer.set_layout(crate::sync::layout::StateLayout::external(
+                    crate::sync::layout::ContentTarget::Dir(dir.to_path_buf()),
+                    sd.clone(),
+                ));
+            }
+        }
+    }
+    let state_dir_buf = state_dir_opt
+        .or_else(|| peer.layout().map(|l| l.state_dir().to_path_buf()))
+        .unwrap_or_else(|| dir.to_path_buf());
+    let state_dir: &Path = &state_dir_buf;
+    if state_dir != dir {
+        std::fs::create_dir_all(state_dir).map_err(anyerr)?;
+    }
     peer.lock_mesh_tree(dir)?;
     peer.set_board(binding);
     if let Some(mode) = mode {
@@ -1689,7 +1718,7 @@ async fn run_inner(
     // never reads the previous session's file. Rewritten only when a field changes, and once more
     // (state "stopped") when this loop ends, however it ends (Drop), before the lock goes.
     let mut sync = crate::sync::status::SyncTracker::start(
-        dir,
+        state_dir,
         peer.mesh_status_lock()?,
         crate::sync::control::unix_now_secs(),
         book.seen().into_iter().max().unwrap_or(0),
@@ -1700,7 +1729,7 @@ async fn run_inner(
     // (signal, gossip stream end, error), so `riftpipe requests|members|approve`
     // don't read a dead peer's state. A crash leaves it behind, but also drops the
     // peer lock, which is how the CLI tells the leftover from a live peer.
-    let _state_guard = StateFileGuard(dir.to_path_buf()); // dropped before the tracker and its lock
+    let _state_guard = StateFileGuard(state_dir.to_path_buf()); // dropped before the tracker and its lock
 
     // Files that predate the session must be in the syncer BEFORE any
     // NeighborUp, or the full_state() catch-up broadcasts an empty tree
@@ -1716,9 +1745,9 @@ async fn run_inner(
     // (not `--restricted`), clear a stale one an earlier restricted session on
     // this dir left behind (e.g. after a crash).
     if peer.auth_state_json().is_none() {
-        crate::sync::control::remove_state(dir);
+        crate::sync::control::remove_state(state_dir);
     } else {
-        sync_state(peer, dir, &mut last_state);
+        sync_state(peer, state_dir, &mut last_state);
     }
     // `startup` may have minted the key or restored this device's trust.
     sync.set_blocked(peer.write_block());
@@ -1785,13 +1814,13 @@ async fn run_inner(
 
     // Live admin commands (`riftpipe revoke|grant <dir> <id>`), polled from the
     // control dotfile once a second.
-    let mut control = crate::sync::control::Control::open(dir);
+    let mut control = crate::sync::control::Control::open(state_dir);
     let mut pending_controls = VecDeque::new();
     let mut control_tick = interval(Duration::from_secs(1));
     control_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut active_delegation: Option<(riftpipe_core::security::identity::ClaimDelegation, std::time::Instant)> =
         if bootstrap.is_none() && peer.founder().is_none() {
-            read_host(dir)
+            read_host(state_dir)
                 .ok()
                 .flatten()
                 .and_then(|h| h.delegated)
@@ -1916,7 +1945,7 @@ async fn run_inner(
                 let seen_now = crate::sync::control::unix_now_secs();
                 let list: Vec<[u8; 32]> = receiver.neighbors().map(|n| *n.as_bytes()).collect();
                 if session.touch_neighbors(&list, seen_now) {
-                    save_peer_book(dir, session.book());
+                    save_peer_book(state_dir, session.book());
                 }
                 if !out.flush(SHUTDOWN_FLUSH).await {
                     eprintln!("[mesh] shutdown: queued messages not all sent within {SHUTDOWN_FLUSH:?}");
@@ -2098,7 +2127,7 @@ async fn run_inner(
                 }
                 // Retry a failed auth.state save (cheap no-op when nothing changed).
                 peer.save_auth(dir);
-                sync_state(peer, dir, &mut last_state);
+                sync_state(peer, state_dir, &mut last_state);
                 sync.set_blocked(peer.write_block());
                 sync.save();
             }
@@ -2111,7 +2140,7 @@ async fn run_inner(
                     peer_max_age_secs: peer_max_age,
                 }) {
                     match eff {
-                        MeshEffect::PersistPeerBook => save_peer_book(dir, session.book()),
+                        MeshEffect::PersistPeerBook => save_peer_book(state_dir, session.book()),
                         MeshEffect::Rejoin { targets, next_at_ms } => {
                             if let Some(r) = &rendezvous {
                                 r.want_peers();
@@ -2377,7 +2406,7 @@ async fn run_inner(
                         for eff in effects {
                             match eff {
                                 MeshEffect::ProtocolMismatch(p) => report_mismatch(&p),
-                                MeshEffect::PersistPeerBook => save_peer_book(dir, session.book()),
+                                MeshEffect::PersistPeerBook => save_peer_book(state_dir, session.book()),
                                 MeshEffect::AnswerAuthComplete { .. } => {
                                     for (scope, key, msg) in auth_complete_answer(peer, my_id_bytes, bootstrap.is_none()) {
                                         if is_catchup_hello(&msg) {
@@ -2397,7 +2426,7 @@ async fn run_inner(
                                     let gen_before = peer.generation();
                                     let mut ob = peer.authorize_and_apply_paced(msg, dir);
                                     if auth_msg {
-                                        sync_state(peer, dir, &mut last_state);
+                                        sync_state(peer, state_dir, &mut last_state);
                                         sync.set_blocked(peer.write_block());
                                         sync.save();
                                     }
@@ -2509,7 +2538,7 @@ async fn run_inner(
                             }
                         }
                         if note_addr(&endpoint, session.book_mut(), id).await || book_dirty {
-                            save_peer_book(dir, session.book());
+                            save_peer_book(state_dir, session.book());
                         }
                         sync.on_neighbors(session.neighbors().len(), crate::sync::control::unix_now_secs());
                         #[cfg(feature = "server")]
@@ -2554,7 +2583,7 @@ async fn run_inner(
                             }
                         }
                         if note_addr(&endpoint, session.book_mut(), id).await || book_dirty {
-                            save_peer_book(dir, session.book());
+                            save_peer_book(state_dir, session.book());
                         }
                         sync.on_neighbors(session.neighbors().len(), crate::sync::control::unix_now_secs());
                         sync.save();

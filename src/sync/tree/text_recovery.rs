@@ -24,8 +24,9 @@ impl TreePeer {
     /// Hold the directory lock across auth restore, startup actions and the mesh loop.
     pub fn lock_mesh_tree(&mut self, dir: &Path) -> std::io::Result<()> {
         if self.mesh_lock.is_none() {
-            self.mesh_lock = Some(crate::sync::control::lock_peer(dir)
-                .ok_or_else(|| recovery::storage_error(format!("cannot lock mesh tree {}", dir.display())))?);
+            let state = self.state_dir(dir);
+            self.mesh_lock = Some(crate::sync::control::lock_peer(state)
+                .ok_or_else(|| recovery::storage_error(format!("cannot lock mesh tree {}", state.display())))?);
         }
         Ok(())
     }
@@ -33,7 +34,7 @@ impl TreePeer {
     /// Open a checkout namespace under the shared writer lock, before reading or advertising it.
     pub fn lock_recovery_namespace(&mut self, dir: &Path) -> std::io::Result<()> {
         self.lock_mesh_tree(dir)?;
-        recovery::check_other_namespaces(&dir.join(SYNC_DIR), Some(&self.records_dir(dir)))?;
+        recovery::check_other_namespaces(&self.state_dir(dir).join(SYNC_DIR), Some(&self.records_dir(dir)))?;
         self.lock_late(dir)
     }
 
