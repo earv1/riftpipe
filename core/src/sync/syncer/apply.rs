@@ -774,7 +774,16 @@ impl Syncer {
                 out
             }
             SyncMsg::StratDelta { ref path, .. } => {
-                if !is_image_path(path) || self.path_exists_or_tombstoned(path) {
+                if !is_image_path(path)
+                    || self.tombs.contains_key(path)
+                    || self.docs.contains_key(path)
+                    || self.lww.contains_key(path)
+                    || self.blob_manifests.contains_key(path)
+                    || self.pending_blobs.contains_key(path)
+                    || self.wals.contains_key(path)
+                    || self.records.contains_key(path)
+                    || self.images.get(path).is_some_and(TileImage::is_complete)
+                {
                     return Applied::default();
                 }
                 let mut out = self.receive(msg);
@@ -1026,5 +1035,54 @@ mod drop_tests {
             bytes: b"revived".to_vec(),
         };
         assert!(host.receive_drop(lww).change.is_none());
+    }
+
+    #[test]
+    fn receive_drop_multichunk_image_completes_then_blocks_overwrite() {
+        fn noise_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
+            let mut x = seed;
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for b in px.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *b = x as u8;
+            }
+            crate::file_types::binary::image::encode_rgba(w, h, &px)
+        }
+
+        let mut host = Syncer::new("host");
+        let mut dropper = Syncer::new("dropper");
+        let path = "drop-1/photo.png";
+        let initial = noise_png(1024, 1024, 7);
+        let chunks = dropper.local_image_outcome(path, &initial).msgs;
+        assert!(
+            chunks.len() >= 2,
+            "expected multi-chunk StratDelta sequence, got {}",
+            chunks.len()
+        );
+
+        let mut completed_writes = 0usize;
+        for msg in chunks {
+            let out = host.receive_drop(msg);
+            assert!(out.replies.is_empty());
+            if matches!(out.change, Some(Change::Write { path: ref p, .. }) if p == path) {
+                completed_writes += 1;
+            }
+        }
+        assert_eq!(completed_writes, 1, "multi-chunk dropped image must materialize once complete");
+        let fp_after_create = host.images.get(path).expect("complete image").fingerprint();
+        assert!(host.images.get(path).unwrap().is_complete());
+
+        // Subsequent StratDelta attempting to overwrite the completed image must be rejected.
+        let modified = noise_png(1024, 1024, 99);
+        let overwrite_chunks = dropper.local_image_outcome(path, &modified).msgs;
+        assert!(!overwrite_chunks.is_empty());
+        for msg in overwrite_chunks {
+            let out = host.receive_drop(msg);
+            assert!(out.change.is_none());
+            assert!(out.replies.is_empty());
+        }
+        assert_eq!(host.images.get(path).unwrap().fingerprint(), fp_after_create);
     }
 }
