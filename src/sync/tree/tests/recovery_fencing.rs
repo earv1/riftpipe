@@ -73,17 +73,20 @@ async fn recovery_native_namespace_switch_requires_completion() {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    let d = dir("pending-fresh-host");
-    let host = crate::sync::mesh::load_or_create_host(&d, false).unwrap();
-    let mut original = TreePeer::new();
-    original.set_board(BoardBinding::from_secret(&host.board));
-    original.text.faults.insert(("card.md".into(), Barrier::Projected));
-    assert!(save_text(&mut original, &d, "pending host checkout\n").is_empty());
-    drop(original);
-    let error = crate::sync::mesh::load_or_create_host(&d, true).expect_err("old host key is needed for recovery");
-    assert!(error.to_string().contains("card.md"));
-    assert_eq!(crate::sync::mesh::load_or_create_host(&d, false).unwrap().board, host.board);
-    std::fs::remove_dir_all(d).unwrap();
+    #[cfg(feature = "mesh")]
+    {
+        let d = dir("pending-fresh-host");
+        let host = crate::sync::mesh::load_or_create_host(&d, false).unwrap();
+        let mut original = TreePeer::new();
+        original.set_board(BoardBinding::from_secret(&host.board));
+        original.text.faults.insert(("card.md".into(), Barrier::Projected));
+        assert!(save_text(&mut original, &d, "pending host checkout\n").is_empty());
+        drop(original);
+        let error = crate::sync::mesh::load_or_create_host(&d, true).expect_err("old host key is needed for recovery");
+        assert!(error.to_string().contains("card.md"));
+        assert_eq!(crate::sync::mesh::load_or_create_host(&d, false).unwrap().board, host.board);
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }
 
 #[test]

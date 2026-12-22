@@ -38,6 +38,7 @@ impl TreePeer {
         self.lock_late(dir)
     }
 
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) fn mesh_status_lock(&self) -> std::io::Result<Option<std::fs::File>> {
         self.mesh_lock.as_ref().map(std::fs::File::try_clone).transpose()
     }

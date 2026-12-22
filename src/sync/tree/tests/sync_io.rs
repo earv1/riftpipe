@@ -796,7 +796,7 @@ async fn dot_paths_never_sync() {
     let lock_name = crate::sync::control::PEER_LOCK_FILE;
     std::fs::write(da.join(lock_name), "A's local lock\n").unwrap();
     std::fs::write(da.join(crate::sync::control::STATE_FILE), "{}\n").unwrap();
-    std::fs::write(da.join(crate::sync::mesh::ENDPOINT_KEY_FILE), "00".repeat(32)).unwrap();
+    std::fs::write(da.join(crate::security::secrets::ENDPOINT_KEY_FILE), "00".repeat(32)).unwrap();
     std::fs::write(da.join(crate::sync::status::SYNC_FILE), "{}\n").unwrap();
     // A normal sentinel file: once it lands on B, A's whole batch (which
     // included the dot-paths) has been processed.

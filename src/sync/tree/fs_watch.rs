@@ -23,7 +23,7 @@ pub(super) fn hidden(rel: &str) -> bool {
 /// Never-synced dot-dir holding one durable record per path (`<record_name>.rec`):
 /// directly inside it for link sync, under `<hex topic>/` for a mesh board (see
 /// [`TreePeer::set_board`]).
-pub(crate) const SYNC_DIR: &str = ".riftpipe-sync";
+pub(crate) use crate::sync::SYNC_DIR;
 /// How often the drivers check for local deletes ([`TreePeer::periodic`], or
 /// [`TreePeer::detect_missing`] without a watcher). A delete needs two checks in a row, so this is
 /// also the grace window that protects an editor's atomic save.

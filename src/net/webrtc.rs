@@ -706,6 +706,7 @@ mod tests {
     /// `connect_via_signaling_with_phases` records each phase in order on both
     /// sides, ending with the open data channel, and `report` lists them with
     /// their offsets.
+    #[cfg(feature = "ws")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn signaling_connect_records_its_phases_in_order() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

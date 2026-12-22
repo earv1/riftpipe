@@ -47,7 +47,7 @@ pub mod checkpoint;
 pub mod control;
 #[cfg(feature = "events")]
 pub mod events;
-#[cfg(feature = "manifest")]
+#[cfg(all(feature = "manifest", feature = "tree"))]
 pub mod folder;
 #[cfg(feature = "tree")]
 pub mod layout;
@@ -99,8 +99,24 @@ pub mod tree;
 pub use tree::{atomic_write, is_riftpipe_temp_name, is_riftpipe_temp_path, AtomicTempWriter};
 #[cfg(feature = "server")]
 pub mod wake_client;
-#[cfg(feature = "manifest")]
+#[cfg(all(feature = "manifest", feature = "tree"))]
 pub mod workspace;
+
+/// Never-synced dot-dir holding one durable record per path (`<record_name>.rec`):
+/// directly inside it for link sync, under `<hex topic>/` for a mesh board.
+pub(crate) const SYNC_DIR: &str = ".riftpipe-sync";
+
+#[cfg(feature = "tree")]
+pub(crate) fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
 
 use crate::file_types::text::EgWalkerText;
 use crate::net::{Link, Result};
