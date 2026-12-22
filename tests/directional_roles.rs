@@ -30,6 +30,7 @@ use riftpipe::sync::mesh::{self, decode_ticket, RunOpts};
 use riftpipe::sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
 use riftpipe::sync::progress::ConvergeOpts;
 use riftpipe::sync::restricted_host::{RestrictedHost, RestrictedHostConfig};
+use riftpipe::sync::share_control::{list_share_peers, revoke_share_peer};
 use riftpipe::sync::share_session::{
     ShareHostOptions, ShareHostSession, ShareJoinOptions, ShareJoinSession,
 };
@@ -1710,6 +1711,19 @@ async fn server_pod_enforces_viewer_and_drop_roles() {
                                         let sealed = rogue_seal_sync(&dropper_key, &drop_auth, &bad_drop);
                                         broadcast_mesh_msg(&admin_sender, &admin_cipher, &sealed).await;
                                     }
+                                    // 4. Post-rogue sentinel from Dropper under prefix -> proves server pod processed
+                                    //    (and rejected) all preceding rogue Dropper frames before flushing the bundle.
+                                    let sentinel_drop = SyncMsg::Lww {
+                                        path: "drop-aabbccdd/sentinel.bin".into(),
+                                        version: 1001,
+                                        bytes: b"post-rogue-sentinel".to_vec(),
+                                    };
+                                    broadcast_mesh_msg(
+                                        &admin_sender,
+                                        &admin_cipher,
+                                        &rogue_seal_sync(&dropper_key, &drop_auth, &sentinel_drop),
+                                    )
+                                    .await;
                                 }
                             }
                             Event::Received(m) => {
@@ -1831,6 +1845,11 @@ async fn server_pod_enforces_viewer_and_drop_roles() {
             Some(b"drop-v1".as_slice()),
             "valid Drop create must be persisted intact (overwrite & delete rejected)"
         );
+        assert_eq!(
+            files.get("drop-aabbccdd/sentinel.bin").copied(),
+            Some(b"post-rogue-sentinel".as_slice()),
+            "post-rogue sentinel must be persisted, proving all preceding rogue Dropper frames were processed and rejected"
+        );
         assert!(
             !files.contains_key("escape.bin"),
             "out-of-prefix Drop write must never be persisted to bundle"
@@ -1851,4 +1870,273 @@ async fn server_pod_enforces_viewer_and_drop_roles() {
     })
     .await
     .expect("server_pod_enforces_viewer_and_drop_roles timed out");
+}
+
+// =============================================================================
+// Test 7: Revoked Role::Viewer loses read & BLOB_ALPN access after epoch rotation
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ro_revoked_viewer_loses_read_and_blob_access_after_epoch_rotation() {
+    let env = IsolatedEnv::new("ro-viewer-revoke").await;
+
+    let host_dir = env.path("host");
+    let host_state = env.path("host_state");
+    let viewer_dir = env.path("viewer");
+    let viewer_state = env.path("viewer_state");
+    let editor_dir = env.path("editor");
+    let editor_state = env.path("editor_state");
+    for d in [&host_dir, &viewer_dir, &editor_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let before_text = "# Read-Only Share\nInitial text before Viewer revocation.\n";
+    let before_big_len = (DEFAULT_LARGE_FILE_THRESHOLD as usize) + 44 * 1024; // 300 KiB
+    assert!(before_big_len > DEFAULT_LARGE_FILE_THRESHOLD as usize);
+    let before_big_bytes = deterministic_bytes(before_big_len, 0x4B);
+
+    std::fs::write(host_dir.join("before.md"), before_text).unwrap();
+    std::fs::write(host_dir.join("before_big.bin"), &before_big_bytes).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let (relay, relay_url) = local_relay().await;
+        let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn pkarr");
+        let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
+
+        let mut host_opts = ShareHostOptions::new(ContentTarget::Dir(host_dir.clone()));
+        host_opts.mode = ShareMode::Ro;
+        host_opts.name = Some("ro-revoke-share".into());
+        host_opts.state_dir = Some(host_state.clone());
+        host_opts.discovery = discovery.clone();
+        host_opts.iroh_net = Some(iroh_net.clone());
+        host_opts.ttl_ms = 60_000;
+        host_opts.max_uses = Some(1);
+        host_opts.auto_approve = true;
+
+        let host = ShareHostSession::start(host_opts)
+            .await
+            .expect("start ShareMode::Ro host");
+        let invite_link = host.info().invite_link.clone();
+        assert!(invite_link.starts_with("inv1."));
+
+        // 1. Join Role::Viewer via ShareMode::Ro and verify initial text + large blob sync.
+        let mut join_opts =
+            ShareJoinOptions::new(Some(invite_link), ContentTarget::Dir(viewer_dir.clone()));
+        join_opts.name = Some("revokable-viewer".into());
+        join_opts.state_dir = Some(viewer_state.clone());
+        join_opts.discovery = discovery.clone();
+        join_opts.iroh_net = Some(iroh_net.clone());
+
+        let mut viewer = ShareJoinSession::join_and_sync(join_opts, |_| {})
+            .await
+            .expect("viewer join ShareMode::Ro");
+
+        let converge = ConvergeOpts {
+            min_peers: 1,
+            quiet_window: Duration::from_millis(500),
+            timeout: Some(Duration::from_secs(45)),
+        };
+        let snap = viewer
+            .wait_converged(&converge)
+            .await
+            .expect("viewer should converge");
+        assert!(snap.converged);
+
+        wait_for_file_str(
+            &viewer_dir.join("before.md"),
+            before_text,
+            Duration::from_secs(20),
+        )
+        .await;
+        wait_for_file_bytes(
+            &viewer_dir.join("before_big.bin"),
+            &before_big_bytes,
+            Duration::from_secs(30),
+        )
+        .await;
+
+        let restricted_host = host.restricted_host().expect("ro uses RestrictedHost");
+        let host_board = restricted_host.board_secret();
+        let host_addr = restricted_host.endpoint_addr().clone();
+
+        let viewer_key = mesh::load_or_create_device(&viewer_state).expect("viewer device key");
+        let viewer_auth = load_auth_session(&viewer_state, &host_board, &viewer_key)
+            .expect("load viewer auth session");
+        assert_eq!(
+            viewer_auth.trust().role(&viewer_key.id()),
+            Some(Role::Viewer)
+        );
+        let (viewer_ep_gen, viewer_ep_id) = viewer_auth
+            .epochs()
+            .and_then(|e| e.latest_held())
+            .expect("viewer holds initial epoch");
+        let viewer_ep_key = *viewer_auth
+            .epochs()
+            .unwrap()
+            .epoch_key(viewer_ep_id)
+            .expect("viewer epoch key");
+        let viewer_id_hex = data_encoding::HEXLOWER.encode(&viewer_key.id());
+
+        // 2. Invite and connect a valid Editor (Role::Member) sentinel to prove post-rotation sync.
+        let (editor_inv, _) = restricted_host
+            .create_invite_with_opts(CreateInviteOpts {
+                ttl_ms: 60_000,
+                target: None,
+                title: Some("sentinel-editor"),
+                by_name: Some("host"),
+                max_uses: Some(1),
+                approval: ApprovalPolicy::Auto,
+                grant_role: Role::Member,
+                drop_prefix: None,
+            })
+            .expect("create editor invite");
+
+        let editor_key = DeviceKey::generate();
+        let editor_joiner = InviteJoiner::start(InviteJoinConfig {
+            link: editor_inv.encode(),
+            device_key: clone_key(&editor_key),
+            name: "sentinel-editor".into(),
+            discovery: discovery.clone(),
+            iroh_net: Some(iroh_net.clone()),
+        })
+        .await
+        .expect("start editor invite joiner");
+        let editor_ticket = match editor_joiner.wait().await {
+            InviteOutcome::Approved { link, .. } => link,
+            other => panic!("expected editor approval, got {other:?}"),
+        };
+
+        let editor = spawn_restricted_member(
+            &editor_ticket,
+            editor_dir.clone(),
+            editor_state.clone(),
+            clone_key(&editor_key),
+            &discovery,
+            &iroh_net,
+        )
+        .await;
+        wait_for_file_str(
+            &editor_dir.join("before.md"),
+            before_text,
+            Duration::from_secs(20),
+        )
+        .await;
+        wait_for_file_bytes(
+            &editor_dir.join("before_big.bin"),
+            &before_big_bytes,
+            Duration::from_secs(30),
+        )
+        .await;
+
+        // 3. Revoke the Role::Viewer device on the live host and verify epoch rotation >= 2.
+        let wait_peer_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(peers) = list_share_peers(None, Some(&host_state), None) {
+                if peers.members.iter().any(|m| m.device_id == viewer_id_hex) {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < wait_peer_deadline,
+                "viewer never appeared in live host peer list"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let outcome = revoke_share_peer(
+            &viewer_id_hex,
+            None,
+            Some(&host_state),
+            None,
+            Duration::from_secs(15),
+        )
+        .await
+        .expect("live revoke_share_peer for Role::Viewer should succeed");
+        assert!(outcome.live, "Viewer revocation should execute live");
+        assert_eq!(outcome.device_id, viewer_id_hex);
+        assert!(
+            outcome.new_epoch >= 2 && outcome.new_epoch > outcome.old_epoch,
+            "expected epoch rotation to >= 2, got old={} new={}",
+            outcome.old_epoch,
+            outcome.new_epoch
+        );
+
+        // 4. Write a new host text file AND a new large blob (> DEFAULT_LARGE_FILE_THRESHOLD)
+        //    under the rotated epoch.
+        let after_text = "# Post-Revoke\nSecret text under rotated epoch.\n";
+        let after_big_len = (DEFAULT_LARGE_FILE_THRESHOLD as usize) + 48 * 1024; // 304 KiB
+        assert!(after_big_len > DEFAULT_LARGE_FILE_THRESHOLD as usize);
+        let after_big_bytes = deterministic_bytes(after_big_len, 0x9E);
+        let after_blob_hash = *blake3::hash(&after_big_bytes).as_bytes();
+
+        std::fs::write(host_dir.join("after.md"), after_text).unwrap();
+        std::fs::write(host_dir.join("after_big.bin"), &after_big_bytes).unwrap();
+
+        // Confirm the valid Editor sentinel receives both post-rotation writes, proving
+        // the new epoch is live and the post-revoke blob is hosted.
+        wait_for_file_str(
+            &editor_dir.join("after.md"),
+            after_text,
+            Duration::from_secs(20),
+        )
+        .await;
+        wait_for_file_bytes(
+            &editor_dir.join("after_big.bin"),
+            &after_big_bytes,
+            Duration::from_secs(30),
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // 5. Revoked Viewer must NOT receive or decrypt either post-rotation file.
+        assert!(
+            !viewer_dir.join("after.md").exists(),
+            "revoked Viewer must not receive or decrypt post-rotation text file"
+        );
+        assert!(
+            !viewer_dir.join("after_big.bin").exists(),
+            "revoked Viewer must not receive or decrypt post-rotation large blob"
+        );
+
+        // 6. Revoked Viewer BLOB_ALPN request for the post-revoke blob must be Denied
+        //    with Unauthorized (or EpochMismatch).
+        let probe_node = bind_hermetic_node(&discovery, &iroh_net).await;
+        probe_node.lookup().add_endpoint_addr(host_addr.clone());
+        let revoked_blob_auth = BlobFetchAuth {
+            board_secret: host_board,
+            board_binding: BoardBinding::from_secret(&host_board),
+            cipher: host_board.mesh_cipher(),
+            is_restricted: true,
+            device_key: Some(clone_key(&viewer_key)),
+            active_epoch_gen: Some(viewer_ep_gen),
+            active_epoch_key: Some(viewer_ep_key),
+        };
+        let blob_res = probe_blob_request(
+            probe_node.endpoint(),
+            host_addr.id,
+            &revoked_blob_auth,
+            after_blob_hash,
+            vec![0],
+        )
+        .await;
+        assert!(
+            matches!(
+                blob_res,
+                Err(BlobFetchError::Denied(
+                    BlobDenyReason::Unauthorized | BlobDenyReason::EpochMismatch
+                ))
+            ),
+            "expected revoked Viewer BLOB_ALPN fetch to be Denied(Unauthorized | EpochMismatch), got {blob_res:?}"
+        );
+
+        probe_node.shutdown().await;
+        let _ = editor.shutdown_and_take_peer().await;
+        viewer.shutdown().await;
+        host.shutdown().await;
+        drop(pkarr);
+        relay.shutdown().await.ok();
+    })
+    .await
+    .expect("ro_revoked_viewer_loses_read_and_blob_access_after_epoch_rotation timed out");
 }
