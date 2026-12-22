@@ -2518,10 +2518,11 @@ fn build_server_board_auth_snapshot(
 ) -> BoardAuthSnapshot {
     let latest_slot = peer.epochs().and_then(|e| e.latest_known());
     let is_restricted = peer.mode() == AccessMode::Restricted || latest_slot.is_some();
-    let authorized_devices = peer
+    let readable_devices = peer
         .trust_log()
         .devices()
         .into_iter()
+        .filter(|(_, role)| role.can_read())
         .map(|(id, _)| id)
         .collect();
     let active_epoch_gen = latest_slot.map(|(seq, _)| seq);
@@ -2541,7 +2542,7 @@ fn build_server_board_auth_snapshot(
         board_binding: BoardBinding::from_secret(&board),
         cipher: board.mesh_cipher(),
         is_restricted,
-        authorized_devices,
+        readable_devices,
         active_epoch_gen,
         active_epoch_key,
         active_blobs,
