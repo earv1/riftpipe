@@ -4,19 +4,21 @@
 //! stdout/stderr formatting, and OS signal handling.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use riftpipe::net::rendezvous::{DiscoveryConfig, DiscoveryMode};
 use riftpipe::net::transport::IrohNet;
+use riftpipe::security::user_config;
 use riftpipe::sync::service::{self, ServiceSpec};
 use riftpipe::sync::share_control;
 use riftpipe::sync::share_format::{self, OutputFormat};
 use riftpipe::sync::share_registry::{self, ShareMetadata, ShareTargetKind};
 use riftpipe::sync::share_session::{
-    self, ShareHostOptions, ShareHostSession, ShareJoinOptions, ShareJoinSession,
-    DEFAULT_INVITE_MAX_USES, DEFAULT_INVITE_TTL_MS,
+    self, ShareHostOptions, ShareHostSession, ShareJoinOptions, ShareJoinOutcome,
+    ShareJoinSession, DEFAULT_INVITE_MAX_USES, DEFAULT_INVITE_TTL_MS,
 };
 use riftpipe::sync::{ContentTarget, ConvergeOpts, ShareMode};
 use riftpipe_core::security::identity::DeviceId;
@@ -33,6 +35,8 @@ const SERVICE_INHERITED_ENV: &[&str] = &[
     "RIFTPIPE_IROH_RELAY",
     "RIFTPIPE_IROH_PKARR",
     "RIFTPIPE_PORTMAPPER",
+    "RIFTPIPE_SERVER",
+    "RIFTPIPE_ALLOW_DEV_SERVER_URLS",
 ];
 
 // ── Usage helpers ────────────────────────────────────────────────────────────
@@ -51,6 +55,10 @@ fn print_share_usage() {
     eprintln!("  --name <label>          human-friendly share label");
     eprintln!("  --service               install and start a background OS service (launchd / systemd --user)");
     eprintln!("  --resume                resume existing share state without minting a fresh invite");
+    eprintln!("  --server <url>          server base URL for async offline sync / pickup");
+    eprintln!("  --server-token <token>  server deposit/admin token (prefer RIFTPIPE_SERVER_TOKEN or config.toml)");
+    eprintln!("  --no-server             ignore RIFTPIPE_SERVER and config.toml default server");
+    eprintln!("  --offline               upload E2EE pickup to --server and exit immediately");
     eprintln!("  --include <glob>        include paths matching glob (repeatable)");
     eprintln!("  --exclude <glob>        exclude paths matching glob (repeatable)");
     eprintln!("  --no-default-ignore     disable built-in ignore list (alias: --include-ignored)");
@@ -73,6 +81,7 @@ fn print_join_usage() {
     eprintln!("  --state-dir <dir>       override machine-local state directory");
     eprintln!("  --service               redeem invite interactively, then install & start a background OS service");
     eprintln!("  --resume                resume from persisted sealed ticket in <state-dir>/share.toml");
+    eprintln!("  --server <url>          override/fallback pickup server URL for bare inv1. links");
     eprintln!("  --include <glob>        include paths matching glob (repeatable)");
     eprintln!("  --exclude <glob>        exclude paths matching glob (repeatable)");
     eprintln!("  --no-default-ignore     disable built-in ignore list (alias: --include-ignored)");
@@ -272,7 +281,7 @@ enum ShareAction {
     Run(Box<ShareArgs>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ShareArgs {
     target: Option<PathBuf>,
     mode: ShareMode,
@@ -284,8 +293,38 @@ struct ShareArgs {
     name: Option<String>,
     service: bool,
     resume: bool,
+    server: Option<String>,
+    server_token: Option<String>,
+    no_server: bool,
+    offline: bool,
     filter: FilterFlags,
     net: NetFlags,
+}
+
+impl fmt::Debug for ShareArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareArgs")
+            .field("target", &self.target)
+            .field("mode", &self.mode)
+            .field("ttl_ms", &self.ttl_ms)
+            .field("max_uses", &self.max_uses)
+            .field("auto_approve", &self.auto_approve)
+            .field("format", &self.format)
+            .field("state_dir", &self.state_dir)
+            .field("name", &self.name)
+            .field("service", &self.service)
+            .field("resume", &self.resume)
+            .field("server", &self.server)
+            .field(
+                "server_token",
+                &self.server_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("no_server", &self.no_server)
+            .field("offline", &self.offline)
+            .field("filter", &self.filter)
+            .field("net", &self.net)
+            .finish()
+    }
 }
 
 fn parse_share_args(args: &[String]) -> Result<ShareAction, String> {
@@ -299,6 +338,10 @@ fn parse_share_args(args: &[String]) -> Result<ShareAction, String> {
     let mut name: Option<String> = None;
     let mut service = false;
     let mut resume = false;
+    let mut server: Option<String> = None;
+    let mut server_token: Option<String> = None;
+    let mut no_server = false;
+    let mut offline = false;
     let mut filter = FilterFlags::default();
     let mut net = NetFlags::default();
 
@@ -349,6 +392,24 @@ fn parse_share_args(args: &[String]) -> Result<ShareAction, String> {
                 resume = true;
                 i += 1;
             }
+            "--server" => {
+                let v = args.get(i + 1).ok_or("--server requires a URL")?;
+                server = Some(v.clone());
+                i += 2;
+            }
+            "--server-token" => {
+                let v = args.get(i + 1).ok_or("--server-token requires a value")?;
+                server_token = Some(v.clone());
+                i += 2;
+            }
+            "--no-server" => {
+                no_server = true;
+                i += 1;
+            }
+            "--offline" => {
+                offline = true;
+                i += 1;
+            }
             "--include" => {
                 let v = args.get(i + 1).ok_or("--include requires a glob pattern")?;
                 filter.includes.push(v.clone());
@@ -393,6 +454,20 @@ fn parse_share_args(args: &[String]) -> Result<ShareAction, String> {
     if target.is_none() && !(resume && state_dir.is_some()) {
         return Err("<file|dir> is required".to_string());
     }
+    if no_server && server.is_some() {
+        return Err("cannot combine --server with --no-server".to_string());
+    }
+    if offline {
+        if mode == ShareMode::Drop {
+            return Err("--offline is not supported with --mode drop".to_string());
+        }
+        if service {
+            return Err("--offline cannot be combined with --service".to_string());
+        }
+        if resume {
+            return Err("--offline cannot be combined with --resume".to_string());
+        }
+    }
 
     Ok(ShareAction::Run(Box::new(ShareArgs {
         target,
@@ -405,6 +480,10 @@ fn parse_share_args(args: &[String]) -> Result<ShareAction, String> {
         name,
         service,
         resume,
+        server,
+        server_token,
+        no_server,
+        offline,
         filter,
         net,
     })))
@@ -454,6 +533,62 @@ pub async fn cmd_share(args: &[String]) -> i32 {
             return 2;
         }
     };
+
+    let user_cfg = match user_config::load_user_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[riftpipe] share: {e}");
+            return 2;
+        }
+    };
+    let allow_dev = user_config::resolve_allow_dev_urls_from_env(&user_cfg);
+    let server_url = match user_config::resolve_server_url_from_env(
+        parsed.server.as_deref(),
+        parsed.no_server,
+        &user_cfg,
+        allow_dev,
+    ) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("[riftpipe] share: {e}");
+            return 2;
+        }
+    };
+    if parsed.server_token.is_some() {
+        eprintln!(
+            "[riftpipe] share: note: passing --server-token on the command line may expose it in process listings; prefer RIFTPIPE_SERVER_TOKEN or sealed server.token in config.toml"
+        );
+    }
+    let server_token = match user_config::resolve_server_token_from_env(
+        parsed.server_token.as_deref(),
+        &user_cfg,
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[riftpipe] share: {e}");
+            return 2;
+        }
+    };
+    if parsed.offline {
+        if server_url.is_none() {
+            eprintln!(
+                "[riftpipe] share: --offline requires a server URL (--server, RIFTPIPE_SERVER, or config.toml)"
+            );
+            return 2;
+        }
+        if parsed.mode == ShareMode::Drop {
+            eprintln!("[riftpipe] share: --offline is not supported with --mode drop");
+            return 2;
+        }
+        if parsed.service {
+            eprintln!("[riftpipe] share: --offline cannot be combined with --service");
+            return 2;
+        }
+        if parsed.resume {
+            eprintln!("[riftpipe] share: --offline cannot be combined with --resume");
+            return 2;
+        }
+    }
 
     let target = match &parsed.target {
         Some(p) => match share_session::resolve_host_target(p) {
@@ -521,6 +656,23 @@ pub async fn cmd_share(args: &[String]) -> i32 {
     opts.allowed_relays = allowed_relays;
     opts.path_filter = path_filter;
     opts.create_initial_invite = !parsed.resume;
+    opts.server_url = server_url.clone();
+    opts.server_token = server_token;
+    opts.allow_dev_urls = allow_dev;
+    opts.offline = parsed.offline;
+
+    if parsed.offline {
+        let info = match ShareHostSession::deposit_offline(opts).await {
+            Ok(info) => info,
+            Err(e) => {
+                eprintln!("[riftpipe] share: {e}");
+                return 1;
+            }
+        };
+        println!("{}", share_format::format_share_output(&info, parsed.format));
+        let _ = std::io::stdout().flush();
+        return 0;
+    }
 
     if parsed.service {
         let (mut info, mut meta, state_dir) = match ShareHostSession::prepare_for_service(opts).await
@@ -552,6 +704,12 @@ pub async fn cmd_share(args: &[String]) -> i32 {
         }
         if parsed.auto_approve {
             svc_args.push("--auto-approve".to_string());
+        }
+        if let Some(ref url) = server_url {
+            svc_args.push("--server".to_string());
+            svc_args.push(url.clone());
+        } else if parsed.no_server {
+            svc_args.push("--no-server".to_string());
         }
         push_filter_and_net_args(&mut svc_args, &parsed.filter, &parsed.net);
 
@@ -784,6 +942,7 @@ struct JoinArgs {
     state_dir: Option<PathBuf>,
     service: bool,
     resume: bool,
+    server: Option<String>,
     filter: FilterFlags,
     net: NetFlags,
 }
@@ -797,6 +956,7 @@ fn parse_join_args(args: &[String]) -> Result<JoinAction, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut service = false;
     let mut resume = false;
+    let mut server: Option<String> = None;
     let mut filter = FilterFlags::default();
     let mut net = NetFlags::default();
 
@@ -834,6 +994,11 @@ fn parse_join_args(args: &[String]) -> Result<JoinAction, String> {
             "--resume" => {
                 resume = true;
                 i += 1;
+            }
+            "--server" => {
+                let v = args.get(i + 1).ok_or("--server requires a URL")?;
+                server = Some(v.clone());
+                i += 2;
             }
             "--include" => {
                 let v = args.get(i + 1).ok_or("--include requires a glob pattern")?;
@@ -916,6 +1081,7 @@ fn parse_join_args(args: &[String]) -> Result<JoinAction, String> {
         state_dir,
         service,
         resume,
+        server,
         filter,
         net,
     })))
@@ -931,6 +1097,27 @@ pub async fn cmd_join(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!("[riftpipe] join: {e}");
             print_join_usage();
+            return 2;
+        }
+    };
+
+    let user_cfg = match user_config::load_user_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[riftpipe] join: {e}");
+            return 2;
+        }
+    };
+    let allow_dev = user_config::resolve_allow_dev_urls_from_env(&user_cfg);
+    let server_url = match user_config::resolve_server_url_from_env(
+        parsed.server.as_deref(),
+        false,
+        &user_cfg,
+        allow_dev,
+    ) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("[riftpipe] join: {e}");
             return 2;
         }
     };
@@ -1023,6 +1210,8 @@ pub async fn cmd_join(args: &[String]) -> i32 {
     opts.path_filter = path_filter;
     opts.once = parsed.once;
     opts.converge = converge.clone();
+    opts.server_url = server_url;
+    opts.allow_dev_urls = allow_dev;
 
     let on_safety_code = |code: &str| {
         eprintln!("[riftpipe] safety code: {code} (verify with host if manual approval is enabled)");
@@ -1135,11 +1324,25 @@ pub async fn cmd_join(args: &[String]) -> i32 {
     }
 
     let started = tokio::select! {
-        res = ShareJoinSession::join_and_sync(opts, on_safety_code) => Some(res),
+        res = ShareJoinSession::join_auto(opts, on_safety_code) => Some(res),
         _ = shutdown_signal() => None,
     };
     let mut session = match started {
-        Some(Ok(s)) => s,
+        Some(Ok(ShareJoinOutcome::Live(s))) => s,
+        Some(Ok(ShareJoinOutcome::OfflinePickedUp(summary))) => {
+            let file_word = if summary.file_count == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            println!(
+                "Picked up offline share ({} {file_word}, {}) into {}",
+                summary.file_count,
+                share_format::format_bytes_human(summary.total_bytes),
+                summary.target_path.display()
+            );
+            return 0;
+        }
         Some(Err(e)) => {
             eprintln!("[riftpipe] join: {e}");
             return 1;
@@ -1372,6 +1575,65 @@ pub async fn cmd_shares(args: &[String]) -> i32 {
             timeout_ms,
             keep_service,
         } => {
+            if let Ok((entry, Some(mut meta))) = share_registry::resolve_share(
+                id.as_deref(),
+                state_dir.as_deref(),
+                cwd.as_deref(),
+            ) {
+                if meta.offline_pickup_id.is_some() {
+                    let (allow_dev, server_token) = if meta.role == share_registry::ShareRole::Host {
+                        let user_cfg = match user_config::load_user_config() {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("[riftpipe] shares stop: {e}");
+                                return 2;
+                            }
+                        };
+                        let allow_dev = user_config::resolve_allow_dev_urls_from_env(&user_cfg);
+                        let server_token =
+                            match user_config::resolve_server_token_from_env(None, &user_cfg) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    eprintln!("[riftpipe] shares stop: {e}");
+                                    return 2;
+                                }
+                            };
+                        (allow_dev, server_token)
+                    } else {
+                        (false, None)
+                    };
+                    match share_session::stop_offline_share(
+                        &entry,
+                        &mut meta,
+                        server_token.as_deref().map(String::as_str),
+                        allow_dev,
+                    )
+                    .await
+                    {
+                        Ok(Some(share_session::OfflineStopOutcome::RevokedOnServer {
+                            pickup_id,
+                        })) => {
+                            println!("Revoked offline pickup {pickup_id}");
+                            return 0;
+                        }
+                        Ok(Some(share_session::OfflineStopOutcome::RemovedLocalOnly {
+                            pickup_id,
+                            reason,
+                        })) => {
+                            println!(
+                                "Removed local offline share record for pickup {pickup_id} ({reason})."
+                            );
+                            return 0;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!("[riftpipe] shares stop: {e}");
+                            return 1;
+                        }
+                    }
+                }
+            }
+
             match share_control::stop_share(
                 id.as_deref(),
                 state_dir.as_deref(),
@@ -1769,5 +2031,83 @@ mod tests {
         let abs = absolutize_state_dir(rel);
         assert!(abs.is_absolute(), "expected absolute path, got {}", abs.display());
         assert!(abs.ends_with(rel));
+    }
+
+    #[test]
+    fn parse_share_server_and_offline_flags() {
+        let act = parse_share_args(&sv(&[
+            "./doc.pdf",
+            "--server",
+            "https://sync.example.com",
+            "--server-token",
+            "super-secret-token-value",
+            "--offline",
+        ]))
+        .unwrap();
+        let ShareAction::Run(a) = act else {
+            panic!("expected Run");
+        };
+        assert_eq!(a.server.as_deref(), Some("https://sync.example.com"));
+        assert_eq!(a.server_token.as_deref(), Some("super-secret-token-value"));
+        assert!(!a.no_server);
+        assert!(a.offline);
+
+        // Debug output must never leak server_token.
+        let dbg = format!("{a:?}");
+        assert!(
+            !dbg.contains("super-secret-token-value"),
+            "ShareArgs Debug leaked server_token: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"), "expected redacted marker: {dbg}");
+
+        let act = parse_share_args(&sv(&["./doc.pdf", "--no-server"])).unwrap();
+        let ShareAction::Run(a) = act else {
+            panic!("expected Run");
+        };
+        assert!(a.no_server);
+        assert!(a.server.is_none());
+
+        // Conflicts & fail-closed combinations
+        assert!(parse_share_args(&sv(&[
+            "./doc.pdf",
+            "--server",
+            "https://sync.example.com",
+            "--no-server"
+        ]))
+        .is_err());
+        assert!(parse_share_args(&sv(&["./doc.pdf", "--offline", "--service"])).is_err());
+        assert!(parse_share_args(&sv(&[
+            "--offline",
+            "--resume",
+            "--state-dir",
+            "/tmp/sd"
+        ]))
+        .is_err());
+        assert!(parse_share_args(&sv(&["./doc.pdf", "--offline", "--mode", "drop"])).is_err());
+    }
+
+    #[test]
+    fn parse_join_server_flag() {
+        let act = parse_join_args(&sv(&[
+            "inv1.abc.def.123",
+            "out-dir",
+            "--server",
+            "https://sync.example.com",
+        ]))
+        .unwrap();
+        let JoinAction::Run(a) = act else {
+            panic!("expected Run");
+        };
+        assert_eq!(a.server.as_deref(), Some("https://sync.example.com"));
+        assert!(parse_join_args(&sv(&["inv1.abc", "--server"])).is_err());
+    }
+    #[test]
+    fn service_inherited_env_excludes_server_token() {
+        assert!(
+            !SERVICE_INHERITED_ENV.contains(&"RIFTPIPE_SERVER_TOKEN"),
+            "SERVICE_INHERITED_ENV must never copy plaintext RIFTPIPE_SERVER_TOKEN into service files"
+        );
+        assert!(SERVICE_INHERITED_ENV.contains(&"RIFTPIPE_SERVER"));
+        assert!(SERVICE_INHERITED_ENV.contains(&"RIFTPIPE_ALLOW_DEV_SERVER_URLS"));
     }
 }
