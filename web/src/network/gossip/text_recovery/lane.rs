@@ -132,6 +132,39 @@ impl MeshText {
                 }
             }
         }
+        for msg in acc.drop_sync {
+            if is_disallowed_text_channel(&msg, opfs::addresses_text) {
+                continue;
+            }
+            let applied = self.sy.borrow_mut().receive_drop(msg);
+            match applied.change {
+                Some(Change::Write { path, bytes }) if is_text_path(&path) => {
+                    if let Err(e) = opfs::write_path_in(&self.topic, &path, &bytes).await {
+                        warn(&e);
+                        continue;
+                    }
+                    let rec = self.sy.borrow().durable(&path);
+                    if let Some(rec) = rec {
+                        if let Err(e) = opfs::write_record_checked(&self.topic, &rec).await {
+                            warn(&e);
+                        }
+                    }
+                    notify.push(Delivery::Text(Change::Write { path, bytes }));
+                }
+                Some(change @ (Change::Write { .. } | Change::WalAppend { .. })) => {
+                    let record = applied.save.and_then(|path| {
+                        (!is_wal_path(&path) && !is_text_path(&path))
+                            .then(|| self.sy.borrow().durable(&path).map(|rec| (path, Some(rec))))
+                            .flatten()
+                    });
+                    notify.push(Delivery::Ordinary {
+                        change: Some(change),
+                        record,
+                    });
+                }
+                _ => {}
+            }
+        }
         if acc.send_full_state {
             let paths = self.checked_publication_locked(lock).await?;
             let blocked = |p: &str| paths.contains(p);

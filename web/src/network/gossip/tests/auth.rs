@@ -1079,3 +1079,128 @@ async fn auth_event_fires_on_remote_trust_requests_delegation_and_not_on_noops()
 
     clear_active();
 }
+
+/// A `Role::Viewer` on a `Restricted` board holds the epoch key (`authorized && can_read &&
+/// !can_write && view_only`), decrypts sealed edits from the Admin, and cannot sign writes;
+/// any forged write sealed under the epoch key by the Viewer is dropped by the Admin.
+#[wasm_bindgen_test]
+fn restricted_viewer_role_reads_sealed_state_and_cannot_write() {
+    let topic = riftpipe_core::security::crypto::generate_secret();
+    let mut admin = Auth::load(DeviceKey::from_seed(&[211; 32]), BoardBinding::legacy(topic));
+    let mut viewer = Auth::load(DeviceKey::from_seed(&[212; 32]), BoardBinding::legacy(topic));
+
+    let claim = admin.lock_as_author().expect("admin claims board");
+    deliver(&claim, &mut viewer);
+    admin.accept(viewer.request_access("Viewer").expect("viewer asks"));
+    let g = admin.grant_role(viewer.my_id(), Role::Viewer).expect("admin grants Viewer");
+    deliver(&g, &mut viewer);
+
+    assert_eq!(viewer.mode(), AccessMode::Restricted);
+    assert!(viewer.authorized(), "Viewer is authorized in the trust log");
+    assert!(viewer.can_read(), "Viewer holds the epoch key and can read");
+    assert!(!viewer.can_write(), "Viewer cannot write");
+    assert!(viewer.view_only(), "Viewer is view_only on a Restricted board");
+
+    // Admin seals an edit; Viewer decrypts and applies it.
+    let admin_write = admin.sign(lww("board.bin")).expect("admin seals write");
+    assert!(matches!(admin_write, MeshMsg::Sealed(_)));
+    let v_acc = viewer.accept(dup(&admin_write));
+    assert_eq!(v_acc.apply.len(), 1, "Viewer receives sealed edits from Admin");
+
+    // Viewer's own Auth refuses to sign writes, but permits read-only Hello.
+    assert!(viewer.sign(lww("rogue.bin")).is_none(), "Viewer cannot sign Lww");
+    assert!(
+        viewer
+            .sign(SyncMsg::Delete {
+                path: "board.bin".into(),
+                ids: vec![1],
+                seen: vec![],
+                origin: None,
+                vv: vec![],
+                version: 2,
+            })
+            .is_none(),
+        "Viewer cannot sign Delete"
+    );
+    let hello = viewer
+        .sign(SyncMsg::Hello { versions: vec![], lww_versions: vec![] })
+        .expect("Viewer signs sealed Hello");
+    let h_acc = admin.accept(dup(&hello));
+    assert!(h_acc.apply.is_empty());
+    assert_eq!(h_acc.read_only.len(), 1, "Admin routes Viewer Hello to read_only");
+
+    // Forged write signed by Viewer and sealed under the current epoch key is dropped by Admin.
+    let v_key = DeviceKey::from_seed(&[212; 32]);
+    let rogue_inner = MeshMsg::SignedSync(
+        v_key.sign_write(postcard::to_allocvec(&lww("rogue.bin")).unwrap()),
+    );
+    let rogue_sealed = viewer
+        .epochs()
+        .seal(&rogue_inner, viewer.trust())
+        .expect("viewer holds epoch key");
+    let a_acc = admin.accept(rogue_sealed);
+    assert!(a_acc.apply.is_empty(), "Admin drops rogue Viewer write");
+    assert!(a_acc.read_only.is_empty(), "Admin drops rogue Viewer write from read_only");
+    assert!(a_acc.drop_sync.is_empty(), "Admin drops rogue Viewer write from drop_sync");
+}
+
+/// A `Role::Drop` peer on a `Restricted` board routes in-prefix create/append messages into
+/// `Accepted::drop_sync` on the Admin, while out-of-prefix writes and `Delete` messages are dropped.
+#[wasm_bindgen_test]
+fn restricted_drop_role_routes_in_prefix_to_drop_sync_and_rejects_out_of_prefix_and_deletes() {
+    let topic = riftpipe_core::security::crypto::generate_secret();
+    let mut admin = Auth::load(DeviceKey::from_seed(&[213; 32]), BoardBinding::legacy(topic));
+    let mut dropper = Auth::load(DeviceKey::from_seed(&[214; 32]), BoardBinding::legacy(topic));
+
+    let claim = admin.lock_as_author().expect("admin claims board");
+    deliver(&claim, &mut dropper);
+    admin.accept(dropper.request_access("Dropper").expect("dropper asks"));
+    let g = admin
+        .grant_drop(dropper.my_id(), "drop-aabbccdd/".to_string())
+        .expect("admin grants Drop");
+    deliver(&g, &mut dropper);
+
+    assert!(dropper.authorized());
+    assert!(!dropper.can_read(), "Drop peer cannot read board state");
+    assert!(dropper.can_write(), "Drop peer can write under its drop prefix");
+
+    // In-prefix create -> Admin routes to drop_sync (never apply or read_only).
+    let in_prefix = dropper
+        .sign(lww("drop-aabbccdd/file.bin"))
+        .expect("dropper seals in-prefix write");
+    let acc_ok = admin.accept(dup(&in_prefix));
+    assert!(acc_ok.apply.is_empty(), "Drop write must not enter apply");
+    assert!(acc_ok.read_only.is_empty(), "Drop write must not enter read_only");
+    assert_eq!(acc_ok.drop_sync.len(), 1, "in-prefix Drop write enters drop_sync");
+
+    // Out-of-prefix write and Delete (forged & sealed with Drop's epoch key) -> dropped by Admin.
+    let d_key = DeviceKey::from_seed(&[214; 32]);
+    let seal_as_drop = |msg: &SyncMsg| -> MeshMsg {
+        let signed = MeshMsg::SignedSync(d_key.sign_write(postcard::to_allocvec(msg).unwrap()));
+        dropper
+            .epochs()
+            .seal(&signed, dropper.trust())
+            .expect("dropper holds epoch key")
+    };
+
+    for forged in [
+        seal_as_drop(&lww("other/escape.bin")),
+        seal_as_drop(&SyncMsg::Delete {
+            path: "drop-aabbccdd/file.bin".into(),
+            ids: vec![1],
+            seen: vec![],
+            origin: None,
+            vv: vec![],
+            version: 2,
+        }),
+        seal_as_drop(&SyncMsg::Hello {
+            versions: vec![],
+            lww_versions: vec![],
+        }),
+    ] {
+        let acc = admin.accept(forged);
+        assert!(acc.apply.is_empty());
+        assert!(acc.read_only.is_empty());
+        assert!(acc.drop_sync.is_empty());
+    }
+}
