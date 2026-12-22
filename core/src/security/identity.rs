@@ -102,6 +102,14 @@ impl DeviceKey {
         TrustEntry::Grant { device, role, by, nonce, sig }
     }
 
+    /// Grant `device` `Role::Drop` scoped to `prefix` (an Admin action — validated on apply).
+    /// `prefix` must satisfy [`is_valid_drop_prefix`]; `nonce` makes re-grants distinct.
+    pub fn grant_drop(&self, device: DeviceId, prefix: String, nonce: [u8; 16]) -> TrustEntry {
+        let by = self.id();
+        let sig = self.sign(&grant_drop_msg(&device, &prefix, &by, &nonce)).to_vec();
+        TrustEntry::GrantDrop { device, prefix, by, nonce, sig }
+    }
+
     /// Revoke `device` (an Admin action, or a device removing itself).
     pub fn revoke(&self, device: DeviceId, nonce: [u8; 16]) -> TrustEntry {
         let by = self.id();
@@ -182,12 +190,113 @@ impl SignedWrite {
 }
 
 /// A device's authority on a board.
+/// WIRE: carried in TrustEntry::{Grant, Passkey} — variant order is pinned
+/// (Admin=0, Member=1, Viewer=2, Drop=3); never reorder.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
     /// May grant and revoke devices (and read/write).
     Admin,
     /// May read/write, but not manage membership.
     Member,
+    /// May read (receives epoch keys on Restricted boards), but all writes are rejected.
+    Viewer,
+    /// Create/append-only writer scoped to an assigned prefix (granted only via `TrustEntry::GrantDrop`).
+    Drop,
+}
+
+impl Role {
+    pub const fn can_manage(self) -> bool {
+        matches!(self, Role::Admin)
+    }
+
+    pub const fn can_edit(self) -> bool {
+        matches!(self, Role::Admin | Role::Member)
+    }
+
+    pub const fn can_read(self) -> bool {
+        matches!(self, Role::Admin | Role::Member | Role::Viewer)
+    }
+
+    pub const fn is_viewer(self) -> bool {
+        matches!(self, Role::Viewer)
+    }
+
+    pub const fn is_drop(self) -> bool {
+        matches!(self, Role::Drop)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Member => "member",
+            Role::Viewer => "viewer",
+            Role::Drop => "drop",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "admin" => Some(Role::Admin),
+            "member" => Some(Role::Member),
+            "viewer" => Some(Role::Viewer),
+            "drop" => Some(Role::Drop),
+            _ => None,
+        }
+    }
+}
+
+/// Maximum UTF-8 byte length for a `Role::Drop` prefix.
+pub const MAX_DROP_PREFIX_BYTES: usize = 128;
+
+/// Default per-device drop prefix (`"drop-<8-hex>/"`).
+pub fn default_drop_prefix(device: &DeviceId) -> String {
+    format!("drop-{:02x}{:02x}{:02x}{:02x}/", device[0], device[1], device[2], device[3])
+}
+
+/// Whether `prefix` is a valid canonical drop-box directory prefix.
+pub fn is_valid_drop_prefix(prefix: &str) -> bool {
+    if prefix.is_empty()
+        || prefix.len() > MAX_DROP_PREFIX_BYTES
+        || !prefix.ends_with('/')
+        || prefix.starts_with('/')
+        || prefix.contains('\0')
+        || prefix.contains('\\')
+        || prefix.contains("//")
+    {
+        return false;
+    }
+    let body = prefix.trim_end_matches('/');
+    if body.is_empty() {
+        return false;
+    }
+    body.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg != ".riftpipe"
+            && seg != ".git"
+            && !seg.bytes().any(|b| b < 0x20 || b == 0x7f)
+    })
+}
+
+/// Whether `path` is a valid relative file path strictly inside `prefix`.
+pub fn path_matches_drop_prefix(path: &str, prefix: &str) -> bool {
+    if !is_valid_drop_prefix(prefix)
+        || !path.starts_with(prefix)
+        || path.len() <= prefix.len()
+        || path.ends_with('/')
+        || path.contains('\0')
+        || path.contains('\\')
+        || path.contains("//")
+    {
+        return false;
+    }
+    path[prefix.len()..].split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.bytes().any(|b| b < 0x20 || b == 0x7f)
+    })
 }
 
 /// One signed record in the append-only trust log. Serialized (postcard) and
@@ -224,6 +333,9 @@ pub enum TrustEntry {
     /// entries whose signer is an Admin *right now*, the one with the largest `(clock, by, nonce)`
     /// wins; `clock` is [`TrustLog::next_server_clock`] (`u64::MAX` is rejected). APPENDED (protocol v9, index 7).
     Server { server: Option<ServerSpec>, clock: u64, by: DeviceId, nonce: [u8; 16], sig: Vec<u8> },
+    /// `by` (must be a current Admin) grants `device` `Role::Drop` scoped to `prefix`
+    /// (validated via [`is_valid_drop_prefix`]). APPENDED (index 8).
+    GrantDrop { device: DeviceId, prefix: String, by: DeviceId, nonce: [u8; 16], sig: Vec<u8> },
 }
 
 pub const MAX_SERVER_URL_LEN: usize = 256;
@@ -473,6 +585,9 @@ fn bound_genesis_msg(board: &[u8; 32], founder: &DeviceId, delegation: &Option<C
 fn grant_msg(device: &DeviceId, role: Role, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
     postcard::to_allocvec(&("riftpipe-grant-v1", device, role, by, nonce)).expect("encode")
 }
+fn grant_drop_msg(device: &DeviceId, prefix: &str, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
+    postcard::to_allocvec(&("riftpipe-grant-drop-v1", device, prefix, by, nonce)).expect("encode")
+}
 fn revoke_msg(device: &DeviceId, by: &DeviceId, nonce: &[u8; 16]) -> Vec<u8> {
     postcard::to_allocvec(&("riftpipe-revoke-v1", device, by, nonce)).expect("encode")
 }
@@ -514,7 +629,8 @@ pub(crate) fn entry_id(e: &TrustEntry) -> [u8; 32] {
         | TrustEntry::Revoke { sig, .. }
         | TrustEntry::Passkey { sig, .. }
         | TrustEntry::Access { sig, .. }
-        | TrustEntry::Server { sig, .. } => *blake3::hash(sig).as_bytes(),
+        | TrustEntry::Server { sig, .. }
+        | TrustEntry::GrantDrop { sig, .. } => *blake3::hash(sig).as_bytes(),
         TrustEntry::PasskeyLink { device, cred_id, nonce, .. } => {
             let msg = postcard::to_allocvec(&("riftpipe-passkey-link-id", device, cred_id, nonce)).expect("encode");
             *blake3::hash(&msg).as_bytes()
@@ -578,6 +694,8 @@ pub struct TrustLog {
     board: Option<BoardBinding>,
     founder: Option<DeviceId>,
     roles: HashMap<DeviceId, Role>,
+    /// Assigned drop prefix for each `Role::Drop` device.
+    drop_prefixes: HashMap<DeviceId, String>,
     /// Entries whose signature checked out but that couldn't apply yet.
     pending: Vec<TrustEntry>,
     /// Deferred `TrustEntry::Server` entries awaiting `board` or Admin signer grant.
@@ -626,6 +744,23 @@ impl TrustLog {
     /// `id`'s current role, if authorized.
     pub fn role(&self, id: &DeviceId) -> Option<Role> {
         self.roles.get(id).copied()
+    }
+
+    /// `id`'s assigned drop prefix, if `id` currently holds `Role::Drop`.
+    pub fn drop_prefix(&self, id: &DeviceId) -> Option<&str> {
+        (self.role(id) == Some(Role::Drop))
+            .then(|| self.drop_prefixes.get(id).map(String::as_str))
+            .flatten()
+    }
+
+    /// Whether `id` may perform full edits (`Admin` or `Member`).
+    pub fn can_edit(&self, id: &DeviceId) -> bool {
+        self.role(id).is_some_and(Role::can_edit)
+    }
+
+    /// Whether `id` may read board content (`Admin`, `Member`, or `Viewer`).
+    pub fn can_read(&self, id: &DeviceId) -> bool {
+        self.role(id).is_some_and(Role::can_read)
     }
 
     /// The founding device, once a genesis has been applied.
@@ -881,7 +1016,8 @@ impl TrustLog {
                 Outcome::Applied
             }
             TrustEntry::Grant { device, role, by, nonce, sig } => {
-                if !verify(by, &grant_msg(device, *role, by, nonce), sig) {
+                // `Role::Drop` can only be minted via `TrustEntry::GrantDrop` with a validated prefix.
+                if *role == Role::Drop || !verify(by, &grant_msg(device, *role, by, nonce), sig) {
                     return Outcome::Rejected;
                 }
                 // The founder is permanently Admin — a grant targeting it is a no-op.
@@ -891,6 +1027,7 @@ impl TrustLog {
                 match self.role(by) {
                     Some(Role::Admin) => {
                         self.roles.insert(*device, *role);
+                        self.drop_prefixes.remove(device);
                         self.revoked.remove(device);
                         Outcome::Applied
                     }
@@ -911,6 +1048,7 @@ impl TrustLog {
                 let self_leave = by == device;
                 if by_is_admin || self_leave {
                     self.roles.remove(device);
+                    self.drop_prefixes.remove(device);
                     self.revoked.insert(*device);
                     Outcome::Applied
                 } else {
@@ -920,7 +1058,10 @@ impl TrustLog {
                 }
             }
             TrustEntry::Passkey { cred, role, by, nonce, sig } => {
-                if !verify(by, &passkey_msg(cred, *role, by, nonce), sig) || !cred.is_well_formed() {
+                if *role == Role::Drop
+                    || !verify(by, &passkey_msg(cred, *role, by, nonce), sig)
+                    || !cred.is_well_formed()
+                {
                     return Outcome::Rejected;
                 }
                 match self.role(by) {
@@ -953,6 +1094,7 @@ impl TrustLog {
                     return Outcome::Applied;
                 }
                 self.roles.insert(*device, role);
+                self.drop_prefixes.remove(device);
                 self.revoked.remove(device);
                 Outcome::Applied
             }
@@ -998,6 +1140,23 @@ impl TrustLog {
                             nonce: *nonce,
                             server: server.clone(),
                         });
+                        Outcome::Applied
+                    }
+                    _ => Outcome::Deferred,
+                }
+            }
+            TrustEntry::GrantDrop { device, prefix, by, nonce, sig } => {
+                if !is_valid_drop_prefix(prefix)
+                    || self.founder == Some(*device)
+                    || !verify(by, &grant_drop_msg(device, prefix, by, nonce), sig)
+                {
+                    return Outcome::Rejected;
+                }
+                match self.role(by) {
+                    Some(Role::Admin) => {
+                        self.roles.insert(*device, Role::Drop);
+                        self.drop_prefixes.insert(*device, prefix.clone());
+                        self.revoked.remove(device);
                         Outcome::Applied
                     }
                     _ => Outcome::Deferred,
@@ -2161,5 +2320,122 @@ mod tests {
         // A different signer can still buffer its entry.
         assert!(!per_signer.apply(other.set_server(&topic, Some(spec), 1, nonce(1))));
         assert_eq!(per_signer.pending_server.len(), MAX_PENDING_SERVER_PER_SIGNER + 1);
+    }
+
+    #[test]
+    fn viewer_and_drop_roles_and_prefix_validation() {
+        let founder = DeviceKey::generate();
+        let viewer = DeviceKey::generate();
+        let dropper = DeviceKey::generate();
+        let member = DeviceKey::generate();
+        let outsider = DeviceKey::generate();
+        let mut log = legacy_log();
+        assert!(log.apply(founder.genesis()));
+
+        // Admin grants Viewer.
+        assert!(log.apply(founder.grant(viewer.id(), Role::Viewer, nonce(1))));
+        assert_eq!(log.role(&viewer.id()), Some(Role::Viewer));
+        assert!(log.is_authorized(&viewer.id()));
+        assert!(log.can_read(&viewer.id()));
+        assert!(!log.can_edit(&viewer.id()));
+        assert_eq!(log.drop_prefix(&viewer.id()), None);
+
+        // Role::Drop via Grant is rejected (fail closed).
+        assert!(!log.apply(founder.grant(dropper.id(), Role::Drop, nonce(2))));
+        assert!(!log.is_authorized(&dropper.id()));
+
+        // Role::Drop via Passkey is rejected (fail closed).
+        let (_sk, cred) = soft_passkey(7, "example.com");
+        assert!(!log.apply(founder.register_passkey(cred, Role::Drop, nonce(3))));
+
+        // Invalid prefixes in GrantDrop are rejected.
+        let too_long = format!("{}/", "a".repeat(MAX_DROP_PREFIX_BYTES));
+        for bad in [
+            "",
+            "no-slash",
+            "/abs/",
+            "../escape/",
+            "a/../b/",
+            "a/./b/",
+            "a//b/",
+            "a\\b/",
+            ".riftpipe/",
+            ".git/",
+            "a/\x01b/",
+            "a/\x7fb/",
+            too_long.as_str(),
+        ] {
+            assert!(
+                !log.apply(founder.grant_drop(dropper.id(), bad.into(), nonce(4))),
+                "prefix {bad:?} must be rejected"
+            );
+        }
+        assert!(!log.is_authorized(&dropper.id()));
+
+        // Valid GrantDrop succeeds.
+        let pref = default_drop_prefix(&dropper.id());
+        assert!(is_valid_drop_prefix(&pref));
+        assert!(log.apply(founder.grant_drop(dropper.id(), pref.clone(), nonce(5))));
+        assert_eq!(log.role(&dropper.id()), Some(Role::Drop));
+        assert_eq!(log.drop_prefix(&dropper.id()), Some(pref.as_str()));
+        assert!(log.is_authorized(&dropper.id()));
+        assert!(!log.can_read(&dropper.id()));
+        assert!(!log.can_edit(&dropper.id()));
+
+        // GrantDrop targeting founder is rejected.
+        assert!(!log.apply(founder.grant_drop(founder.id(), "drop-f/".into(), nonce(6))));
+        assert_eq!(log.role(&founder.id()), Some(Role::Admin));
+
+        // Non-admins (Member, Viewer, Drop) cannot Grant or GrantDrop.
+        assert!(log.apply(founder.grant(member.id(), Role::Member, nonce(7))));
+        for non_admin in [&member, &viewer, &dropper] {
+            assert!(!log.apply(non_admin.grant(outsider.id(), Role::Member, nonce(8))));
+            assert!(!log.apply(non_admin.grant_drop(outsider.id(), "drop-o/".into(), nonce(9))));
+        }
+        assert!(!log.is_authorized(&outsider.id()));
+
+        // Revoking a Drop device clears both role and drop_prefix.
+        assert!(log.apply(founder.revoke(dropper.id(), nonce(10))));
+        assert_eq!(log.role(&dropper.id()), None);
+        assert_eq!(log.drop_prefix(&dropper.id()), None);
+
+        // Re-granting as Drop, then promoting to Member/Viewer clears drop_prefix.
+        assert!(log.apply(founder.grant_drop(dropper.id(), pref.clone(), nonce(11))));
+        assert_eq!(log.drop_prefix(&dropper.id()), Some(pref.as_str()));
+        assert!(log.apply(founder.grant(dropper.id(), Role::Viewer, nonce(12))));
+        assert_eq!(log.role(&dropper.id()), Some(Role::Viewer));
+        assert_eq!(log.drop_prefix(&dropper.id()), None);
+    }
+
+    #[test]
+    fn path_matches_drop_prefix_cases() {
+        assert!(path_matches_drop_prefix("drop-aa/file.txt", "drop-aa/"));
+        assert!(path_matches_drop_prefix("drop-aa/sub/file.txt", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("drop-aa/", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("drop-aa/../secret.txt", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("drop-aa/./file.txt", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("drop-aa/sub//file.txt", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("drop-aa/sub\\file.txt", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("drop-aa/sub/\0file.txt", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("drop-bb/file.txt", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("secret.txt", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("/drop-aa/file.txt", "drop-aa/"));
+        assert!(!path_matches_drop_prefix("drop-aa/file.txt", "../bad/"));
+    }
+
+    #[test]
+    fn role_helpers_and_parse() {
+        assert_eq!(Role::parse("admin"), Some(Role::Admin));
+        assert_eq!(Role::parse("member"), Some(Role::Member));
+        assert_eq!(Role::parse("viewer"), Some(Role::Viewer));
+        assert_eq!(Role::parse("drop"), Some(Role::Drop));
+        assert_eq!(Role::parse("owner"), None);
+        for r in [Role::Admin, Role::Member, Role::Viewer, Role::Drop] {
+            assert_eq!(Role::parse(r.as_str()), Some(r));
+        }
+        assert!(Role::Admin.can_manage() && Role::Admin.can_edit() && Role::Admin.can_read());
+        assert!(!Role::Member.can_manage() && Role::Member.can_edit() && Role::Member.can_read());
+        assert!(!Role::Viewer.can_manage() && !Role::Viewer.can_edit() && Role::Viewer.can_read() && Role::Viewer.is_viewer());
+        assert!(!Role::Drop.can_manage() && !Role::Drop.can_edit() && !Role::Drop.can_read() && Role::Drop.is_drop());
     }
 }

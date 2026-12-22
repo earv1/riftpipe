@@ -61,6 +61,8 @@ pub(super) fn role_str(r: Role) -> &'static str {
     match r {
         Role::Admin => "admin",
         Role::Member => "member",
+        Role::Viewer => "viewer",
+        Role::Drop => "drop",
     }
 }
 

@@ -214,6 +214,34 @@ impl SyncMsg {
             | Self::ResyncRequest => None,
         }
     }
+
+    /// Target file path carried by a path-scoped sync message, if any.
+    pub fn target_path(&self) -> Option<&str> {
+        self.path()
+    }
+
+    /// Whether this message is an allowed create/append write variant for `Role::Drop`
+    /// (subject to prefix verification and `Syncer::receive_drop` create/append checks).
+    pub fn is_drop_write(&self) -> bool {
+        match self {
+            Self::TextDelta { .. }
+            | Self::Lww { .. }
+            | Self::WalFrames { .. }
+            | Self::Record { .. }
+            | Self::StratDelta { .. } => true,
+            Self::StratAdvert { reply, .. } => !*reply,
+            Self::Hello { .. }
+            | Self::ScopedHello { .. }
+            | Self::Resync { .. }
+            | Self::Version { .. }
+            | Self::StratDelete { .. }
+            | Self::Delete { .. }
+            | Self::Restore { .. }
+            | Self::StateDigest { .. }
+            | Self::ResyncRequest
+            | Self::BlobManifest { .. } => false,
+        }
+    }
 }
 
 /// How a peer's `Hello` compares to our state (anti-entropy).

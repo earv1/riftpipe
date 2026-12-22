@@ -19,8 +19,8 @@ use crate::security::epoch::{
     OpenError, Writer,
 };
 use crate::security::identity::{
-    passkey_link_challenge, BoardBinding, ClaimDelegation, DeviceId, DeviceKey, Role, ServerSpec,
-    TrustEntry, TrustLog,
+    is_valid_drop_prefix, passkey_link_challenge, path_matches_drop_prefix, BoardBinding,
+    ClaimDelegation, DeviceId, DeviceKey, Role, ServerSpec, TrustEntry, TrustLog,
 };
 use crate::security::keywrap::EncPublic;
 use crate::security::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
@@ -108,6 +108,7 @@ pub enum TrustAction {
         delegation: Option<ClaimDelegation>,
     },
     Grant(DeviceId),
+    GrantDrop { device: DeviceId, prefix: String },
     Revoke(DeviceId),
     SetAccess(AccessMode),
     ClaimWithPasskey(PasskeyCredential),
@@ -157,7 +158,9 @@ pub struct AuthEffects {
     pub send: Vec<(Scope, MeshMsg)>,
     /// Content messages admitted for `Syncer` apply + persist, with verified author if signed.
     pub admitted_sync: Vec<(SyncMsg, Option<DeviceId>)>,
-    /// Read-only messages from an unauthorized link viewer (answer via `receive_untrusted_read`,
+    /// Prefix-scoped create/append-only messages from a `Role::Drop` peer (`Syncer::receive_drop`).
+    pub drop_sync: Vec<(SyncMsg, DeviceId)>,
+    /// Read-only messages from an unauthorized link viewer or `Role::Viewer` (answer via `receive_untrusted_read`,
     /// never apply), with verified author if signed.
     pub read_only_sync: Vec<(SyncMsg, Option<DeviceId>)>,
     /// Durable auth state (`trust_entries` or `epoch_announces`) changed and should be saved.
@@ -186,6 +189,7 @@ impl AuthEffects {
     pub fn merge(&mut self, other: AuthEffects) {
         self.send.extend(other.send);
         self.admitted_sync.extend(other.admitted_sync);
+        self.drop_sync.extend(other.drop_sync);
         self.read_only_sync.extend(other.read_only_sync);
         self.persist_auth |= other.persist_auth;
         self.persist_epochs |= other.persist_epochs;
@@ -583,6 +587,22 @@ impl AuthSession {
         self.trust.role(&me) == Some(Role::Admin)
     }
 
+    pub fn my_role(&self) -> Option<Role> {
+        self.device_id().and_then(|id| self.trust.role(&id))
+    }
+
+    pub fn my_drop_prefix(&self) -> Option<&str> {
+        self.device_id().and_then(|id| self.trust.drop_prefix(&id))
+    }
+
+    pub fn is_viewer(&self) -> bool {
+        self.my_role() == Some(Role::Viewer)
+    }
+
+    pub fn is_drop(&self) -> bool {
+        self.my_role() == Some(Role::Drop)
+    }
+
     /// Whether this device may claim an unclaimed board (v2 boards require the
     /// creator or a verified `ClaimDelegation`).
     pub fn can_claim(&self) -> bool {
@@ -597,19 +617,33 @@ impl AuthSession {
     }
 
     pub fn can_read(&self) -> bool {
+        if self.is_drop() {
+            return false;
+        }
         !self.mode().seals_content() || self.holds_latest_epoch()
     }
 
     pub fn view_only(&self) -> bool {
-        self.mode() == AccessMode::LinkViewer && !self.me_authorized()
+        let mode = self.mode();
+        if mode == AccessMode::LinkEditor {
+            return false;
+        }
+        self.is_viewer() || (mode == AccessMode::LinkViewer && !self.me_authorized())
     }
 
     pub fn can_write(&self) -> bool {
-        self.mode() == AccessMode::LinkEditor || self.me_authorized()
+        let mode = self.mode();
+        mode == AccessMode::LinkEditor
+            || matches!(self.my_role(), Some(Role::Admin | Role::Member | Role::Drop))
+    }
+
+    pub fn can_full_write(&self) -> bool {
+        self.mode() == AccessMode::LinkEditor
+            || matches!(self.my_role(), Some(Role::Admin | Role::Member))
     }
 
     /// Are our writes held back right now (restricted without a sealable epoch key,
-    /// or view-only on a LinkViewer board)?
+    /// or view-only on a LinkViewer board or as a Viewer)?
     pub fn writes_held(&self) -> bool {
         (self.mode().seals_content()
             && !self.epochs.as_ref().is_some_and(|b| b.can_seal(&self.trust)))
@@ -622,7 +656,7 @@ impl AuthSession {
             return Some("view-only");
         }
         let mode = self.mode();
-        if mode.requires_signed_writes() && !self.me_authorized() {
+        if mode.requires_signed_writes() && !self.can_write() {
             return Some("not-approved");
         }
         if mode.seals_content() && !self.epochs.as_ref().is_some_and(|b| b.can_seal(&self.trust)) {
@@ -955,12 +989,21 @@ impl AuthSession {
             MeshMsg::SignedSync(sw) => {
                 let Some(author) = sw.author_verified() else { return };
                 let Ok(m) = postcard::from_bytes::<SyncMsg>(&sw.payload) else { return };
-                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) }, Some(author))
+                let writer = Writer::Signed {
+                    role: self.trust.role(&author),
+                    drop_prefix: self.trust.drop_prefix(&author),
+                };
+                (m, writer, Some(author))
             }
             _ => return,
         };
         match self.mode().admit(&msg, writer) {
             Admit::Apply => effects.admitted_sync.push((msg, author)),
+            Admit::ApplyDrop => {
+                if let Some(author) = author {
+                    effects.drop_sync.push((msg, author));
+                }
+            }
             Admit::ReadOnly => effects.read_only_sync.push((msg, author)),
             Admit::Drop => {}
         }
@@ -1023,6 +1066,14 @@ impl AuthSession {
             return None;
         }
         let mode = self.mode();
+        if mode != AccessMode::LinkEditor && self.is_drop() {
+            let prefix = self.my_drop_prefix()?;
+            if !msg.is_drop_write()
+                || !msg.target_path().is_some_and(|p| path_matches_drop_prefix(p, prefix))
+            {
+                return None;
+            }
+        }
         let should_sign = match self.config.sign_policy {
             SignPolicy::AlwaysWhenIdentified => self.identity.is_some(),
             SignPolicy::WhenModeRequires => mode.requires_signed_writes(),
@@ -1046,6 +1097,15 @@ impl AuthSession {
     pub fn sign_local(&self, msg: SyncMsg) -> SignLocalOutcome {
         if self.view_only() {
             return SignLocalOutcome::ViewOnly;
+        }
+        if self.mode() != AccessMode::LinkEditor && self.is_drop() {
+            let allowed = self.my_drop_prefix().is_some_and(|prefix| {
+                msg.is_drop_write()
+                    && msg.target_path().is_some_and(|p| path_matches_drop_prefix(p, prefix))
+            });
+            if !allowed {
+                return SignLocalOutcome::Unavailable;
+            }
         }
         if let Some(out) = self.sign_mesh(msg) {
             return SignLocalOutcome::Send(out);
@@ -1315,10 +1375,28 @@ impl AuthSession {
         nonce: [u8; 16],
     ) -> Option<TrustEntry> {
         let key = self.identity.as_ref()?;
-        if !self.is_admin() || self.trust.founder() == Some(device) {
+        if !self.is_admin() || role == Role::Drop || self.trust.founder() == Some(device) {
             return None;
         }
         Some(key.grant(device, role, nonce))
+    }
+
+    /// Prepare a signed `GrantDrop` entry without applying it (so callers with pre-write
+    /// durability requirements can persist before mutating live state).
+    pub fn prepare_grant_drop(
+        &self,
+        device: DeviceId,
+        prefix: String,
+        nonce: [u8; 16],
+    ) -> Option<TrustEntry> {
+        let key = self.identity.as_ref()?;
+        if !self.is_admin()
+            || self.trust.founder() == Some(device)
+            || !is_valid_drop_prefix(&prefix)
+        {
+            return None;
+        }
+        Some(key.grant_drop(device, prefix, nonce))
     }
 
     /// Apply a pre-signed trust entry locally (after durable pre-write) and run follow-ups.
@@ -1340,6 +1418,17 @@ impl AuthSession {
         nonce: [u8; 16],
     ) -> Option<AuthEffects> {
         let entry = self.prepare_grant(device, role, nonce)?;
+        Some(self.apply_prepared_trust(entry))
+    }
+
+    /// Admin action: grant `device` `Role::Drop` scoped to `prefix`, apply locally, and run follow-ups.
+    pub fn grant_drop(
+        &mut self,
+        device: DeviceId,
+        prefix: String,
+        nonce: [u8; 16],
+    ) -> Option<AuthEffects> {
+        let entry = self.prepare_grant_drop(device, prefix, nonce)?;
         Some(self.apply_prepared_trust(entry))
     }
 
@@ -1742,6 +1831,13 @@ pub fn evaluate_trust_action(input: TrustDraftInput<'_>) -> Result<TrustDraftOut
                 proposed.push(key.grant(target, Role::Member, input.nonces[0]));
             }
         }
+        TrustAction::GrantDrop { device: target, prefix } if draft.is_admin() => {
+            if is_valid_drop_prefix(&prefix) && draft.trust().founder() != Some(target) {
+                if let Some(key) = draft.identity() {
+                    proposed.push(key.grant_drop(target, prefix, input.nonces[0]));
+                }
+            }
+        }
         TrustAction::SetAccess(mode) if draft.is_admin() && draft.mode() != mode => {
             if let (Some(key), Some(clock)) = (draft.identity(), draft.trust().next_access_clock())
             {
@@ -1797,6 +1893,7 @@ pub fn evaluate_trust_action(input: TrustDraftInput<'_>) -> Result<TrustDraftOut
         | TrustAction::Revoke(_)
         | TrustAction::Claim { .. }
         | TrustAction::Grant(_)
+        | TrustAction::GrantDrop { .. }
         | TrustAction::SetAccess(_)
         | TrustAction::AddServer(_)
         | TrustAction::ClearServer => {}
@@ -1818,9 +1915,9 @@ pub fn evaluate_trust_action(input: TrustDraftInput<'_>) -> Result<TrustDraftOut
         draft.trust_entries()[initial_len..]
             .iter()
             .filter_map(|entry| match entry {
-                TrustEntry::Grant { device, .. } | TrustEntry::PasskeyLink { device, .. } => {
-                    Some(*device)
-                }
+                TrustEntry::Grant { device, .. }
+                | TrustEntry::GrantDrop { device, .. }
+                | TrustEntry::PasskeyLink { device, .. } => Some(*device),
                 _ => None,
             })
             .collect()
@@ -2267,5 +2364,139 @@ mod tests {
         // InboxOverflow transitions false -> true once, then no-op.
         assert!(peer.accept(sign_inbox_overflow(&key(1), &b.topic), 300).auth_changed);
         assert!(!peer.accept(sign_inbox_overflow(&key(1), &b.topic), 301).auth_changed);
+    }
+
+    #[test]
+    fn viewer_reads_restricted_board_and_rogue_writes_are_dropped() {
+        let b = board();
+        let founder_key = key(1);
+        let viewer_key = key(2);
+        let mut founder = AuthSession::with_identity(key(1), b, AuthConfig::native());
+        let mut viewer = AuthSession::with_identity(key(2), b, AuthConfig::native());
+
+        let claim_fx = founder.claim(None).expect("claim");
+        for (_, m) in claim_fx.send {
+            viewer.accept(m, 10);
+        }
+        // Viewer requests access so founder learns its enc key.
+        let req = MeshMsg::Request(JoinRequest::create(&viewer_key, "Alice"));
+        founder.accept(req, 20);
+        // Founder grants Viewer and wraps epoch key.
+        let grant_fx = founder.grant(viewer_key.id(), Role::Viewer, nonce(1)).expect("grant viewer");
+        for (_, m) in grant_fx.send {
+            viewer.accept(m, 30);
+        }
+
+        assert_eq!(viewer.my_role(), Some(Role::Viewer));
+        assert!(viewer.is_viewer());
+        assert!(viewer.view_only());
+        assert!(viewer.can_read());
+        assert!(!viewer.can_write());
+        assert!(!viewer.can_full_write());
+        assert_eq!(viewer.write_block(), Some("view-only"));
+
+        // Viewer decrypts Founder's sealed write.
+        let founder_write = founder.sign_mesh(sample_sync()).expect("founder seals write");
+        let v_fx = viewer.accept(founder_write, 40);
+        assert_eq!(v_fx.admitted_sync.len(), 1);
+        assert_eq!(v_fx.admitted_sync[0].1, Some(founder_key.id()));
+
+        // Viewer sends sealed signed Hello; Founder admits it as read_only_sync.
+        let hello = SyncMsg::Hello { versions: vec![], lww_versions: vec![] };
+        let v_hello = viewer.sign_mesh(hello).expect("viewer seals read request");
+        let f_fx = founder.accept(v_hello, 50);
+        assert!(f_fx.admitted_sync.is_empty());
+        assert!(f_fx.drop_sync.is_empty());
+        assert_eq!(f_fx.read_only_sync.len(), 1);
+        assert_eq!(f_fx.read_only_sync[0].1, Some(viewer_key.id()));
+
+        // Viewer's own sign_local/sign_mesh refuse writes.
+        assert!(matches!(viewer.sign_local(sample_sync()), SignLocalOutcome::ViewOnly));
+        assert!(viewer.sign_mesh(sample_sync()).is_none());
+
+        // Rogue viewer signs + seals writes directly bypassing sign_mesh -> Founder drops ALL of them.
+        let rogue_writes = vec![
+            SyncMsg::TextDelta { path: "a.txt".into(), ops: vec![], vv: vec![], origin: None },
+            SyncMsg::Lww { path: "b.bin".into(), version: 1, bytes: vec![1, 2] },
+            SyncMsg::Delete { path: "a.txt".into(), ids: vec![], seen: vec![], origin: None, vv: vec![], version: 1 },
+            SyncMsg::WalFrames { path: "log.wal".into(), frames: vec![] },
+            SyncMsg::Record { path: "r.json".into(), fields: vec![] },
+        ];
+        for msg in rogue_writes {
+            let signed = MeshMsg::SignedSync(viewer_key.sign_write(postcard::to_allocvec(&msg).unwrap()));
+            let sealed = viewer.epochs.as_ref().unwrap().seal(&signed, viewer.trust()).expect("seal");
+            let fx = founder.accept(sealed, 60);
+            assert!(fx.admitted_sync.is_empty(), "viewer write must not be admitted");
+            assert!(fx.drop_sync.is_empty(), "viewer write must not land in drop_sync");
+            assert!(fx.read_only_sync.is_empty(), "viewer write must not land in read_only_sync");
+        }
+    }
+
+    #[test]
+    fn drop_role_enforces_prefix_and_rejects_reads_and_deletes() {
+        let b = board();
+        let bob_key = key(3);
+        let mut founder = AuthSession::with_identity(key(1), b, AuthConfig::native());
+        let mut bob = AuthSession::with_identity(key(3), b, AuthConfig::native());
+
+        let claim_fx = founder.claim(None).expect("claim");
+        for (_, m) in claim_fx.send {
+            bob.accept(m, 10);
+        }
+        let req = MeshMsg::Request(JoinRequest::create(&bob_key, "Bob"));
+        founder.accept(req, 20);
+
+        // Granting Role::Drop via plain grant() or invalid prefix fails closed.
+        assert!(founder.prepare_grant(bob_key.id(), Role::Drop, nonce(1)).is_none());
+        assert!(founder.prepare_grant_drop(bob_key.id(), "../escape/".into(), nonce(2)).is_none());
+
+        let grant_fx = founder.grant_drop(bob_key.id(), "drop-bob/".into(), nonce(3)).expect("grant_drop");
+        for (_, m) in grant_fx.send {
+            bob.accept(m, 30);
+        }
+
+        assert_eq!(bob.my_role(), Some(Role::Drop));
+        assert_eq!(bob.my_drop_prefix(), Some("drop-bob/"));
+        assert!(bob.is_drop());
+        assert!(!bob.can_read());
+        assert!(bob.can_write());
+        assert!(!bob.can_full_write());
+        assert!(!bob.view_only());
+
+        // Allowed writes under drop-bob/ sign+seal and land in Founder's drop_sync.
+        let ok_text = SyncMsg::TextDelta { path: "drop-bob/a.txt".into(), ops: vec![], vv: vec![], origin: None };
+        let ok_lww = SyncMsg::Lww { path: "drop-bob/b.bin".into(), version: 1, bytes: vec![7] };
+        for msg in [ok_text, ok_lww] {
+            let sealed = bob.sign_mesh(msg).expect("bob seals allowed drop write");
+            let fx = founder.accept(sealed, 40);
+            assert!(fx.admitted_sync.is_empty());
+            assert!(fx.read_only_sync.is_empty());
+            assert_eq!(fx.drop_sync.len(), 1);
+            assert_eq!(fx.drop_sync[0].1, bob_key.id());
+        }
+
+        // Bob's own sign_mesh / sign_local refuse out-of-prefix, deletes, and read requests.
+        let disallowed = vec![
+            SyncMsg::Delete { path: "drop-bob/a.txt".into(), ids: vec![], seen: vec![], origin: None, vv: vec![], version: 1 },
+            SyncMsg::Lww { path: "other/a.txt".into(), version: 1, bytes: vec![1] },
+            SyncMsg::Lww { path: "drop-bob/../secret.txt".into(), version: 1, bytes: vec![1] },
+            SyncMsg::Hello { versions: vec![], lww_versions: vec![] },
+            SyncMsg::Resync { path: "drop-bob/a.txt".into() },
+        ];
+        for msg in disallowed {
+            let raw = postcard::to_allocvec(&msg).unwrap();
+            assert!(bob.sign_mesh(postcard::from_bytes(&raw).unwrap()).is_none());
+            assert!(matches!(
+                bob.sign_local(postcard::from_bytes(&raw).unwrap()),
+                SignLocalOutcome::Unavailable
+            ));
+            // Even if rogue Bob bypasses sign_mesh and signs+seals directly, Founder drops it.
+            let signed = MeshMsg::SignedSync(bob_key.sign_write(raw));
+            let sealed = bob.epochs.as_ref().unwrap().seal(&signed, bob.trust()).expect("seal");
+            let fx = founder.accept(sealed, 50);
+            assert!(fx.admitted_sync.is_empty());
+            assert!(fx.drop_sync.is_empty());
+            assert!(fx.read_only_sync.is_empty());
+        }
     }
 }

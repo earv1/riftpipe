@@ -728,6 +728,127 @@ impl Syncer {
         out
     }
 
+    /// Apply a message from a `Role::Drop` peer enforcing create/append-only semantics.
+    ///
+    /// - `WalFrames`: always allowed (WAL merge is strictly append-only); replies cleared.
+    /// - `Lww` / `Record`: create-only — rejected if [`Self::path_exists_or_tombstoned`] is true.
+    /// - `StratDelta`: image create-only — only for image paths and rejected if
+    ///   [`Self::path_exists_or_tombstoned`] is true.
+    /// - `StratAdvert { reply: false, .. }`: never creates state; returns empty [`Applied`].
+    /// - `TextDelta`: rejected if tombstoned or held as a non-text kind. If the text doc
+    ///   already exists, rejected if `origin` differs or if applying `ops` to a scratch copy
+    ///   does not satisfy `after_text.starts_with(&before_text)`.
+    /// - All other variants (`Delete`, `Restore`, `StratDelete`, `Hello`, `ScopedHello`,
+    ///   `Resync`, `ResyncRequest`, `StateDigest`, `Version`, `BlobManifest`,
+    ///   `StratAdvert { reply: true, .. }`): rejected.
+    ///
+    /// Outbound replies are always cleared so a drop-only peer never receives state or
+    /// resync prompts back.
+    pub fn receive_drop(&mut self, msg: SyncMsg) -> Applied {
+        if names_wal_path(&msg) {
+            return Applied::default();
+        }
+        if msg.path().is_some_and(|p| !self.path_filter.allows_file(p)) {
+            return Applied::default();
+        }
+        match msg {
+            SyncMsg::WalFrames { path, frames } => {
+                let mut out = self.remote_wal(path, frames);
+                out.replies.clear();
+                out
+            }
+            SyncMsg::Lww { ref path, .. } => {
+                if is_image_path(path) || is_record_path(path) || self.path_exists_or_tombstoned(path) {
+                    return Applied::default();
+                }
+                let mut out = self.receive(msg);
+                out.replies.clear();
+                out
+            }
+            SyncMsg::Record { ref path, .. } => {
+                if !is_record_path(path) || self.path_exists_or_tombstoned(path) {
+                    return Applied::default();
+                }
+                let mut out = self.receive(msg);
+                out.replies.clear();
+                out
+            }
+            SyncMsg::StratDelta { ref path, .. } => {
+                if !is_image_path(path)
+                    || self.tombs.contains_key(path)
+                    || self.docs.contains_key(path)
+                    || self.lww.contains_key(path)
+                    || self.blob_manifests.contains_key(path)
+                    || self.pending_blobs.contains_key(path)
+                    || self.wals.contains_key(path)
+                    || self.records.contains_key(path)
+                    || self.images.get(path).is_some_and(TileImage::is_complete)
+                {
+                    return Applied::default();
+                }
+                let mut out = self.receive(msg);
+                out.replies.clear();
+                out
+            }
+            SyncMsg::StratAdvert { path, reply: false, .. } if is_image_path(&path) => {
+                // `image_advert` never creates state; drop silently so no replies leak and
+                // `image_answered` is not mutated.
+                Applied::default()
+            }
+            SyncMsg::TextDelta { ref path, ref ops, ref origin, .. } => {
+                if self.tombs.contains_key(path)
+                    || self.lww.contains_key(path)
+                    || self.blob_manifests.contains_key(path)
+                    || self.pending_blobs.contains_key(path)
+                    || self.images.contains_key(path)
+                    || self.wals.contains_key(path)
+                    || self.records.contains_key(path)
+                {
+                    return Applied::default();
+                }
+                if let Some(existing) = self.docs.get(path) {
+                    let existing_origin = existing.origin();
+                    if existing_origin.is_some() && *origin != existing_origin {
+                        return Applied::default();
+                    }
+                    let mut probe = EgWalkerText::new(&self.agent);
+                    if existing.op_count() > 0 && !probe.merge(&existing.encode_full()) {
+                        return Applied::default();
+                    }
+                    if !probe.merge(ops) {
+                        return Applied::default();
+                    }
+                    let before_text = existing.content();
+                    let after_text = probe.content();
+                    if !after_text.starts_with(&before_text) {
+                        return Applied::default();
+                    }
+                } else {
+                    let mut probe = EgWalkerText::new(&self.agent);
+                    if !probe.merge(ops) {
+                        return Applied::default();
+                    }
+                }
+                let saved_vv = self.peer_vv.clone();
+                let mut out = self.receive(msg);
+                self.peer_vv = saved_vv;
+                out.replies.clear();
+                out
+            }
+            SyncMsg::StratAdvert { .. }
+            | SyncMsg::StratDelete { .. }
+            | SyncMsg::Delete { .. }
+            | SyncMsg::Restore { .. }
+            | SyncMsg::Hello { .. }
+            | SyncMsg::ScopedHello { .. }
+            | SyncMsg::Resync { .. }
+            | SyncMsg::ResyncRequest
+            | SyncMsg::StateDigest { .. }
+            | SyncMsg::Version { .. }
+            | SyncMsg::BlobManifest { .. } => Applied::default(),
+        }
+    }
+
     /// Shorthand for [`receive`](Self::receive) that DROPS removals and `save` — tests only; drivers
     /// use `receive`.
     pub fn apply(&mut self, msg: SyncMsg) -> (Option<(String, Vec<u8>)>, Vec<SyncMsg>) {
@@ -739,4 +860,229 @@ impl Syncer {
         (write, replies)
     }
 
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[test]
+    fn receive_drop_lww_is_create_only() {
+        let mut host = Syncer::new("host");
+        let create = SyncMsg::Lww {
+            path: "drop-1/file.bin".into(),
+            version: 1,
+            bytes: b"initial".to_vec(),
+        };
+        let out = host.receive_drop(create);
+        assert!(matches!(
+            out.change,
+            Some(Change::Write { ref path, ref bytes }) if path == "drop-1/file.bin" && bytes == b"initial"
+        ));
+        assert!(out.replies.is_empty());
+        assert!(host.path_exists_or_tombstoned("drop-1/file.bin"));
+
+        // Overwrite with higher version must be rejected.
+        let overwrite = SyncMsg::Lww {
+            path: "drop-1/file.bin".into(),
+            version: 99,
+            bytes: b"pwned".to_vec(),
+        };
+        let out2 = host.receive_drop(overwrite);
+        assert!(out2.change.is_none());
+        assert!(out2.replies.is_empty());
+        assert_eq!(host.lww.get("drop-1/file.bin").map(|(_, b)| b.as_slice()), Some(b"initial".as_slice()));
+    }
+
+    #[test]
+    fn receive_drop_record_is_create_only() {
+        let mut host = Syncer::new("host");
+        let mut dropper = Syncer::new("dropper");
+        let msg1 = dropper.local_record("drop-1/row.toml", b"title = \"first\"\n", 1000);
+        let out1 = host.receive_drop(msg1);
+        assert!(out1.change.is_some());
+        assert!(out1.replies.is_empty());
+        let saved_bytes = match out1.change {
+            Some(Change::Write { bytes, .. }) => bytes,
+            other => panic!("expected Write, got {other:?}"),
+        };
+
+        // Modifying or overwriting the same record must be rejected.
+        let msg2 = dropper.local_record("drop-1/row.toml", b"title = \"overwritten\"\n", 2000);
+        let out2 = host.receive_drop(msg2);
+        assert!(out2.change.is_none());
+        assert!(out2.replies.is_empty());
+        let current = record::materialize(host.records.get("drop-1/row.toml").expect("record kept"));
+        assert_eq!(current, saved_bytes);
+    }
+
+    #[test]
+    fn receive_drop_text_is_create_and_append_only() {
+        let mut host = Syncer::new("host");
+        let mut dropper = Syncer::new("dropper");
+
+        // 1. Create text file.
+        let m1 = dropper.local_text("drop-1/note.txt", "hello").expect("m1");
+        let out1 = host.receive_drop(m1);
+        assert!(matches!(
+            out1.change,
+            Some(Change::Write { ref path, ref bytes }) if path == "drop-1/note.txt" && bytes == b"hello"
+        ));
+        assert!(out1.replies.is_empty());
+
+        // 2. Append-only edit -> accepted.
+        let m2 = dropper.local_text("drop-1/note.txt", "hello world").expect("m2");
+        let out2 = host.receive_drop(m2);
+        assert!(matches!(
+            out2.change,
+            Some(Change::Write { ref path, ref bytes }) if path == "drop-1/note.txt" && bytes == b"hello world"
+        ));
+        assert!(out2.replies.is_empty());
+
+        // 3. Rogue edit deleting prefix / replacing content -> rejected.
+        let m3 = dropper.local_text("drop-1/note.txt", "pwned").expect("m3");
+        let out3 = host.receive_drop(m3);
+        assert!(out3.change.is_none());
+        assert!(out3.replies.is_empty());
+        assert_eq!(host.docs.get("drop-1/note.txt").map(|d| d.content()), Some("hello world".into()));
+
+        // 4. Rogue edit from independent origin -> rejected even if text starts with prefix.
+        let mut rogue = Syncer::new("rogue-origin");
+        let m4 = rogue.local_text("drop-1/note.txt", "hello world!!!").expect("m4");
+        let out4 = host.receive_drop(m4);
+        assert!(out4.change.is_none());
+        assert!(out4.replies.is_empty());
+        assert_eq!(host.docs.get("drop-1/note.txt").map(|d| d.content()), Some("hello world".into()));
+    }
+
+    #[test]
+    fn receive_drop_wal_appends_monotonically() {
+        let mut host = Syncer::new("host");
+        let mut dropper = Syncer::new("dropper");
+
+        let m1 = dropper.local_wal("drop-1/events.wal", &["event-1"]).expect("wal msg 1");
+        let out1 = host.receive_drop(m1);
+        assert!(out1.change.is_some());
+        assert!(out1.replies.is_empty());
+
+        let m2 = dropper.local_wal("drop-1/events.wal", &["event-2"]).expect("wal msg 2");
+        let out2 = host.receive_drop(m2);
+        assert!(out2.change.is_some());
+        assert!(out2.replies.is_empty());
+
+        let entries = host.wal_entries("drop-1/events.wal");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].payload, b"event-1");
+        assert_eq!(entries[1].payload, b"event-2");
+    }
+
+    #[test]
+    fn receive_drop_rejects_deletes_restores_and_reads() {
+        let mut host = Syncer::new("host");
+        let mut dropper = Syncer::new("dropper");
+        let create = dropper.local_text("drop-1/a.txt", "keep me").expect("create");
+        assert!(host.receive_drop(create).change.is_some());
+
+        let del = dropper.local_delete("drop-1/a.txt").expect("delete msg");
+        let out_del = host.receive_drop(del);
+        assert!(out_del.change.is_none());
+        assert!(out_del.replies.is_empty());
+
+        let out_restore = host.receive_drop(SyncMsg::Restore {
+            path: "drop-1/a.txt".into(),
+            ids: vec![1],
+        });
+        assert!(out_restore.change.is_none());
+        assert!(out_restore.replies.is_empty());
+
+        let out_sdel = host.receive_drop(SyncMsg::StratDelete {
+            path: "drop-1/a.txt".into(),
+            ids: vec![1],
+            seen: vec![],
+        });
+        assert!(out_sdel.change.is_none());
+        assert!(out_sdel.replies.is_empty());
+
+        let out_hello = host.receive_drop(SyncMsg::Hello {
+            versions: vec![],
+            lww_versions: vec![],
+        });
+        assert!(out_hello.change.is_none());
+        assert!(out_hello.replies.is_empty());
+
+        let out_resync = host.receive_drop(SyncMsg::Resync { path: "drop-1/a.txt".into() });
+        assert!(out_resync.change.is_none());
+        assert!(out_resync.replies.is_empty());
+
+        // Original file is untouched.
+        assert_eq!(host.docs.get("drop-1/a.txt").map(|d| d.content()), Some("keep me".into()));
+    }
+
+    #[test]
+    fn receive_drop_rejects_tombstoned_paths() {
+        let mut host = Syncer::new("host");
+        host.local_text("drop-1/gone.txt", "old");
+        host.local_delete("drop-1/gone.txt");
+        assert!(host.path_exists_or_tombstoned("drop-1/gone.txt"));
+
+        let mut dropper = Syncer::new("dropper");
+        let text = dropper.local_text("drop-1/gone.txt", "revived").expect("text");
+        assert!(host.receive_drop(text).change.is_none());
+
+        let lww = SyncMsg::Lww {
+            path: "drop-1/gone.txt".into(),
+            version: 10,
+            bytes: b"revived".to_vec(),
+        };
+        assert!(host.receive_drop(lww).change.is_none());
+    }
+
+    #[test]
+    fn receive_drop_multichunk_image_completes_then_blocks_overwrite() {
+        fn noise_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
+            let mut x = seed;
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for b in px.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *b = x as u8;
+            }
+            crate::file_types::binary::image::encode_rgba(w, h, &px)
+        }
+
+        let mut host = Syncer::new("host");
+        let mut dropper = Syncer::new("dropper");
+        let path = "drop-1/photo.png";
+        let initial = noise_png(1024, 1024, 7);
+        let chunks = dropper.local_image_outcome(path, &initial).msgs;
+        assert!(
+            chunks.len() >= 2,
+            "expected multi-chunk StratDelta sequence, got {}",
+            chunks.len()
+        );
+
+        let mut completed_writes = 0usize;
+        for msg in chunks {
+            let out = host.receive_drop(msg);
+            assert!(out.replies.is_empty());
+            if matches!(out.change, Some(Change::Write { path: ref p, .. }) if p == path) {
+                completed_writes += 1;
+            }
+        }
+        assert_eq!(completed_writes, 1, "multi-chunk dropped image must materialize once complete");
+        let fp_after_create = host.images.get(path).expect("complete image").fingerprint();
+        assert!(host.images.get(path).unwrap().is_complete());
+
+        // Subsequent StratDelta attempting to overwrite the completed image must be rejected.
+        let modified = noise_png(1024, 1024, 99);
+        let overwrite_chunks = dropper.local_image_outcome(path, &modified).msgs;
+        assert!(!overwrite_chunks.is_empty());
+        for msg in overwrite_chunks {
+            let out = host.receive_drop(msg);
+            assert!(out.change.is_none());
+            assert!(out.replies.is_empty());
+        }
+        assert_eq!(host.images.get(path).unwrap().fingerprint(), fp_after_create);
+    }
 }

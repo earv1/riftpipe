@@ -76,10 +76,27 @@ impl AccessMode {
         }
     }
     /// The write gate (see [`Admit`]).
-    pub fn admit(self, msg: &SyncMsg, writer: Writer) -> Admit {
+    pub fn admit(self, msg: &SyncMsg, writer: Writer<'_>) -> Admit {
+        use crate::security::identity::path_matches_drop_prefix;
         match (self, writer) {
             (AccessMode::LinkEditor, _) => Admit::Apply,
-            (_, Writer::Signed { authorized: true }) => Admit::Apply,
+            (_, Writer::Signed { role: Some(Role::Admin | Role::Member), .. }) => Admit::Apply,
+            (_, Writer::Signed { role: Some(Role::Viewer), .. }) => {
+                if msg.is_read_request() {
+                    Admit::ReadOnly
+                } else {
+                    Admit::Drop
+                }
+            }
+            (_, Writer::Signed { role: Some(Role::Drop), drop_prefix: Some(prefix) }) => {
+                if msg.is_drop_write()
+                    && msg.target_path().is_some_and(|p| path_matches_drop_prefix(p, prefix))
+                {
+                    Admit::ApplyDrop
+                } else {
+                    Admit::Drop
+                }
+            }
             (AccessMode::LinkViewer, _) if msg.is_read_request() => Admit::ReadOnly,
             _ => Admit::Drop,
         }
@@ -88,17 +105,20 @@ impl AccessMode {
 /// Who wrote a content message, as the receiver's write gate sees it. A `SignedSync`
 /// whose signature doesn't verify is dropped before it gets here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Writer {
+pub enum Writer<'a> {
     Unsigned,
-    Signed { authorized: bool },
+    Signed { role: Option<Role>, drop_prefix: Option<&'a str> },
 }
 /// What a driver does with one content message.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Admit {
-    /// `Syncer::receive` it.
+    /// Full read-write `Syncer::receive`.
     Apply,
-    /// `Syncer::receive_untrusted_read` it: a reader's request, answered but not trusted.
+    /// Prefix-scoped create/append-only `Syncer::receive_drop`.
+    ApplyDrop,
+    /// `Syncer::receive_untrusted_read`: a reader's request, answered without trusting claims or mutating state.
     ReadOnly,
+    /// Silently drop.
     Drop,
 }
 /// The general-access dial's current position for a board: open (`LinkEditor`) until
@@ -644,27 +664,84 @@ mod tests {
             version: 1,
         };
 
+        let anon = Writer::Signed { role: None, drop_prefix: None };
+        let member = Writer::Signed { role: Some(Role::Member), drop_prefix: None };
+        let admin = Writer::Signed { role: Some(Role::Admin), drop_prefix: None };
+        let viewer = Writer::Signed { role: Some(Role::Viewer), drop_prefix: None };
+        let dropper = Writer::Signed { role: Some(Role::Drop), drop_prefix: Some("drop-1234/") };
+        let dropper_no_prefix = Writer::Signed { role: Some(Role::Drop), drop_prefix: None };
+
         assert_eq!(AccessMode::LinkEditor.admit(&hello, Writer::Unsigned), Admit::Apply);
-        assert_eq!(AccessMode::LinkEditor.admit(&lww, Writer::Signed { authorized: false }), Admit::Apply);
+        assert_eq!(AccessMode::LinkEditor.admit(&lww, anon), Admit::Apply);
 
         let img_advert = SyncMsg::StratAdvert { path: "att/pic.png".into(), sv: vec![], reply: true };
         let text_advert = SyncMsg::StratAdvert { path: "x.md".into(), sv: vec![], reply: true };
         let img_delta = SyncMsg::StratDelta { path: "att/pic.png".into(), bytes: vec![] };
+        let scoped_hello = SyncMsg::ScopedHello { versions: vec![], lww_versions: vec![], inbound: crate::sync::WirePathFilter::All };
+        let text_delta = SyncMsg::TextDelta { path: "drop-1234/a.txt".into(), ops: vec![], vv: vec![], origin: None };
+        let drop_lww = SyncMsg::Lww { path: "drop-1234/a.txt".into(), version: 1, bytes: vec![1] };
+        let drop_wal = SyncMsg::WalFrames { path: "drop-1234/log.wal".into(), frames: vec![] };
+        let drop_rec = SyncMsg::Record { path: "drop-1234/r.json".into(), fields: vec![] };
+        let drop_img_delta = SyncMsg::StratDelta { path: "drop-1234/p.png".into(), bytes: vec![] };
+        let drop_img_advert_no_reply = SyncMsg::StratAdvert { path: "drop-1234/p.png".into(), sv: vec![], reply: false };
+        let drop_img_advert_reply = SyncMsg::StratAdvert { path: "drop-1234/p.png".into(), sv: vec![], reply: true };
+        let drop_delete = SyncMsg::Delete { path: "drop-1234/a.txt".into(), ids: vec![], seen: vec![], origin: None, vv: vec![], version: 1 };
+        let drop_restore = SyncMsg::Restore { path: "drop-1234/a.txt".into(), ids: vec![] };
+        let drop_strat_delete = SyncMsg::StratDelete { path: "drop-1234/p.png".into(), ids: vec![], seen: vec![] };
+        let drop_resync = SyncMsg::Resync { path: "drop-1234/a.txt".into() };
+        let other_lww = SyncMsg::Lww { path: "other/a.txt".into(), version: 1, bytes: vec![1] };
+        let traversal_lww = SyncMsg::Lww { path: "drop-1234/../a.txt".into(), version: 1, bytes: vec![1] };
+        let leading_slash_lww = SyncMsg::Lww { path: "/drop-1234/a.txt".into(), version: 1, bytes: vec![1] };
+        let empty_tail_lww = SyncMsg::Lww { path: "drop-1234/".into(), version: 1, bytes: vec![1] };
+        let state_digest = SyncMsg::StateDigest { digest: [0; 32] };
+        let resync_req = SyncMsg::ResyncRequest;
 
         assert_eq!(AccessMode::LinkViewer.admit(&hello, Writer::Unsigned), Admit::ReadOnly);
-        assert_eq!(AccessMode::LinkViewer.admit(&resync, Writer::Signed { authorized: false }), Admit::ReadOnly);
+        assert_eq!(AccessMode::LinkViewer.admit(&resync, anon), Admit::ReadOnly);
         assert_eq!(AccessMode::LinkViewer.admit(&img_advert, Writer::Unsigned), Admit::ReadOnly);
-        assert_eq!(AccessMode::LinkViewer.admit(&img_advert, Writer::Signed { authorized: false }), Admit::ReadOnly);
-        assert_eq!(AccessMode::LinkViewer.admit(&text_advert, Writer::Signed { authorized: false }), Admit::Drop);
-        assert_eq!(AccessMode::LinkViewer.admit(&img_delta, Writer::Signed { authorized: false }), Admit::Drop);
+        assert_eq!(AccessMode::LinkViewer.admit(&img_advert, anon), Admit::ReadOnly);
+        assert_eq!(AccessMode::LinkViewer.admit(&text_advert, anon), Admit::Drop);
+        assert_eq!(AccessMode::LinkViewer.admit(&img_delta, anon), Admit::Drop);
         assert_eq!(AccessMode::LinkViewer.admit(&lww, Writer::Unsigned), Admit::Drop);
-        assert_eq!(AccessMode::LinkViewer.admit(&lww, Writer::Signed { authorized: false }), Admit::Drop);
-        assert_eq!(AccessMode::LinkViewer.admit(&lww, Writer::Signed { authorized: true }), Admit::Apply);
-        assert_eq!(AccessMode::LinkViewer.admit(&img_delta, Writer::Signed { authorized: true }), Admit::Apply);
+        assert_eq!(AccessMode::LinkViewer.admit(&lww, anon), Admit::Drop);
+        assert_eq!(AccessMode::LinkViewer.admit(&lww, member), Admit::Apply);
+        assert_eq!(AccessMode::LinkViewer.admit(&img_delta, admin), Admit::Apply);
 
-        assert_eq!(AccessMode::Restricted.admit(&hello, Writer::Signed { authorized: false }), Admit::Drop);
-        assert_eq!(AccessMode::Restricted.admit(&img_advert, Writer::Signed { authorized: false }), Admit::Drop);
-        assert_eq!(AccessMode::Restricted.admit(&delete, Writer::Signed { authorized: true }), Admit::Apply);
+        // Role::Viewer on both Restricted and LinkViewer: read requests -> ReadOnly, all writes -> Drop.
+        for mode in [AccessMode::Restricted, AccessMode::LinkViewer] {
+            for read_msg in [&hello, &scoped_hello, &resync, &img_advert] {
+                assert_eq!(mode.admit(read_msg, viewer), Admit::ReadOnly);
+            }
+            for write_msg in [
+                &text_delta, &drop_lww, &drop_delete, &drop_restore, &drop_strat_delete,
+                &drop_wal, &drop_rec, &drop_img_delta, &text_advert,
+            ] {
+                assert_eq!(mode.admit(write_msg, viewer), Admit::Drop);
+            }
+        }
+
+        // Role::Drop with valid prefix: allowed create/append writes under prefix -> ApplyDrop.
+        for allowed in [
+            &text_delta, &drop_lww, &drop_wal, &drop_rec, &drop_img_delta, &drop_img_advert_no_reply,
+        ] {
+            assert_eq!(AccessMode::Restricted.admit(allowed, dropper), Admit::ApplyDrop);
+        }
+        // Role::Drop: out-of-prefix, traversal, deletes, read requests, and reply-soliciting adverts -> Drop.
+        for rejected in [
+            &other_lww, &traversal_lww, &leading_slash_lww, &empty_tail_lww,
+            &drop_delete, &drop_restore, &drop_strat_delete, &drop_img_advert_reply,
+            &hello, &scoped_hello, &drop_resync, &resync_req, &state_digest,
+        ] {
+            assert_eq!(AccessMode::Restricted.admit(rejected, dropper), Admit::Drop);
+        }
+        // Role::Drop without a prefix fails closed on everything.
+        for msg in [&text_delta, &drop_lww, &hello, &drop_resync] {
+            assert_eq!(AccessMode::Restricted.admit(msg, dropper_no_prefix), Admit::Drop);
+        }
+
+        assert_eq!(AccessMode::Restricted.admit(&hello, anon), Admit::Drop);
+        assert_eq!(AccessMode::Restricted.admit(&img_advert, anon), Admit::Drop);
+        assert_eq!(AccessMode::Restricted.admit(&delete, member), Admit::Apply);
     }
 
     #[test]
