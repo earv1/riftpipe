@@ -731,7 +731,8 @@ impl Syncer {
     /// Apply a message from a `Role::Drop` peer enforcing create/append-only semantics.
     ///
     /// - `WalFrames`: always allowed (WAL merge is strictly append-only); replies cleared.
-    /// - `Lww` / `Record`: create-only — rejected if [`Self::path_exists_or_tombstoned`] is true.
+    /// - `Lww` / `Record` / `BlobManifest`: create-only — rejected if
+    ///   [`Self::path_exists_or_tombstoned`] is true.
     /// - `StratDelta`: image create-only — only for image paths and rejected if
     ///   [`Self::path_exists_or_tombstoned`] is true.
     /// - `StratAdvert { reply: false, .. }`: never creates state; returns empty [`Applied`].
@@ -739,7 +740,7 @@ impl Syncer {
     ///   already exists, rejected if `origin` differs or if applying `ops` to a scratch copy
     ///   does not satisfy `after_text.starts_with(&before_text)`.
     /// - All other variants (`Delete`, `Restore`, `StratDelete`, `Hello`, `ScopedHello`,
-    ///   `Resync`, `ResyncRequest`, `StateDigest`, `Version`, `BlobManifest`,
+    ///   `Resync`, `ResyncRequest`, `StateDigest`, `Version`,
     ///   `StratAdvert { reply: true, .. }`): rejected.
     ///
     /// Outbound replies are always cleared so a drop-only peer never receives state or
@@ -835,6 +836,14 @@ impl Syncer {
                 out.replies.clear();
                 out
             }
+            SyncMsg::BlobManifest { ref path, .. } => {
+                if self.path_exists_or_tombstoned(path) {
+                    return Applied::default();
+                }
+                let mut out = self.receive(msg);
+                out.replies.clear();
+                out
+            }
             SyncMsg::StratAdvert { .. }
             | SyncMsg::StratDelete { .. }
             | SyncMsg::Delete { .. }
@@ -844,8 +853,7 @@ impl Syncer {
             | SyncMsg::Resync { .. }
             | SyncMsg::ResyncRequest
             | SyncMsg::StateDigest { .. }
-            | SyncMsg::Version { .. }
-            | SyncMsg::BlobManifest { .. } => Applied::default(),
+            | SyncMsg::Version { .. } => Applied::default(),
         }
     }
 
@@ -1084,5 +1092,70 @@ mod drop_tests {
             assert!(out.replies.is_empty());
         }
         assert_eq!(host.images.get(path).unwrap().fingerprint(), fp_after_create);
+    }
+
+    #[test]
+    fn receive_drop_blob_manifest_is_create_only() {
+        use crate::sync::blob::{BlobManifest, DEFAULT_CHUNK_SIZE};
+
+        let make_manifest = |data: &[u8]| {
+            let h = *blake3::hash(data).as_bytes();
+            BlobManifest {
+                file_hash: h,
+                total_len: data.len() as u64,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                chunk_hashes: vec![h],
+            }
+        };
+
+        let mut host = Syncer::new("host");
+        let path = "drop-1/big.bin";
+        let m1 = make_manifest(b"first-large-payload");
+        let m2 = make_manifest(b"second-overwrite-payload");
+
+        // 1. First create is accepted into pending_blobs with zero replies.
+        let out1 = host.receive_drop(SyncMsg::BlobManifest {
+            path: path.into(),
+            version: 1,
+            manifest: m1.clone(),
+        });
+        assert!(out1.replies.is_empty());
+        assert!(host.is_blob_pending(path, 1, &m1.file_hash));
+
+        // 2. Overwrite attempt while pending is rejected (still holds m1).
+        let out2 = host.receive_drop(SyncMsg::BlobManifest {
+            path: path.into(),
+            version: 2,
+            manifest: m2.clone(),
+        });
+        assert!(out2.replies.is_empty());
+        assert!(host.is_blob_pending(path, 1, &m1.file_hash));
+        assert!(!host.is_blob_pending(path, 2, &m2.file_hash));
+
+        // 3. After materialization, overwrite attempt is still rejected.
+        assert!(host.complete_blob_materialization(path, 1, m1.clone()));
+        assert!(!host.pending_blobs().contains_key(path));
+        let out3 = host.receive_drop(SyncMsg::BlobManifest {
+            path: path.into(),
+            version: 3,
+            manifest: m2.clone(),
+        });
+        assert!(out3.replies.is_empty());
+        assert!(!host.pending_blobs().contains_key(path));
+        assert_eq!(
+            host.blob_manifests().get(path).map(|(v, m)| (*v, m.file_hash)),
+            Some((1, m1.file_hash))
+        );
+
+        // 4. Existing LWW file cannot be overwritten by a dropped BlobManifest.
+        let lww_path = "drop-1/existing.bin";
+        let _ = host.local_lww(lww_path, b"existing".to_vec(), 1);
+        let out4 = host.receive_drop(SyncMsg::BlobManifest {
+            path: lww_path.into(),
+            version: 10,
+            manifest: m2,
+        });
+        assert!(out4.replies.is_empty());
+        assert!(!host.pending_blobs().contains_key(lww_path));
     }
 }

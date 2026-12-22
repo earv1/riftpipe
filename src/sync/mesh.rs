@@ -1960,6 +1960,18 @@ fn finalize_staged_blob(
         staging.discard();
         return false;
     };
+    if !crate::sync::tree::safe_drop_target_path(dir, rel) {
+        staging.discard();
+        if peer.is_drop_pending_blob(rel) {
+            peer.discard_drop_pending_blob(rel);
+        }
+        return false;
+    }
+    if peer.is_drop_pending_blob(rel) && target_path.symlink_metadata().is_ok() {
+        staging.discard();
+        peer.discard_drop_pending_blob(rel);
+        return false;
+    }
     if let Err(e) = staging.commit_to(&target_path) {
         eprintln!("[mesh/blob] commit failed for {rel}: {e}");
         return false;
@@ -2255,6 +2267,25 @@ fn publish_progress(
     });
 }
 
+/// Enforce role-mandated [`SyncMode`] on a [`TreePeer`]:
+/// - [`Role::Viewer`] -> [`SyncMode::sink`] (never publishes local mutations)
+/// - [`Role::Drop`] -> [`SyncMode::source`] (publishes local drops, never applies inbound mutations)
+///
+/// Returns `true` if the peer's sync mode was changed.
+pub(crate) fn apply_role_sync_mode(peer: &mut TreePeer) -> bool {
+    match peer.my_role() {
+        Some(riftpipe_core::security::identity::Role::Viewer) if !peer.sync_mode().is_sink() => {
+            peer.set_sync_mode(SyncMode::sink());
+            true
+        }
+        Some(riftpipe_core::security::identity::Role::Drop) if !peer.sync_mode().is_source() => {
+            peer.set_sync_mode(SyncMode::source());
+            true
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     conn: MeshConn,
@@ -2341,13 +2372,6 @@ async fn run_inner(
     if let Some(threshold) = large_file_threshold {
         peer.set_large_file_threshold(threshold);
     }
-    let strict_sink = !peer.sync_mode().has_outbound();
-    if strict_sink {
-        // Strict sink / zero-outbound peer emits no outbound local mutations: ignore watcher
-        // events, disable fallback rescan polling, and skip delete/periodic local scanning.
-        watch_rx = None;
-        poll = false;
-    }
     #[cfg(feature = "server")]
     let wake_allow_dev = allow_dev_urls
         .unwrap_or_else(crate::sync::wake_client::allow_dev_urls_from_env);
@@ -2356,8 +2380,15 @@ async fn run_inner(
     #[cfg(not(feature = "server"))]
     let _ = (allow_dev_urls, wake_edit_secs, wake_missing_secs);
     peer.recover_auth(dir)?;
+    apply_role_sync_mode(peer);
+    let strict_sink = !peer.sync_mode().has_outbound();
+    if strict_sink {
+        // Strict sink / zero-outbound peer emits no outbound local mutations: ignore watcher
+        // events, disable fallback rescan polling, and skip delete/periodic local scanning.
+        watch_rx = None;
+        poll = false;
+    }
     let my_id_bytes = *my_id.as_bytes();
-
     let mut rescan = interval(Duration::from_secs(2));
     rescan.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut delete_tick = interval(crate::sync::tree::DELETE_CHECK);
@@ -3380,11 +3411,8 @@ async fn run_inner(
                                         sync_state(peer, state_dir, &mut last_state);
                                         sync.set_blocked(peer.write_block());
                                         sync.save();
-                                        if peer.my_role()
-                                            == Some(riftpipe_core::security::identity::Role::Viewer)
-                                            && !peer.sync_mode().is_sink()
-                                        {
-                                            peer.set_sync_mode(SyncMode::sink());
+                                        if apply_role_sync_mode(peer) {
+                                            session.set_sync_mode(peer.sync_mode().clone());
                                         }
                                     }
                                     if peer.founder().is_some() {

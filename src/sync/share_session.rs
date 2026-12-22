@@ -1409,6 +1409,7 @@ impl ShareJoinSession {
         peer.track_auth_mark();
         peer.recover_auth(layout.content_root())
             .map_err(|e| ShareJoinError::Storage(format!("recover auth: {e}")))?;
+        mesh::apply_role_sync_mode(&mut peer);
 
         let node = MeshNode::bind(MeshNodeConfig {
             secret_key: Some(endpoint_key),
@@ -1451,6 +1452,7 @@ impl ShareJoinSession {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let mut run_opts = RunOpts::new()
+            .with_mode(peer.sync_mode().clone())
             .with_watch(watch_rx)
             .with_poll(poll)
             .with_allow_dev_urls(opts.allow_dev_urls)
@@ -1930,5 +1932,50 @@ mod tests {
         assert!(!state_dir.exists(), "must fail before touching state_dir");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_role_sync_mode_enforces_viewer_sink_and_drop_source() {
+        use riftpipe_core::security::identity::{BoardBinding, DeviceKey, Role};
+
+        let founder = DeviceKey::from_seed(&[42u8; 32]);
+        let member = DeviceKey::generate();
+        let viewer = DeviceKey::generate();
+        let dropper = DeviceKey::generate();
+
+        let make_peer = |key: DeviceKey, role: Role, drop_prefix: Option<&str>| -> TreePeer {
+            let key_id = key.id();
+            let grant = match (role, drop_prefix) {
+                (Role::Drop, Some(pfx)) => founder.grant_drop(key_id, pfx.to_string(), [1; 16]),
+                _ => founder.grant(key_id, role, [1; 16]),
+            };
+
+            let mut p = TreePeer::new();
+            p.set_board(BoardBinding::legacy([9u8; 32]));
+            p.set_identity(key, true);
+            assert!(p.add_trust(founder.genesis()));
+            assert!(p.add_trust(grant));
+            p
+        };
+
+        // Viewer -> SyncMode::sink()
+        let mut p_viewer = make_peer(viewer, Role::Viewer, None);
+        assert_eq!(p_viewer.my_role(), Some(Role::Viewer));
+        assert!(mesh::apply_role_sync_mode(&mut p_viewer));
+        assert!(p_viewer.sync_mode().is_sink());
+        assert!(!mesh::apply_role_sync_mode(&mut p_viewer), "idempotent once set");
+
+        // Drop -> SyncMode::source()
+        let mut p_drop = make_peer(dropper, Role::Drop, Some("drop-12345678/"));
+        assert_eq!(p_drop.my_role(), Some(Role::Drop));
+        assert!(mesh::apply_role_sync_mode(&mut p_drop));
+        assert!(p_drop.sync_mode().is_source());
+        assert!(!mesh::apply_role_sync_mode(&mut p_drop), "idempotent once set");
+
+        // Member -> stays SyncMode::ReadWrite
+        let mut p_member = make_peer(member, Role::Member, None);
+        assert_eq!(p_member.my_role(), Some(Role::Member));
+        assert!(!mesh::apply_role_sync_mode(&mut p_member));
+        assert!(matches!(p_member.sync_mode(), SyncMode::ReadWrite));
     }
 }

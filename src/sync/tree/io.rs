@@ -19,7 +19,7 @@ use super::{SeenFileStat, TreePeer, WalFileState};
 
 /// Verify that `rel` stays strictly inside `dir` and does not traverse any symlink
 /// along any existing prefix component or target path.
-fn safe_drop_target_path(dir: &Path, rel: &str) -> bool {
+pub(crate) fn safe_drop_target_path(dir: &Path, rel: &str) -> bool {
     if rel.is_empty() || escapes(rel) || rel.contains('\0') {
         return false;
     }
@@ -405,7 +405,16 @@ impl TreePeer {
         let Some(msg) = self.publishable(msg) else {
             return;
         };
+        let drop_blob_path = match &msg {
+            SyncMsg::BlobManifest { path, .. } => Some(path.clone()),
+            _ => None,
+        };
         let Applied { change, save, .. } = self.syncer.receive_drop(msg);
+        if let Some(p) = drop_blob_path {
+            if self.syncer.pending_blobs().contains_key(&p) {
+                self.drop_pending_blobs.insert(p);
+            }
+        }
         self.report_parked();
         let mut saved_by_change = None;
         match change {

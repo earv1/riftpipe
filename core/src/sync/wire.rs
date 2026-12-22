@@ -228,7 +228,8 @@ impl SyncMsg {
             | Self::Lww { .. }
             | Self::WalFrames { .. }
             | Self::Record { .. }
-            | Self::StratDelta { .. } => true,
+            | Self::StratDelta { .. }
+            | Self::BlobManifest { .. } => true,
             Self::StratAdvert { reply, .. } => !*reply,
             Self::Hello { .. }
             | Self::ScopedHello { .. }
@@ -238,8 +239,7 @@ impl SyncMsg {
             | Self::Delete { .. }
             | Self::Restore { .. }
             | Self::StateDigest { .. }
-            | Self::ResyncRequest
-            | Self::BlobManifest { .. } => false,
+            | Self::ResyncRequest => false,
         }
     }
 }

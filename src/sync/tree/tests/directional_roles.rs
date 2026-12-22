@@ -198,6 +198,58 @@ fn drop_peer_create_under_prefix_and_reject_overwrite_delete_out_of_prefix() {
     let ob = founder.authorize_and_apply(seal_as_drop(&dropper.hello()), &df);
     assert!(ob.swarm.is_empty(), "host must not reply to Drop peer Hello");
 
+    // 7. Large-file BlobManifest drop: dropper rewrites path under prefix, host accepts
+    //    create-only pending blob and marks it drop-pending, and rejects overwrite attempts.
+    let make_manifest = |data: &[u8]| {
+        let h = *blake3::hash(data).as_bytes();
+        riftpipe_core::sync::blob::BlobManifest {
+            file_hash: h,
+            total_len: data.len() as u64,
+            chunk_size: riftpipe_core::sync::blob::DEFAULT_CHUNK_SIZE,
+            chunk_hashes: vec![h],
+        }
+    };
+    let blob_manifest = make_manifest(b"large-drop-payload-bytes");
+    let raw_manifest_msg = SyncMsg::BlobManifest {
+        path: "big.bin".into(),
+        version: 1,
+        manifest: blob_manifest.clone(),
+    };
+    let signed_manifest = dropper
+        .sign_mesh(raw_manifest_msg)
+        .expect("Drop peer must be allowed to sign BlobManifest");
+    let ob = founder.authorize_and_apply(signed_manifest, &df);
+    assert!(ob.swarm.is_empty(), "host must not reply to Drop peer BlobManifest");
+    let expected_drop_path = "drop-aabbccdd/big.bin";
+    assert!(
+        founder.is_blob_pending(expected_drop_path, 1, &blob_manifest.file_hash),
+        "host must accept prefixed Drop BlobManifest into pending_blobs"
+    );
+    assert!(
+        founder.is_drop_pending_blob(expected_drop_path),
+        "host must track dropped blob as create-only drop_pending_blob"
+    );
+
+    // Overwrite attempt with a second BlobManifest for the same path must be rejected.
+    let overwrite_manifest = make_manifest(b"overwritten-large-payload");
+    let signed_overwrite = dropper
+        .sign_mesh(SyncMsg::BlobManifest {
+            path: "big.bin".into(),
+            version: 2,
+            manifest: overwrite_manifest.clone(),
+        })
+        .expect("Drop peer signs BlobManifest");
+    let ob = founder.authorize_and_apply(signed_overwrite, &df);
+    assert!(ob.swarm.is_empty());
+    assert!(
+        founder.is_blob_pending(expected_drop_path, 1, &blob_manifest.file_hash),
+        "original pending drop blob must remain untouched"
+    );
+    assert!(
+        !founder.is_blob_pending(expected_drop_path, 2, &overwrite_manifest.file_hash),
+        "overwrite BlobManifest from Drop peer must be rejected"
+    );
+
     for d in [&df, &dd] {
         std::fs::remove_dir_all(d).ok();
     }

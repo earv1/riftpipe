@@ -24,6 +24,7 @@ mod bundle;
 pub mod filter;
 mod fs_watch;
 mod io;
+pub(crate) use io::safe_drop_target_path;
 mod text_recovery;
 mod wire;
 
@@ -210,6 +211,9 @@ pub struct TreePeer {
     path_filter: PathFilter,
     /// Optional virtual outbound prefix for `Role::Drop` peers (overrides `auth.my_drop_prefix()`).
     drop_outbound_prefix: Option<String>,
+    /// Pending blob paths admitted via `Role::Drop` (`apply_drop_and_persist`), which must
+    /// never overwrite an existing file on disk during finalization.
+    drop_pending_blobs: HashSet<String>,
 }
 
 /// Minimum age a file's mtime must have before [`TreePeer::local_changes_for_rel`]
@@ -333,6 +337,7 @@ impl TreePeer {
             layout: None,
             path_filter: PathFilter::allow_all(),
             drop_outbound_prefix: None,
+            drop_pending_blobs: HashSet::new(),
         }
     }
     /// Record or clear cached stat metadata for a path in `seen`.
@@ -493,6 +498,17 @@ impl TreePeer {
         self.syncer.is_blob_pending(rel, version, file_hash)
     }
 
+    /// Whether `rel` is a pending blob admitted from a `Role::Drop` peer (create-only on disk).
+    pub(crate) fn is_drop_pending_blob(&self, rel: &str) -> bool {
+        self.drop_pending_blobs.contains(rel)
+    }
+
+    /// Discard a pending drop-originated blob (e.g. when the target path already exists on disk).
+    pub(crate) fn discard_drop_pending_blob(&mut self, rel: &str) {
+        self.drop_pending_blobs.remove(rel);
+        self.syncer.remove_pending_blob(rel);
+    }
+
     /// Finalize a pending blob AFTER its chunks + full-file BLAKE3 have been verified and
     /// atomically renamed into place at `dir.join(rel)`.
     pub fn complete_blob_materialization(
@@ -505,6 +521,7 @@ impl TreePeer {
         if !self.syncer.complete_blob_materialization(rel, version, manifest.clone()) {
             return false;
         }
+        self.drop_pending_blobs.remove(rel);
         self.failed_writes.remove(rel);
         self.failed_removes.remove(rel);
         self.seen.insert(rel.to_string(), manifest.file_hash);
