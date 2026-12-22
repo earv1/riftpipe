@@ -1075,6 +1075,15 @@ impl CaptureCoalescer {
         self.drain_keys(keys)
     }
 
+    /// Drain and return any buffered events from an open batch in `scope`
+    /// (e.g., when switching scopes before `end_batch` was called).
+    pub fn drain_batches(&mut self, scope: &str) -> Vec<CapturedEvent> {
+        self.batches
+            .remove(scope)
+            .map(|b| b.buffered)
+            .unwrap_or_default()
+    }
+
     /// Drop all pending entries and open batches whose scope does not match `active_scope`.
     pub fn drop_other_scopes(&mut self, active_scope: &str) {
         self.pending.retain(|k, _| k.scope == active_scope);
@@ -2240,5 +2249,47 @@ extra = "ignored"
             i_ev.to_event_line(ts, dev),
             r#"{"batch":"b2","client":"web","clientVersion":"0.2.0","device":"deadbeef","kind":"file.update","path":"index.md","sections":{"from":["A","B"],"to":["A","C"]},"ts":"2026-12-22T04:00:00.000Z"}"#
         );
+    }
+    #[test]
+    fn drain_batches_returns_open_batch_events_for_scope() {
+        let cfg = sample_config();
+        let mut c = CaptureCoalescer::new();
+
+        let tok_a = c.begin_batch("scope-a");
+        let tok_b = c.begin_batch("scope-b");
+        assert_eq!(
+            c.record_write(
+                &cfg,
+                "scope-a",
+                "",
+                "items/1/row.toml",
+                None,
+                b"status = \"open\"\n",
+                100,
+            ),
+            CaptureAction::None
+        );
+        assert_eq!(
+            c.record_write(
+                &cfg,
+                "scope-b",
+                "",
+                "items/2/row.toml",
+                None,
+                b"status = \"closed\"\n",
+                100,
+            ),
+            CaptureAction::None
+        );
+
+        let drained = c.drain_batches("scope-a");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].path, "items/1/row.toml");
+        assert_eq!(drained[0].batch.as_deref(), Some(tok_a.as_str()));
+        // Draining again is empty, and scope-b's open batch is untouched.
+        assert!(c.drain_batches("scope-a").is_empty());
+        let b_events = c.end_batch("scope-b", &tok_b);
+        assert_eq!(b_events.len(), 1);
+        assert_eq!(b_events[0].path, "items/2/row.toml");
     }
 }

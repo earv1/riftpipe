@@ -46,6 +46,8 @@ pub mod checkpoint;
 #[cfg(feature = "tree")]
 pub mod control;
 #[cfg(feature = "events")]
+pub mod capture_fs;
+#[cfg(feature = "events")]
 pub mod events;
 #[cfg(all(feature = "manifest", feature = "tree"))]
 pub mod folder;
