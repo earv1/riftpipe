@@ -5,6 +5,7 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+use iroh::address_lookup::EndpointInfo;
 use iroh::{EndpointAddr, RelayUrl};
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use riftpipe::net::pkarr_relay::LocalPkarrRelay;
@@ -29,16 +30,27 @@ async fn iroh_net_dials_by_id_over_a_local_relay_and_pkarr() {
         let client = net.builder(true).bind().await.expect("bind client");
         server.online().await;
         assert_eq!(server.addr().relay_urls().next(), Some(&relay_url), "homes on the local relay");
-        while pkarr.get(&server.id()).is_none() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // `PkarrPublisher` uses `AddrFilter::relay_only()` by default, so an initial publish before
+        // `server.online()` learns its home relay can store a valid signed packet with `addrs: []`.
+        // Wait until the published record actually carries the local relay URL before dialing.
+        while !pkarr
+            .get(&server.id())
+            .and_then(|pkt| EndpointInfo::from_pkarr_signed_packet(&pkt).ok())
+            .is_some_and(|info| info.data.relay_urls().any(|u| u == &relay_url))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let accept = async {
-            let incoming = server.accept().await.expect("incoming");
-            incoming.await.expect("accept")
+            let incoming = server.accept().await.ok_or_else(|| "endpoint closed".to_string())?;
+            incoming.await.map_err(|e| format!("accept: {e:#}"))
         };
-        let dial = client.connect(EndpointAddr::new(server.id()), ALPN);
-        let (_conn, dialed) = tokio::join!(accept, dial);
-        dialed.expect("dial by id alone, resolved at the local pkarr relay");
+        let dial = async {
+            client
+                .connect(EndpointAddr::new(server.id()), ALPN)
+                .await
+                .map_err(|e| format!("dial by id alone, resolved at the local pkarr relay: {e:#}"))
+        };
+        let (_conn, _dialed) = tokio::try_join!(accept, dial).expect("dial and accept");
     })
     .await
     .expect("within 30 s");
