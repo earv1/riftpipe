@@ -80,6 +80,13 @@ pub type OnChange = Rc<dyn Fn(Change)>;
 /// removes the peer-deleted one, fires a per-path `riftpipe:file-changed` event (the
 /// file API's `watch`), and nudges the UI to refetch via the legacy `on_change`
 /// callback.
+///
+/// **Auto-capture invariant (Golden Rule):** Remote CRDT merges and peer deletes
+/// land directly in OPFS via `opfs::queue_merged_file` / `opfs::queue_removed_file`
+/// / `land_wal_merge` and MUST NEVER route through `storage::file::{write_file,
+/// write_file_bytes, delete_file}` or `storage::capture`. The authoring peer
+/// already captured its local mutation into its own device event log; re-capturing
+/// on merge would cause N² event amplification and misattribute authorship.
 fn opfs_on_merged(on_change: js_sys::Function, board: [u8; 32], text_installed: bool) -> OnChange {
     let on_change = Rc::new(on_change);
     Rc::new(move |change: Change| {

@@ -140,15 +140,23 @@ pub async fn read_file(path: String) -> Result<Option<String>, JsValue> {
 /// change to peers. Creates parent directories as needed.
 #[wasm_bindgen(js_name = writeFile)]
 pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
+    let topic = opfs::active_board();
+    let capture = crate::storage::capture::should_capture(&path);
+    let before = if capture {
+        read_bytes_in(topic, path.clone()).await.ok().flatten()
+    } else {
+        None
+    };
     if addresses_text(&path) {
-        return produce_text(opfs::active_board(), path, Some(content))
-            .await
-            .map(|_| ());
+        produce_text(topic, path.clone(), Some(content.clone())).await?;
+        if capture {
+            crate::storage::capture::after_write(topic, &path, before.as_deref(), content.as_bytes()).await;
+        }
+        return Ok(());
     }
     if riftpipe_core::sync::is_wal_path(&path) {
         // Under the board's `.wal` lock until the framed rewrite lands, so a merge landing
         // meanwhile can't read the raw lines and frame them a second time.
-        let topic = crate::storage::opfs::active_board();
         let _wal = crate::storage::opfs::wal_lock(topic).await;
         crate::storage::opfs::write_path(&path, content.as_bytes()).await?;
         crate::sync::tree_sync::push(&path, content.as_bytes());
@@ -157,6 +165,9 @@ pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
     }
     crate::storage::opfs::write_path(&path, content.as_bytes()).await?;
     crate::sync::tree_sync::push(&path, content.as_bytes());
+    if capture {
+        crate::storage::capture::after_write(topic, &path, before.as_deref(), content.as_bytes()).await;
+    }
     Ok(())
 }
 
@@ -174,15 +185,29 @@ pub async fn read_file_bytes(path: String) -> Result<Option<Vec<u8>>, JsValue> {
 /// kept here but won't sync: a `.png` that isn't a decodable PNG within the image caps.
 #[wasm_bindgen(js_name = writeFileBytes)]
 pub async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<bool, JsValue> {
+    let topic = opfs::active_board();
+    let capture = crate::storage::capture::should_capture(&path);
+    let before = if capture {
+        read_bytes_in(topic, path.clone()).await.ok().flatten()
+    } else {
+        None
+    };
     if addresses_text(&path) {
         let text =
             String::from_utf8(bytes).map_err(|_| JsValue::from_str("text files require UTF-8"))?;
-        return produce_text(opfs::active_board(), path, Some(text))
-            .await
-            .map(|_| true);
+        let text_bytes = text.as_bytes().to_vec();
+        produce_text(topic, path.clone(), Some(text)).await?;
+        if capture {
+            crate::storage::capture::after_write(topic, &path, before.as_deref(), &text_bytes).await;
+        }
+        return Ok(true);
     }
     crate::storage::opfs::write_path(&path, &bytes).await?;
-    Ok(crate::sync::tree_sync::push(&path, &bytes))
+    let synced = crate::sync::tree_sync::push(&path, &bytes);
+    if capture {
+        crate::storage::capture::after_write(topic, &path, before.as_deref(), &bytes).await;
+    }
+    Ok(synced)
 }
 
 /// Delete the file at `path` from the synced tree: remove it from OPFS (pruning directories left
@@ -190,16 +215,30 @@ pub async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<bool, JsVa
 /// are refused. Offline (no session), the delete syncs on the next connect (restore sees it).
 #[wasm_bindgen(js_name = deleteFile)]
 pub async fn delete_file(path: String) -> Result<bool, JsValue> {
-    if addresses_text(&path) {
-        return produce_text(opfs::active_board(), path, None).await;
-    }
     if riftpipe_core::sync::is_wal_path(&path) {
         return Err(JsValue::from_str(
             "a .wal log is append-only and can't be deleted",
         ));
     }
+    let topic = opfs::active_board();
+    let capture = crate::storage::capture::should_capture(&path);
+    let before = if capture {
+        read_bytes_in(topic, path.clone()).await.ok().flatten()
+    } else {
+        None
+    };
+    if addresses_text(&path) {
+        let removed = produce_text(topic, path.clone(), None).await?;
+        if capture && removed {
+            crate::storage::capture::after_delete(topic, &path, before.as_deref()).await;
+        }
+        return Ok(removed);
+    }
     let removed = crate::storage::opfs::remove_path(&path).await?;
     crate::sync::tree_sync::delete(&path);
+    if capture && removed {
+        crate::storage::capture::after_delete(topic, &path, before.as_deref()).await;
+    }
     Ok(removed)
 }
 

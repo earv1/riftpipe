@@ -45,13 +45,20 @@ thread_local! {
 
 /// Scope the path API to board `topic` (on connect).
 pub(crate) fn set_active_board(topic: [u8; 32]) {
-    ACTIVE_BOARD.with(|board| {
+    let switched = ACTIVE_BOARD.with(|board| {
         let current = board.get();
-        if current.is_some_and(|active| active.topic == topic) { return; }
+        if current.is_some_and(|active| active.topic == topic) {
+            return None;
+        }
+        let prev = current.map(|active| active.topic);
         // A return to a previously opened topic is a new activation.
         let generation = current.map_or(1, |active| active.generation.wrapping_add(1));
         board.set(Some(BoardActivation { topic, generation }));
+        Some(prev)
     });
+    if let Some(prev) = switched {
+        crate::storage::capture::on_board_switch(prev, topic);
+    }
 }
 
 pub(crate) fn active_board_activation() -> BoardActivation {

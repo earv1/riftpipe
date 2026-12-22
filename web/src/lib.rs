@@ -14,7 +14,8 @@
 //! - [`security`] — invites ([`security::invite`]), the WebAuthn passkey
 //!   ceremony ([`security::passkey`]) and secrets sealed at rest.
 //! - [`storage`] — OPFS persistence ([`storage::opfs`]), the file API
-//!   ([`storage::file`]) and the append-only event log ([`storage::events`]).
+//!   ([`storage::file`]), the append-only event log ([`storage::events`]),
+//!   and the local auto-capture shell ([`storage::capture`]).
 //! - [`sync`] — per-file tree sync over a link ([`sync::tree_sync`]) and crash
 //!   recovery of interrupted writes.
 //! - [`RiftDoc`] (here) — the JS-facing document handle.

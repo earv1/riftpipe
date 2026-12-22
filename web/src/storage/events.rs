@@ -178,12 +178,12 @@ enum LogDir {
     ForPath(String),
 }
 
-/// The log dir `d` resolves to now, or `None` to drop the event (an invalid dir).
-async fn resolve_log_dir(d: LogDir) -> Option<String> {
+/// The log dir `d` resolves to now on `board`, or `None` to drop the event (an invalid dir).
+async fn resolve_log_dir(board: &[u8; 32], d: LogDir) -> Option<String> {
     match d {
         LogDir::At(s) => valid_log_dir(&s).then_some(s),
         LogDir::ForPath(p) => Some(match path_log_dir(&p) {
-            Some(head) if !crate::storage::opfs::list_path(&events_dir(head)).await.is_empty() => head.to_string(),
+            Some(head) if !crate::storage::opfs::list_path_in(board, &events_dir(head)).await.is_empty() => head.to_string(),
             _ => String::new(),
         }),
     }
@@ -191,8 +191,8 @@ async fn resolve_log_dir(d: LogDir) -> Option<String> {
 
 /// What a writer job does.
 enum JobOp {
-    /// Append one event line to the log `dir` resolves to.
-    Append { dir: LogDir, kind: String, data: serde_json::Value },
+    /// Append one event line to the log `dir` resolves to (on `board`, or the active board if `None`).
+    Append { board: Option<[u8; 32]>, dir: LogDir, kind: String, data: serde_json::Value },
     /// Push this device's event files on a board that its live Syncer lacks ([`push_unsynced_files`]).
     PushUnsynced([u8; 32]),
 }
@@ -217,7 +217,7 @@ fn enqueue(job: Job) {
             wasm_bindgen_futures::spawn_local(async move {
                 while let Some(j) = rx.next().await {
                     match j.op {
-                        JobOp::Append { dir, kind, data } => write_one(dir, &kind, data).await,
+                        JobOp::Append { board, dir, kind, data } => write_one(board, dir, &kind, data).await,
                         JobOp::PushUnsynced(topic) => push_unsynced_files(topic).await,
                     }
                     if let Some(d) = j.done {
@@ -234,38 +234,42 @@ fn enqueue(job: Job) {
 /// Write one `{ts, device, kind, …data}` event to the log `dir` resolves to: archive the active
 /// log into a segment first if it's full, then persist the active log to OPFS and sync both to
 /// peers. Never fails loudly — logging is additive history.
-async fn write_one(dir: LogDir, kind: &str, data: serde_json::Value) {
-    let Some(dir) = resolve_log_dir(dir).await else { return };
+async fn write_one(board: Option<[u8; 32]>, dir: LogDir, kind: &str, data: serde_json::Value) {
+    let board = board.unwrap_or_else(crate::storage::opfs::active_board);
+    let Some(dir) = resolve_log_dir(&board, dir).await else { return };
     let ts = js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default();
     let device = device_hex();
     let line = event_line(&ts, &device, kind, &data.to_string());
     let path = log_path(&dir, &device);
 
-    let board = crate::storage::opfs::active_board();
-    let current = crate::storage::opfs::read_path(&path).await.unwrap_or_default();
+    let current = crate::storage::opfs::read_path_in(&board, &path).await.unwrap_or_default();
     let now = now_ms();
     let active = match plan_append(&current, &line, SEGMENT_MAX_BYTES) {
         AppendPlan::AppendActive { active } => active,
         AppendPlan::Rotate { archive, active } => {
-            let names = crate::storage::opfs::list_path(&events_dir(dir.as_str())).await;
+            let names = crate::storage::opfs::list_path_in(&board, &events_dir(dir.as_str())).await;
             let Some(seg) = write_segment(board, &dir, &device, &names, &archive).await else { return };
-            // A segment goes out at once (the restarted active file must not land
-            // first and shrink a peer's copy), then once more after the re-push gap.
-            crate::sync::tree_sync::push(&seg, archive.as_bytes());
-            RECENT_SEGMENTS.with(|r| {
-                r.borrow_mut().push(RecentSegment { board, path: seg, rotated_ms: now, pushed_ms: now });
-            });
-            wasm_bindgen_futures::spawn_local(async {
-                gloo_timers::future::TimeoutFuture::new(REPUSH_MS as u32 + 50).await;
-                push_pending(true).await;
-            });
+            if board == crate::storage::opfs::active_board() {
+                // A segment goes out at once (the restarted active file must not land
+                // first and shrink a peer's copy), then once more after the re-push gap.
+                crate::sync::tree_sync::push(&seg, archive.as_bytes());
+                RECENT_SEGMENTS.with(|r| {
+                    r.borrow_mut().push(RecentSegment { board, path: seg, rotated_ms: now, pushed_ms: now });
+                });
+                wasm_bindgen_futures::spawn_local(async {
+                    gloo_timers::future::TimeoutFuture::new(REPUSH_MS as u32 + 50).await;
+                    push_pending(true).await;
+                });
+            }
             active
         }
     };
-    if crate::storage::opfs::write_path(&path, active.as_bytes()).await.is_ok() {
+    if crate::storage::opfs::write_path_in(&board, &path, active.as_bytes()).await.is_ok() {
         ACTIVE.with(|a| record_active_log(&mut a.borrow_mut(), board, path, active));
-        schedule_flush(now, kind);
-        dispatch_event(&line);
+        if board == crate::storage::opfs::active_board() {
+            schedule_flush(now, kind);
+            dispatch_event(&line);
+        }
     }
 }
 
@@ -347,7 +351,14 @@ pub async fn append(kind: &str, data: serde_json::Value) {
 /// written (or dropped, for an invalid dir).
 pub async fn append_in(dir: &str, kind: &str, data: serde_json::Value) {
     let (tx, rx) = futures_channel::oneshot::channel();
-    enqueue(Job { op: JobOp::Append { dir: LogDir::At(dir.into()), kind: kind.into(), data }, done: Some(tx) });
+    enqueue(Job { op: JobOp::Append { board: None, dir: LogDir::At(dir.into()), kind: kind.into(), data }, done: Some(tx) });
+    let _ = rx.await;
+}
+
+/// Append one event to `board`'s log in log dir `dir` (`""` = tree-level); resolves once written.
+pub(crate) async fn append_on_board(board: [u8; 32], dir: &str, kind: &str, data: serde_json::Value) {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    enqueue(Job { op: JobOp::Append { board: Some(board), dir: LogDir::At(dir.into()), kind: kind.into(), data }, done: Some(tx) });
     let _ = rx.await;
 }
 
@@ -358,12 +369,17 @@ pub fn log(kind: &str, data: serde_json::Value) {
 
 /// Fire-and-forget append to log dir `dir`.
 pub fn log_in(dir: &str, kind: &str, data: serde_json::Value) {
-    enqueue(Job { op: JobOp::Append { dir: LogDir::At(dir.into()), kind: kind.into(), data }, done: None });
+    enqueue(Job { op: JobOp::Append { board: None, dir: LogDir::At(dir.into()), kind: kind.into(), data }, done: None });
+}
+
+/// Fire-and-forget append to `board`'s log in log dir `dir`.
+pub(crate) fn log_on_board(board: [u8; 32], dir: &str, kind: &str, data: serde_json::Value) {
+    enqueue(Job { op: JobOp::Append { board: Some(board), dir: LogDir::At(dir.into()), kind: kind.into(), data }, done: None });
 }
 
 /// Fire-and-forget append to the log owning synced `path` ([`LogDir::ForPath`]).
 fn log_for_path(path: &str, kind: &str, data: serde_json::Value) {
-    enqueue(Job { op: JobOp::Append { dir: LogDir::ForPath(path.into()), kind: kind.into(), data }, done: None });
+    enqueue(Job { op: JobOp::Append { board: None, dir: LogDir::ForPath(path.into()), kind: kind.into(), data }, done: None });
 }
 
 /// Fire a `riftpipe:event` CustomEvent (detail: the JSON line) so a debug view
