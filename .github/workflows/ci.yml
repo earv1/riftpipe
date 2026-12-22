@@ -44,10 +44,11 @@ jobs:
         run: cargo install iroh-relay --version "$IROH_RELAY_VERSION" --features server --locked --root "$HOME/.local/iroh-relay"
       - run: echo "$HOME/.local/iroh-relay/bin" >> "$GITHUB_PATH"
       - name: Build the tests
-        run: cargo nextest run --workspace --profile gate --no-run
+        run: cargo nextest run --workspace --all-features --profile gate --no-run
       - name: Check feature matrix
         run: |
           cargo check --locked -p riftpipe --no-default-features --all-targets
+          cargo check --locked -p riftpipe --all-targets
           for feats in events tree manifest tree,manifest mesh,tree server; do
             cargo check --locked -p riftpipe --no-default-features --features "$feats" --all-targets
           done
@@ -56,7 +57,7 @@ jobs:
           cargo check --locked -p riftpipe-core --all-features --all-targets
       - name: Test under the local relays
         run: |
-          args=(--workspace --profile gate)
+          args=(--workspace --all-features --profile gate)
           filter="$(deploy/ci/quarantine.sh rust-filter)"
           if [ -n "$filter" ]; then args+=(-E "$filter"); fi
           deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run "${args[@]}"

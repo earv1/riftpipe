@@ -14,7 +14,7 @@ default = []
 telemetry-postgres = ["riftpipe/telemetry-postgres"]
 
 [dependencies]
-riftpipe = { path = ".." }
+riftpipe = { path = "..", features = ["mesh", "tree", "events", "dht", "webrtc", "http-server", "ws", "server", "manifest"] }
 riftpipe-core = { path = "../core" }
 serde_json = "1.0.150"
 tiny_http = "0.12.0"

@@ -88,8 +88,10 @@ async fn telemetry_producer_syncs_wal_receives_checkpoint_and_stops_on_unconfigu
     let cfg_dir = temp_dir("cfg");
     std::env::set_var("RIFTPIPE_CONFIG_DIR", &cfg_dir);
 
-    let mut discovery = DiscoveryConfig::default();
-    discovery.pkarr_relays = Some(vec![pkarr.url().to_string()]);
+    let discovery = DiscoveryConfig {
+        pkarr_relays: Some(vec![pkarr.url().to_string()]),
+        ..Default::default()
+    };
 
     let collector_dir = temp_dir("collector");
     let main_board_dir = temp_dir("main-board");
@@ -178,9 +180,11 @@ async fn telemetry_producer_syncs_wal_receives_checkpoint_and_stops_on_unconfigu
     let producer_handle = tokio::spawn(TelemetryProducer::run(cfg, snap_rx, prod_stop_rx));
 
     // Emit an anomaly snapshot (non-zero lagged_total triggers immediate emission).
-    let mut snap = SyncTelemetrySnapshot::default();
-    snap.board_fp = board_fp.clone();
-    snap.device_id = dev_short.clone();
+    let mut snap = SyncTelemetrySnapshot {
+        board_fp: board_fp.clone(),
+        device_id: dev_short.clone(),
+        ..Default::default()
+    };
     snap.mesh.lagged_total = 3;
     snap.sync.peers = 1;
     snap.sync.health = riftpipe_core::sync::status::SyncHealthState::Synced;
@@ -314,7 +318,7 @@ fn revoked_admin_invalidates_signed_manifest() {
     );
     let manifest = riftpipe_core::sync::telemetry_manifest::TelemetryManifest::sign(
         &second_admin,
-        &topic_fingerprint(&topic),
+        topic_fingerprint(&topic),
         Some(dummy_ticket),
         Some("collector".into()),
         15_000,

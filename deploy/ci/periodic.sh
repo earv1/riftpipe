@@ -19,7 +19,7 @@ row() { printf '%s\t%s\t%s\n' "$1" "$([ "$2" = 0 ] && echo pass || echo fail)" "
 
 if [ "$RUST" = 1 ]; then
   t0=$SECONDS
-  cargo nextest run --workspace --profile periodic --ignore-default-filter --run-ignored all \
+  cargo nextest run --workspace --all-features --profile periodic --ignore-default-filter --run-ignored all \
     -E 'not (binary_id(=riftpipe-cli::nvim_bridge) and test(=nvim_bridge_e2e))' >"$OUT/nextest.log" 2>&1 || FAIL=1
   RUST_S=$((SECONDS - t0))
   if [ -f target/nextest/periodic/junit.xml ]; then cp target/nextest/periodic/junit.xml "$OUT/junit.xml"

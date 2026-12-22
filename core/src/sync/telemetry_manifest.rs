@@ -804,11 +804,13 @@ mod tests {
 
     #[test]
     fn telemetry_record_serde_roundtrip() {
-        let mut snap = SyncTelemetrySnapshot::default();
-        snap.board_fp = "a1b2c3d4".into();
-        snap.device_id = "9f8e7d6c5b4a3210".into();
-        snap.ts_ms = 1_766_000_015_000;
-        snap.wal = Some(crate::sync::telemetry::WalTelemetryStats::default());
+        let snap = SyncTelemetrySnapshot {
+            board_fp: "a1b2c3d4".into(),
+            device_id: "9f8e7d6c5b4a3210".into(),
+            ts_ms: 1_766_000_015_000,
+            wal: Some(crate::sync::telemetry::WalTelemetryStats::default()),
+            ..Default::default()
+        };
         let rec = TelemetryRecord {
             board_fp: "a1b2c3d4".into(),
             device_id: "9f8e7d6c5b4a3210".into(),

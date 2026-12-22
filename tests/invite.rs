@@ -57,8 +57,10 @@ fn init_restricted_board(dir: &std::path::Path) -> (BoardSecret, DeviceKey, Auth
 }
 
 fn hermetic_net(relay_url: &RelayUrl, pkarr_url: &str) -> (DiscoveryConfig, IrohNet) {
-    let mut discovery = DiscoveryConfig::default();
-    discovery.pkarr_relays = Some(vec![pkarr_url.to_string()]);
+    let discovery = DiscoveryConfig {
+        pkarr_relays: Some(vec![pkarr_url.to_string()]),
+        ..Default::default()
+    };
     let iroh_net = IrohNet {
         relay: Some(relay_url.clone()),
         pkarr: Some(pkarr_url.parse().expect("pkarr url")),
@@ -72,7 +74,7 @@ async fn invite_host_and_joiner_approve_restricted_board() {
     let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
     let dir = temp_board_dir("approve");
     let (board, founder, auth) = init_restricted_board(&dir);
-    let (discovery, iroh_net) = hermetic_net(&relay_url, &pkarr.url());
+    let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
 
     let (link, _rec) = create_invite_on_disk(
         &dir,
@@ -91,7 +93,7 @@ async fn invite_host_and_joiner_approve_restricted_board() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let host = InviteHost::start(InviteHostConfig {
             dir: dir.clone(),
-            board: board.clone(),
+            board,
             exts: Vec::new(),
             discovery: discovery.clone(),
             iroh_net: Some(iroh_net.clone()),
@@ -175,7 +177,7 @@ async fn invite_host_and_joiner_deny() {
     let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
     let dir = temp_board_dir("deny");
     let (board, founder, auth) = init_restricted_board(&dir);
-    let (discovery, iroh_net) = hermetic_net(&relay_url, &pkarr.url());
+    let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
 
     let (link, _rec) = create_invite_on_disk(
         &dir,
@@ -193,7 +195,7 @@ async fn invite_host_and_joiner_deny() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let host = InviteHost::start(InviteHostConfig {
             dir: dir.clone(),
-            board: board.clone(),
+            board,
             exts: Vec::new(),
             discovery: discovery.clone(),
             iroh_net: Some(iroh_net.clone()),
@@ -260,7 +262,7 @@ async fn invite_host_and_joiner_revoke() {
     let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
     let dir = temp_board_dir("revoke");
     let (board, founder, auth) = init_restricted_board(&dir);
-    let (discovery, iroh_net) = hermetic_net(&relay_url, &pkarr.url());
+    let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
 
     let (link, _rec) = create_invite_on_disk(
         &dir,
@@ -278,7 +280,7 @@ async fn invite_host_and_joiner_revoke() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let host = InviteHost::start(InviteHostConfig {
             dir: dir.clone(),
-            board: board.clone(),
+            board,
             exts: Vec::new(),
             discovery: discovery.clone(),
             iroh_net: Some(iroh_net.clone()),
