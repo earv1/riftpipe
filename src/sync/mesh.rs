@@ -1110,6 +1110,9 @@ pub struct RunOpts {
     /// acquired `.riftpipe-peer.lock` before spawning [`run_with`] so commands
     /// appended as soon as `control::peer_running` becomes true are never missed.
     pub control: Option<crate::sync::control::Control>,
+    /// Skip the initial `peer.seed(dir)` scan on startup. Used by blind drop-box host channels so
+    /// pre-existing files in `dir` never enter the drop channel's `Syncer` or epoch key.
+    pub skip_seed: bool,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1237,6 +1240,12 @@ impl RunOpts {
         self.control = Some(control);
         self
     }
+    /// Skip the initial `peer.seed(dir)` scan on startup (e.g. blind drop-box host channels).
+    pub fn with_skip_seed(mut self, skip_seed: bool) -> Self {
+        self.skip_seed = skip_seed;
+        self
+    }
+
 
     /// Attach a Layer 1 sync-confirmation watch sender (see [`confirm_channel`]).
     pub fn with_confirm(mut self, tx: tokio::sync::watch::Sender<SyncConfirmSnapshot>) -> Self {
@@ -1759,6 +1768,7 @@ pub async fn run(
         None,
         None,
         None,
+        false,
     )
     .await
 }
@@ -1796,6 +1806,7 @@ pub async fn run_with(
         opts.path_filter,
         opts.large_file_threshold,
         opts.control,
+        opts.skip_seed,
     )
     .await
 }
@@ -1949,6 +1960,18 @@ fn finalize_staged_blob(
         staging.discard();
         return false;
     };
+    if !crate::sync::tree::safe_drop_target_path(dir, rel) {
+        staging.discard();
+        if peer.is_drop_pending_blob(rel) {
+            peer.discard_drop_pending_blob(rel);
+        }
+        return false;
+    }
+    if peer.is_drop_pending_blob(rel) && target_path.symlink_metadata().is_ok() {
+        staging.discard();
+        peer.discard_drop_pending_blob(rel);
+        return false;
+    }
     if let Err(e) = staging.commit_to(&target_path) {
         eprintln!("[mesh/blob] commit failed for {rel}: {e}");
         return false;
@@ -2244,6 +2267,25 @@ fn publish_progress(
     });
 }
 
+/// Enforce role-mandated [`SyncMode`] on a [`TreePeer`]:
+/// - [`Role::Viewer`] -> [`SyncMode::sink`] (never publishes local mutations)
+/// - [`Role::Drop`] -> [`SyncMode::source`] (publishes local drops, never applies inbound mutations)
+///
+/// Returns `true` if the peer's sync mode was changed.
+pub(crate) fn apply_role_sync_mode(peer: &mut TreePeer) -> bool {
+    match peer.my_role() {
+        Some(riftpipe_core::security::identity::Role::Viewer) if !peer.sync_mode().is_sink() => {
+            peer.set_sync_mode(SyncMode::sink());
+            true
+        }
+        Some(riftpipe_core::security::identity::Role::Drop) if !peer.sync_mode().is_source() => {
+            peer.set_sync_mode(SyncMode::source());
+            true
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     conn: MeshConn,
@@ -2269,6 +2311,7 @@ async fn run_inner(
     path_filter: Option<riftpipe_core::sync::PathFilter>,
     large_file_threshold: Option<u64>,
     control_opt: Option<crate::sync::control::Control>,
+    skip_seed: bool,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -2329,13 +2372,6 @@ async fn run_inner(
     if let Some(threshold) = large_file_threshold {
         peer.set_large_file_threshold(threshold);
     }
-    let strict_sink = !peer.sync_mode().has_outbound();
-    if strict_sink {
-        // Strict sink / zero-outbound peer emits no outbound local mutations: ignore watcher
-        // events, disable fallback rescan polling, and skip delete/periodic local scanning.
-        watch_rx = None;
-        poll = false;
-    }
     #[cfg(feature = "server")]
     let wake_allow_dev = allow_dev_urls
         .unwrap_or_else(crate::sync::wake_client::allow_dev_urls_from_env);
@@ -2344,8 +2380,15 @@ async fn run_inner(
     #[cfg(not(feature = "server"))]
     let _ = (allow_dev_urls, wake_edit_secs, wake_missing_secs);
     peer.recover_auth(dir)?;
+    apply_role_sync_mode(peer);
+    let strict_sink = !peer.sync_mode().has_outbound();
+    if strict_sink {
+        // Strict sink / zero-outbound peer emits no outbound local mutations: ignore watcher
+        // events, disable fallback rescan polling, and skip delete/periodic local scanning.
+        watch_rx = None;
+        poll = false;
+    }
     let my_id_bytes = *my_id.as_bytes();
-
     let mut rescan = interval(Duration::from_secs(2));
     rescan.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut delete_tick = interval(crate::sync::tree::DELETE_CHECK);
@@ -2375,7 +2418,9 @@ async fn run_inner(
     // Files that predate the session must be in the syncer BEFORE any
     // NeighborUp, or the full_state() catch-up broadcasts an empty tree
     // (the browser host primes OPFS the same way).
-    peer.seed(dir);
+    if !skip_seed {
+        peer.seed(dir);
+    }
     publish_confirm(&confirm_tx, peer);
     // A restricted founder mints epoch 1 here. The announces stay in the book
     // and reach peers through the `NeighborUp` catch-up.
@@ -3366,6 +3411,9 @@ async fn run_inner(
                                         sync_state(peer, state_dir, &mut last_state);
                                         sync.set_blocked(peer.write_block());
                                         sync.save();
+                                        if apply_role_sync_mode(peer) {
+                                            session.set_sync_mode(peer.sync_mode().clone());
+                                        }
                                     }
                                     if peer.founder().is_some() {
                                         active_delegation = None;

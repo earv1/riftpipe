@@ -99,7 +99,12 @@ pub fn format_share_output(info: &ShareOutputInfo, fmt: OutputFormat) -> String 
             if info.offline {
                 let _ = writeln!(out, "Mode:     {} (offline pickup)", info.mode);
             } else {
-                let _ = writeln!(out, "Mode:     {}", info.mode);
+                let mode_desc = match info.mode {
+                    ShareMode::Rw => "rw",
+                    ShareMode::Ro => "ro (viewer)",
+                    ShareMode::Drop => "drop (blind drop-box)",
+                };
+                let _ = writeln!(out, "Mode:     {mode_desc}");
             }
             if let Some(ref url) = info.server_url {
                 let _ = writeln!(out, "Server:   {url}");
@@ -129,7 +134,12 @@ pub fn format_share_output(info: &ShareOutputInfo, fmt: OutputFormat) -> String 
             if info.offline {
                 let _ = writeln!(out, "- **Mode**: `{}` (offline pickup)", info.mode);
             } else {
-                let _ = writeln!(out, "- **Mode**: `{}`", info.mode);
+                let mode_desc = match info.mode {
+                    ShareMode::Rw => "`rw`",
+                    ShareMode::Ro => "`ro` (viewer)",
+                    ShareMode::Drop => "`drop` (blind drop-box)",
+                };
+                let _ = writeln!(out, "- **Mode**: {mode_desc}");
             }
             if let Some(ref url) = info.server_url {
                 let _ = writeln!(out, "- **Server**: `{url}`");

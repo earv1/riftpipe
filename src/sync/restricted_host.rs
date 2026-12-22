@@ -148,7 +148,7 @@ impl RestrictedHost {
 
         let mut peer = TreePeer::new();
         peer.set_layout(layout.clone());
-        peer.set_sync_mode(cfg.sync_mode);
+        peer.set_sync_mode(cfg.sync_mode.clone());
         if let Some(ref filter) = cfg.path_filter {
             peer.set_path_filter(filter.clone());
         }
@@ -212,6 +212,7 @@ impl RestrictedHost {
             .map_err(anyerr)?;
 
         let mut run_opts = RunOpts::new()
+            .with_mode(cfg.sync_mode)
             .with_watch(watch_rx)
             .with_poll(poll)
             .with_allow_dev_urls(cfg.allow_dev_urls)
@@ -352,6 +353,14 @@ impl RestrictedHost {
         )?;
         self.invite_host().wake();
         Ok(res)
+    }
+
+    /// Alias for [`Self::create_invite`] taking explicit [`CreateInviteOpts`].
+    pub fn create_invite_with_opts(
+        &self,
+        opts: CreateInviteOpts<'_>,
+    ) -> std::result::Result<(InviteLink, InviteRecord), String> {
+        self.create_invite(opts)
     }
 
     /// Ergonomic helper creating a single-use invite (`max_uses = Some(1)`).

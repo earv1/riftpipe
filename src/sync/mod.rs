@@ -74,6 +74,10 @@ pub use progress::{
 #[cfg(feature = "tree")]
 pub(crate) mod recovery;
 #[cfg(feature = "mesh")]
+pub mod dropbox_host;
+#[cfg(feature = "mesh")]
+pub use dropbox_host::{DropBoxHost, DropBoxHostConfig};
+#[cfg(feature = "mesh")]
 pub mod restricted_host;
 #[cfg(feature = "mesh")]
 pub use restricted_host::{RestrictedHost, RestrictedHostConfig};

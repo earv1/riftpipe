@@ -406,36 +406,48 @@ async fn single_use_invite_rejects_second_joiner() {
     .expect("test timed out");
 }
 
-/// Test 4: Unsupported ShareMode variants (`Ro`, `Drop`) fail closed before touching state.
+/// Test 4: `--mode drop` fails closed on invalid options (single-file target or `max_uses != 1`)
+/// before touching state on disk.
 #[tokio::test]
-async fn unsupported_modes_fail_closed() {
-    let env = IsolatedEnv::new("unsupported-modes").await;
+async fn drop_mode_invalid_options_fail_closed() {
+    let env = IsolatedEnv::new("drop-invalid-options").await;
     let host_dir = env.path("host_dir");
+    let host_file = env.path("host_file.txt");
     let state_dir = env.path("state_dir");
     std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::write(&host_file, b"hello").unwrap();
 
-    for mode in [ShareMode::Ro, ShareMode::Drop] {
+    // File target rejected
+    let mut file_opts = ShareHostOptions::new(ContentTarget::File(host_file.clone()));
+    file_opts.mode = ShareMode::Drop;
+    file_opts.state_dir = Some(state_dir.clone());
+    let err = ShareHostSession::start(file_opts)
+        .await
+        .err()
+        .expect("file target must fail closed for drop mode");
+    assert!(err.contains("directory"), "unexpected err: {err}");
+
+    // max_uses != Some(1) rejected
+    for bad_uses in [Some(2), None] {
         let mut opts = ShareHostOptions::new(ContentTarget::Dir(host_dir.clone()));
-        opts.mode = mode;
+        opts.mode = ShareMode::Drop;
+        opts.max_uses = bad_uses;
         opts.state_dir = Some(state_dir.clone());
-
-        let err = match ShareHostSession::start(opts).await {
-            Ok(_) => panic!("mode {mode:?} must fail closed"),
-            Err(e) => e,
-        };
-        assert!(
-            err.to_lowercase().contains("not yet supported")
-                || err.to_lowercase().contains("unsupported")
-                || err.to_lowercase().contains("two-way"),
-            "expected clear fail-closed message for {mode:?}, got: {err}"
-        );
+        let err = ShareHostSession::start(opts)
+            .await
+            .err()
+            .expect("multi-use drop invite must fail closed");
+        assert!(err.contains("max-uses 1"), "unexpected err: {err}");
 
         let mut prep_opts = ShareHostOptions::new(ContentTarget::Dir(host_dir.clone()));
-        prep_opts.mode = mode;
+        prep_opts.mode = ShareMode::Drop;
+        prep_opts.max_uses = bad_uses;
         prep_opts.state_dir = Some(state_dir.clone());
         assert!(
-            ShareHostSession::prepare_for_service(prep_opts).await.is_err(),
-            "prepare_for_service must also fail closed for {mode:?}"
+            ShareHostSession::prepare_for_service(prep_opts)
+                .await
+                .is_err(),
+            "prepare_for_service must also fail closed for max_uses={bad_uses:?}"
         );
     }
 

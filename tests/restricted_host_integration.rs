@@ -500,6 +500,8 @@ async fn cli_disk_invite_hot_reload_without_wake() {
                 by_name: Some("cli"),
                 max_uses: None,
                 approval: ApprovalPolicy::Auto,
+                grant_role: riftpipe_core::security::identity::Role::Member,
+                drop_prefix: None,
             },
             now_ms(),
         )

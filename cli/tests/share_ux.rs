@@ -588,51 +588,99 @@ async fn e2e_folder_continuous_sync_and_shares_lifecycle() {
 // ── Test 3 ───────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_output_formats_and_mode_fail_closed() {
+async fn e2e_output_formats_and_directional_modes() {
     let env = HermeticEnv::new("formats-and-modes").await;
     let dir = env.subdir("content");
-    std::fs::write(dir.join("hello.txt"), "hi\n").unwrap();
+    let single_file = dir.join("hello.txt");
+    std::fs::write(&single_file, "hi\n").unwrap();
 
     let net = env.net_args();
     let dir_s = dir.to_string_lossy().into_owned();
+    let file_s = single_file.to_string_lossy().into_owned();
 
-    // --mode ro must fail closed with actionable Share 3/7 message.
+    // --mode ro starts cleanly as a read-only viewer share.
     let ro_state = env.subdir("state-ro").to_string_lossy().into_owned();
-    let ro_out = env
-        .run(
-            &[
-                "share",
-                &dir_s,
-                "--mode",
-                "ro",
-                "--state-dir",
-                &ro_state,
-                net[0],
-                net[1],
-                net[2],
-                net[3],
-            ],
-            None,
-        )
+    let mut ro_host = env.spawn_bg(
+        &[
+            "share",
+            &dir_s,
+            "--mode",
+            "ro",
+            "--state-dir",
+            &ro_state,
+            net[0],
+            net[1],
+            net[2],
+            net[3],
+        ],
+        None,
+    );
+    let ro_stdout = ro_host
+        .wait_stdout_until(BUDGET, "ro share output", |s| {
+            s.contains("Mode:     ro (viewer)") && s.contains("riftpipe join 'inv1.")
+        })
         .await;
-    assert!(!ro_out.status.success(), "--mode ro must fail closed");
-    let ro_err = String::from_utf8_lossy(&ro_out.stderr);
     assert!(
-        ro_err.contains("Share 3/7") && ro_err.contains("not yet supported"),
-        "expected Share 3/7 / not yet supported message for --mode ro, got: {ro_err}"
+        ro_stdout.contains("Mode:     ro (viewer)"),
+        "expected ro (viewer) mode line: {ro_stdout}"
+    );
+    let stop_ro = env
+        .run(&["shares", "stop", "--state-dir", &ro_state], None)
+        .await;
+    assert_ok(&stop_ro, "stop --mode ro host");
+    assert_eq!(
+        ro_host.wait_exit(Duration::from_secs(15)).await.code(),
+        Some(0)
     );
 
-    // --mode drop must fail closed with actionable Share 3/7 message.
+    // --mode drop starts cleanly on a directory as a blind drop-box share.
+    let drop_dir = env.subdir("drop-inbox");
+    let drop_dir_s = drop_dir.to_string_lossy().into_owned();
     let drop_state = env.subdir("state-drop").to_string_lossy().into_owned();
-    let drop_out = env
+    let mut drop_host = env.spawn_bg(
+        &[
+            "share",
+            &drop_dir_s,
+            "--mode",
+            "drop",
+            "--state-dir",
+            &drop_state,
+            net[0],
+            net[1],
+            net[2],
+            net[3],
+        ],
+        None,
+    );
+    let drop_stdout = drop_host
+        .wait_stdout_until(BUDGET, "drop share output", |s| {
+            s.contains("Mode:     drop (blind drop-box)") && s.contains("riftpipe join 'inv1.")
+        })
+        .await;
+    assert!(
+        drop_stdout.contains("Mode:     drop (blind drop-box)"),
+        "expected drop (blind drop-box) mode line: {drop_stdout}"
+    );
+    let stop_drop = env
+        .run(&["shares", "stop", "--state-dir", &drop_state], None)
+        .await;
+    assert_ok(&stop_drop, "stop --mode drop host");
+    assert_eq!(
+        drop_host.wait_exit(Duration::from_secs(15)).await.code(),
+        Some(0)
+    );
+
+    // --mode drop on a single file must fail closed.
+    let drop_file_state = env.subdir("state-drop-file").to_string_lossy().into_owned();
+    let drop_file_out = env
         .run(
             &[
                 "share",
-                &dir_s,
+                &file_s,
                 "--mode",
                 "drop",
                 "--state-dir",
-                &drop_state,
+                &drop_file_state,
                 net[0],
                 net[1],
                 net[2],
@@ -641,13 +689,15 @@ async fn e2e_output_formats_and_mode_fail_closed() {
             None,
         )
         .await;
-    assert!(!drop_out.status.success(), "--mode drop must fail closed");
-    let drop_err = String::from_utf8_lossy(&drop_out.stderr);
     assert!(
-        drop_err.contains("Share 3/7") && drop_err.contains("not yet supported"),
-        "expected Share 3/7 / not yet supported message for --mode drop, got: {drop_err}"
+        !drop_file_out.status.success(),
+        "--mode drop on a single file must fail closed"
     );
-
+    let drop_file_err = String::from_utf8_lossy(&drop_file_out.stderr);
+    assert!(
+        drop_file_err.contains("directory"),
+        "expected directory requirement message for --mode drop on a file, got: {drop_file_err}"
+    );
     // --format md emits clean markdown with heading, ```sh fence, and riftpipe join 'inv1...'.
     let md_state = env.subdir("state-md").to_string_lossy().into_owned();
     let mut md_host = env.spawn_bg(

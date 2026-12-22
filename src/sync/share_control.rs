@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use riftpipe_core::security::crypto::BoardSecret;
 use riftpipe_core::security::identity::{BoardBinding, Role};
 use riftpipe_core::security::invite::ApprovalPolicy;
+use riftpipe_core::sync::ShareMode;
 
 use crate::security::invite::{
     create_invite_with_opts, list_live_invites, load_auth_session, revoke_invite_on_disk,
@@ -303,7 +304,7 @@ pub fn add_share_invite(
     max_uses: Option<u32>,
     auto_approve: bool,
 ) -> Result<CreatedShareInvite, String> {
-    let (entry, _meta) = share_registry::resolve_share(id_or_name, state_dir, cwd)
+    let (entry, meta) = share_registry::resolve_share(id_or_name, state_dir, cwd)
         .map_err(|e| e.to_string())?;
     if entry.role != ShareRole::Host {
         return Err(format!(
@@ -311,6 +312,26 @@ pub fn add_share_invite(
             entry.id
         ));
     }
+    let mode_str = meta
+        .as_ref()
+        .map(|m| m.mode.as_str())
+        .ok_or_else(|| format!("share '{}' is missing share.json metadata", entry.id))?;
+    let grant_role = match ShareMode::parse(mode_str) {
+        Ok(ShareMode::Rw) => Role::Member,
+        Ok(ShareMode::Ro) => Role::Viewer,
+        Ok(ShareMode::Drop) => {
+            return Err(format!(
+                "share '{}' is a blind drop-box (--mode drop); drop invites require an isolated per-invite topic created on a live DropBoxHost and cannot be added via add_share_invite",
+                entry.id
+            ));
+        }
+        Err(_) => {
+            return Err(format!(
+                "share '{}' has unsupported mode '{}'",
+                entry.id, mode_str
+            ));
+        }
+    };
     let host = mesh::read_host(&entry.state_dir)
         .map_err(|e| format!("read host file: {e}"))?
         .ok_or_else(|| format!("no host identity in {}", entry.state_dir.display()))?;
@@ -334,6 +355,8 @@ pub fn add_share_invite(
             by_name: entry.name.as_deref(),
             max_uses,
             approval,
+            grant_role,
+            drop_prefix: None,
         },
         now_ms(),
     )?;
@@ -979,5 +1002,141 @@ mod tests {
         .expect("stop_share test timed out");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_share_invite_grants_role_matching_share_mode_and_rejects_drop() {
+        use crate::security::invite::read_honored_records;
+        use riftpipe_core::security::identity::{BoardBinding, Role};
+
+        fn setup_host_share(label: &str, mode: ShareMode) -> (PathBuf, PathBuf) {
+            let root = temp_dir(label);
+            let content_dir = root.join("content");
+            let state_dir = root.join("state");
+            std::fs::create_dir_all(&content_dir).unwrap();
+            std::fs::create_dir_all(&state_dir).unwrap();
+
+            let device_key = mesh::load_or_create_device(&state_dir).unwrap();
+            let board = BoardSecret::generate_bound(device_key.id());
+            let host = mesh::HostFile {
+                version: 2,
+                sk: [7u8; 32],
+                board,
+                auth_mark: 0,
+                delegated: None,
+            };
+            mesh::write_host(&state_dir, &host).unwrap();
+
+            let layout = StateLayout::external(ContentTarget::Dir(content_dir.clone()), &state_dir);
+            let mut peer = TreePeer::new();
+            peer.set_layout(layout.clone());
+            peer.set_board(BoardBinding::from_secret(&board));
+            peer.set_identity(device_key, true);
+            peer.restore_auth(layout.content_root());
+            peer.track_auth_mark();
+            let _ = peer.startup();
+            peer.save_auth(layout.content_root());
+
+            let meta = ShareMetadata {
+                version: 1,
+                id: format!("id-{label}"),
+                name: Some(label.to_string()),
+                role: ShareRole::Host,
+                target_path: content_dir,
+                target_kind: ShareTargetKind::Dir,
+                mode: mode.as_str().to_string(),
+                board_id: hex_bytes(&board.topic()),
+                created_at_ms: now_ms(),
+                sealed_ticket: None,
+                service_installed: false,
+                service_label: None,
+                server_url: None,
+                offline_pickup_id: None,
+                sealed_revoke_secret: None,
+            };
+            meta.save(&state_dir).unwrap();
+            (root, state_dir)
+        }
+
+        // 1. ShareMode::Rw -> grants Role::Member
+        let (root_rw, state_rw) = setup_host_share("add-inv-rw", ShareMode::Rw);
+        let created_rw = add_share_invite(
+            None,
+            Some(&state_rw),
+            None,
+            60_000,
+            Some(1),
+            false,
+        )
+        .expect("rw add_share_invite");
+        let host_rw = mesh::read_host(&state_rw).unwrap().unwrap();
+        let key_rw = mesh::load_or_create_device(&state_rw).unwrap();
+        let auth_rw = load_auth_session(&state_rw, &host_rw.board, &key_rw).unwrap();
+        let recs_rw = read_honored_records(
+            &state_rw,
+            &riftpipe_core::security::invite::board_id_of(&host_rw.board.topic()),
+            &auth_rw,
+        );
+        let rec_rw = recs_rw
+            .into_iter()
+            .find(|r| hex_bytes(&r.link.id()) == created_rw.invite_id)
+            .expect("rw invite record");
+        assert_eq!(
+            rec_rw.valid_grant().map_or(Role::Member, |g| g.role),
+            Role::Member
+        );
+        assert_eq!(
+            rec_rw.valid_grant().and_then(|g| g.drop_prefix.clone()),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root_rw);
+
+        // 2. ShareMode::Ro -> grants Role::Viewer (never Member)
+        let (root_ro, state_ro) = setup_host_share("add-inv-ro", ShareMode::Ro);
+        let created_ro = add_share_invite(
+            None,
+            Some(&state_ro),
+            None,
+            60_000,
+            Some(2),
+            true,
+        )
+        .expect("ro add_share_invite");
+        let host_ro = mesh::read_host(&state_ro).unwrap().unwrap();
+        let key_ro = mesh::load_or_create_device(&state_ro).unwrap();
+        let auth_ro = load_auth_session(&state_ro, &host_ro.board, &key_ro).unwrap();
+        let recs_ro = read_honored_records(
+            &state_ro,
+            &riftpipe_core::security::invite::board_id_of(&host_ro.board.topic()),
+            &auth_ro,
+        );
+        let rec_ro = recs_ro
+            .into_iter()
+            .find(|r| hex_bytes(&r.link.id()) == created_ro.invite_id)
+            .expect("ro invite record");
+        assert_eq!(rec_ro.valid_grant().unwrap().role, Role::Viewer);
+        assert_eq!(rec_ro.valid_grant().unwrap().drop_prefix, None);
+        let _ = std::fs::remove_dir_all(&root_ro);
+
+        // 3. ShareMode::Drop -> fails closed and creates no invite record
+        let (root_drop, state_drop) = setup_host_share("add-inv-drop", ShareMode::Drop);
+        let err = add_share_invite(
+            None,
+            Some(&state_drop),
+            None,
+            60_000,
+            Some(1),
+            false,
+        )
+        .expect_err("drop add_share_invite must fail closed");
+        assert!(
+            err.contains("DropBoxHost") && err.contains("--mode drop"),
+            "unexpected drop error: {err}"
+        );
+        assert!(
+            !state_drop.join("invites").exists(),
+            "failed drop add_share_invite must not create invites directory"
+        );
+        let _ = std::fs::remove_dir_all(&root_drop);
     }
 }

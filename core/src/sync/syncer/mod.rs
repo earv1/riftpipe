@@ -356,6 +356,12 @@ impl Syncer {
         self.generation += 1;
         true
     }
+    /// Remove a pending blob entry without materializing it (e.g. when a drop-only
+    /// write refuses to overwrite an existing file on disk).
+    pub fn remove_pending_blob(&mut self, path: &str) {
+        self.pending_blobs.remove(path);
+        self.new_pending_blobs.retain(|p| p != path);
+    }
 
     /// Whether `(path, version, file_hash)` is still the active pending blob download
     /// and has not been superseded by a newer manifest, LWW write, or tombstone.

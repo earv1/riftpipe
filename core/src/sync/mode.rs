@@ -288,6 +288,9 @@ pub enum SyncMode {
         inbound: PathAllowList,
         outbound: PathAllowList,
     },
+    /// Write-only / source peer (e.g. `Role::Drop`): publishes all outbound paths and applies
+    /// zero inbound data mutations from other peers.
+    Source,
 }
 
 impl SyncMode {
@@ -299,6 +302,11 @@ impl SyncMode {
     /// Strict read-only sink: accepts all inbound sync data and emits zero outbound data mutations.
     pub fn sink() -> Self {
         Self::Sink(OutboundAllowList::empty())
+    }
+
+    /// Write-only source peer: publishes all outbound paths and accepts zero inbound data mutations.
+    pub fn source() -> Self {
+        Self::Source
     }
 
     /// Sink peer that may also publish outbound changes under the given relative path patterns
@@ -353,6 +361,11 @@ impl SyncMode {
         matches!(self, Self::Scoped { .. })
     }
 
+    /// True when in [`Self::Source`] mode.
+    pub fn is_source(&self) -> bool {
+        matches!(self, Self::Source)
+    }
+
     /// True when in [`Self::Sink`] mode with an empty allow-list (zero outbound data paths).
     pub fn is_strict_sink(&self) -> bool {
         matches!(self, Self::Sink(allow) if allow.is_empty())
@@ -362,26 +375,28 @@ impl SyncMode {
     /// scoped peer with an empty outbound allow-list).
     pub fn has_outbound(&self) -> bool {
         match self {
-            Self::ReadWrite => true,
+            Self::ReadWrite | Self::Source => true,
             Self::Sink(allow) => !allow.is_empty(),
             Self::Scoped { outbound, .. } => !outbound.is_empty(),
         }
     }
 
-    /// The outbound allow-list when restricted (`Sink` or `Scoped`), or `None` in [`Self::ReadWrite`].
+    /// The outbound allow-list when restricted (`Sink` or `Scoped`), or `None` in [`Self::ReadWrite`] or [`Self::Source`].
     pub fn allow_list(&self) -> Option<&OutboundAllowList> {
         match self {
-            Self::ReadWrite => None,
+            Self::ReadWrite | Self::Source => None,
             Self::Sink(allow) => Some(allow),
             Self::Scoped { outbound, .. } => Some(outbound),
         }
     }
 
-    /// The inbound allow-list when in [`Self::Scoped`] mode, or `None` when all inbound paths
-    /// are accepted (`ReadWrite` or `Sink`).
+    /// The inbound allow-list when in [`Self::Scoped`] or [`Self::Source`] mode, or `None` when
+    /// all inbound paths are accepted (`ReadWrite` or `Sink`).
     pub fn inbound_allow_list(&self) -> Option<&PathAllowList> {
+        static EMPTY_INBOUND: PathAllowList = PathAllowList { rules: Vec::new() };
         match self {
             Self::ReadWrite | Self::Sink(_) => None,
+            Self::Source => Some(&EMPTY_INBOUND),
             Self::Scoped { inbound, .. } => Some(inbound),
         }
     }
@@ -395,6 +410,7 @@ impl SyncMode {
     pub fn allows_inbound_path(&self, path: &str) -> bool {
         match self {
             Self::ReadWrite | Self::Sink(_) => true,
+            Self::Source => false,
             Self::Scoped { inbound, .. } => inbound.allows(path),
         }
     }
@@ -402,7 +418,7 @@ impl SyncMode {
     /// Whether outbound data mutations/replies for `path` are permitted in this mode.
     pub fn allows_outbound_path(&self, path: &str) -> bool {
         match self {
-            Self::ReadWrite => true,
+            Self::ReadWrite | Self::Source => true,
             Self::Sink(allow) => allow.allows(path),
             Self::Scoped { outbound, .. } => outbound.allows(path),
         }
@@ -414,7 +430,7 @@ impl SyncMode {
     /// compare digests and answer allowed resyncs. Every data mutation, delete, tombstone, or
     /// strategy advertisement is accepted when [`Self::allows_inbound_path`] permits its path.
     pub fn filter_inbound(&self, msg: SyncMsg) -> Option<SyncMsg> {
-        if !self.is_scoped() {
+        if self.allows_all_inbound() {
             return Some(msg);
         }
         match &msg {
@@ -443,7 +459,7 @@ impl SyncMode {
     /// Every data mutation, delete, tombstone, or strategy advertisement is allowed in
     /// [`Self::ReadWrite`] and otherwise only when [`Self::allows_outbound_path`] permits it.
     pub fn filter_outbound(&self, msg: SyncMsg) -> Option<SyncMsg> {
-        if self.is_read_write() {
+        if self.is_read_write() || self.is_source() {
             return Some(msg);
         }
         match &msg {
@@ -803,5 +819,41 @@ mod tests {
         }
         let cmp_sink_after = peer_a.compare_hello_in_mode(&sink.hello(), &mode).unwrap();
         assert!(cmp_sink_after.consistent(), "node-a and sink must settle consistent with zero churn");
+    }
+
+    #[test]
+    fn source_mode_publishes_all_outbound_and_drops_all_inbound_mutations() {
+        let mode = SyncMode::source();
+        assert!(mode.is_source());
+        assert!(!mode.is_sink());
+        assert!(mode.has_outbound());
+        assert!(!mode.allows_all_inbound());
+        assert!(mode.allows_outbound_path("drop-1/file.bin"));
+        assert!(!mode.allows_inbound_path("drop-1/file.bin"));
+
+        // All outbound variants pass through unchanged.
+        for (name, msg) in all_sync_msg_variants("drop-1/file.bin") {
+            assert!(
+                mode.filter_outbound(msg).is_some(),
+                "source mode must publish outbound {name}"
+            );
+        }
+
+        // Only control messages (Hello, Resync, Version) pass inbound; all data mutations are dropped.
+        for (name, msg) in all_sync_msg_variants("host/secret.txt") {
+            let kept = mode.filter_inbound(msg).is_some();
+            let expected = matches!(name, "Hello" | "Resync" | "Version");
+            assert_eq!(kept, expected, "source filter_inbound mismatch for {name}");
+        }
+
+        // compare_hello_in_mode: remote peer's files must NEVER trigger `they_ahead`.
+        let mut dropper = Syncer::new("dropper");
+        let _ = dropper.local_lww("drop-1/receipt.bin", b"ok".to_vec(), 1);
+        let mut host = Syncer::new("host");
+        let _ = host.local_lww("host/private.txt", b"secret".to_vec(), 1);
+
+        let cmp = dropper.compare_hello_in_mode(&host.hello(), &mode).unwrap();
+        assert!(!cmp.they_ahead, "source mode must never request inbound files from remote Hello");
+        assert!(cmp.we_ahead, "source mode still sees its own outbound files ahead of remote");
     }
 }

@@ -697,6 +697,8 @@ pub async fn cmd_share(args: &[String]) -> i32 {
             "--resume".to_string(),
             "--state-dir".to_string(),
             state_dir.to_string_lossy().into_owned(),
+            "--mode".to_string(),
+            parsed.mode.as_str().to_string(),
         ];
         if let Some(ref name) = info.name {
             svc_args.push("--name".to_string());
@@ -786,7 +788,7 @@ pub async fn cmd_share(args: &[String]) -> i32 {
     let by_name = session.info().name.clone();
 
     let mut progress_rx = session.progress_rx();
-    let mut requests_rx = session.host().subscribe_requests();
+    let mut requests_rx = session.subscribe_requests();
     let mut seen_requests: HashSet<DeviceId> = HashSet::new();
     let mut last_progress_line = String::new();
     let mut progress_open = true;
@@ -867,12 +869,12 @@ pub async fn cmd_share(args: &[String]) -> i32 {
                         let mut parts = line.split_whitespace();
                         let verb = parts.next().map(|s| s.to_ascii_lowercase());
                         let arg = parts.next();
-                        let pending = session.host().pending_requests();
+                        let pending = session.pending_requests();
                         match verb.as_deref() {
                             Some("y" | "yes" | "approve") => {
                                 match match_pending_request(&pending, arg) {
                                     Ok((dev, hex)) => {
-                                        match session.host().approve(dev, by_name.as_deref()).await {
+                                        match session.approve(dev, by_name.as_deref()).await {
                                             Ok(true) => eprintln!("[{label}] approved {hex}"),
                                             Ok(false) => eprintln!("[{label}] request {hex} is no longer pending"),
                                             Err(e) => eprintln!("[{label}] approve failed: {e}"),
@@ -884,7 +886,7 @@ pub async fn cmd_share(args: &[String]) -> i32 {
                             Some("n" | "no" | "deny") => {
                                 match match_pending_request(&pending, arg) {
                                     Ok((dev, hex)) => {
-                                        match session.host().deny(dev, by_name.as_deref()).await {
+                                        match session.deny(dev, by_name.as_deref()).await {
                                             Ok(true) => eprintln!("[{label}] denied {hex}"),
                                             Ok(false) => eprintln!("[{label}] request {hex} is no longer pending"),
                                             Err(e) => eprintln!("[{label}] deny failed: {e}"),
@@ -1894,13 +1896,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_share_rejects_ro_drop_and_invalid_flags() {
-        let err_ro = parse_share_args(&sv(&["./dir", "--mode", "ro"])).unwrap_err();
-        assert!(err_ro.contains("ro"), "{err_ro}");
-        assert!(err_ro.contains("--mode rw"), "{err_ro}");
+    fn parse_share_accepts_ro_drop_and_rejects_invalid_flags() {
+        let act_ro = parse_share_args(&sv(&["./dir", "--mode", "ro"])).unwrap();
+        assert!(matches!(act_ro, ShareAction::Run(a) if a.mode == ShareMode::Ro));
 
-        let err_drop = parse_share_args(&sv(&["./dir", "--mode", "drop"])).unwrap_err();
-        assert!(err_drop.contains("drop"), "{err_drop}");
+        let act_drop = parse_share_args(&sv(&["./dir", "--mode", "drop"])).unwrap();
+        assert!(matches!(act_drop, ShareAction::Run(a) if a.mode == ShareMode::Drop));
+
+        let err_offline_drop =
+            parse_share_args(&sv(&["./dir", "--mode", "drop", "--offline"])).unwrap_err();
+        assert!(err_offline_drop.contains("--offline"), "{err_offline_drop}");
 
         assert!(parse_share_args(&sv(&["./dir", "--mode", "bogus"])).is_err());
         assert!(parse_share_args(&sv(&["./dir", "--format", "yaml"])).is_err());

@@ -94,7 +94,7 @@ impl OutOfSyncTracker {
         mode: &SyncMode,
         pacer_active: bool,
     ) -> DigestAction {
-        if mode.is_scoped() {
+        if !mode.allows_all_inbound() {
             return DigestAction::None;
         }
         if remote_digest == local_digest {
@@ -154,7 +154,7 @@ impl OutOfSyncTracker {
                 self.last_resend_ms = Some(now_ms);
                 ManualResyncAction::HelloAndRequest
             }
-            SyncMode::Scoped { .. } => ManualResyncAction::HelloOnly,
+            SyncMode::Scoped { .. } | SyncMode::Source => ManualResyncAction::HelloOnly,
         }
     }
 
