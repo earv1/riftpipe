@@ -14,7 +14,7 @@
 //! `now_ms: u64` timestamps and persist emitted [`CapturedEvent`] values into
 //! `events/<device>.jsonl` via [`crate::sync::events`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,10 @@ pub const MAX_HEADING_CHARS: usize = 256;
 pub const MAX_SECTIONS: usize = 64;
 /// Maximum Unicode scalar values kept per Markdown section heading.
 pub const MAX_SECTION_CHARS: usize = 128;
+/// Maximum top-level unordered list items kept in Markdown `list_items`.
+pub const MAX_LIST_ITEMS: usize = 64;
+/// Maximum Unicode scalar values kept per Markdown list item.
+pub const MAX_LIST_ITEM_CHARS: usize = 128;
 /// Maximum Unicode scalar values kept in any captured string field value.
 pub const MAX_VALUE_CHARS: usize = 256;
 /// Maximum number of structural field keys emitted in one event payload.
@@ -232,7 +236,7 @@ pub fn parse_context_json(json: &str) -> Option<BTreeMap<String, CaptureValue>> 
     }
 }
 
-/// Options controlling generic ATX Markdown outline and frontmatter extraction.
+/// Options controlling generic ATX Markdown outline, list, and frontmatter extraction.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkdownOptions {
     /// Extract the first ATX H1 (`# Heading`).
@@ -241,6 +245,9 @@ pub struct MarkdownOptions {
     /// Extract the ordered list of ATX H2 headings (`## Section`).
     #[serde(default)]
     pub sections: bool,
+    /// Extract top-level unordered list items (`- Item` / `* Item`).
+    #[serde(default)]
+    pub list_items: bool,
     /// Extract flat key-value YAML frontmatter (`--- ... ---`).
     #[serde(default)]
     pub frontmatter: bool,
@@ -260,8 +267,8 @@ pub enum CaptureFormat {
     /// Generic flat key-value TOML file (capped at [`MAX_KV_TOML_BYTES`]).
     /// Emits `record.create` / `record.update` / `record.delete`.
     KvToml,
-    /// Generic Markdown file: optional ATX `# H1`, `## H2` list, optional YAML
-    /// frontmatter, and blake3 body hash (never embeds raw prose).
+    /// Generic Markdown file: optional ATX `# H1`, `## H2` list, top-level unordered list items,
+    /// optional YAML frontmatter, and blake3 body hash (never embeds raw prose).
     /// Emits `file.create` / `file.update` / `file.delete`.
     Markdown(MarkdownOptions),
 }
@@ -352,6 +359,7 @@ pub struct RecordSnapshot {
 pub struct MarkdownSnapshot {
     pub heading: Option<String>,
     pub sections: Vec<String>,
+    pub list_items: Vec<String>,
     pub frontmatter: BTreeMap<String, CaptureValue>,
     pub body_hash: [u8; 32],
     pub bytes: usize,
@@ -437,13 +445,13 @@ pub fn extract_kv_toml_snapshot(bytes: &[u8]) -> RecordSnapshot {
     RecordSnapshot { fields }
 }
 
-/// Extract a [`MarkdownSnapshot`] (ATX `# H1`, `## H2`, optional YAML frontmatter,
-/// blake3 body hash, and byte length).
+/// Extract a [`MarkdownSnapshot`] (ATX `# H1`, `## H2`, top-level unordered list items,
+/// optional YAML frontmatter, blake3 body hash, and byte length).
 ///
-/// Headings inside fenced code blocks (` ``` ` / `~~~`) are ignored. Lines
-/// captured as structured metadata (frontmatter when `opts.frontmatter`, first
-/// `# H1` when `opts.heading`, and `## H2` lines when `opts.sections`) are
-/// excluded from `body_hash` so heading-only or section-only edits do not report
+/// Headings and list items inside fenced code blocks (` ``` ` / `~~~`) are ignored. Lines
+/// captured as structured metadata (frontmatter when `opts.frontmatter`, first `# H1` when
+/// `opts.heading`, `## H2` lines when `opts.sections`, and top-level `- ` / `* ` lines when
+/// `opts.list_items`) are excluded from `body_hash` so outline- or list-only edits do not report
 /// `bodyChanged: true`.
 pub fn extract_markdown_snapshot(bytes: &[u8], opts: &MarkdownOptions) -> MarkdownSnapshot {
     let text = String::from_utf8_lossy(bytes);
@@ -457,6 +465,7 @@ pub fn extract_markdown_snapshot(bytes: &[u8], opts: &MarkdownOptions) -> Markdo
 
     let mut heading: Option<String> = None;
     let mut sections: Vec<String> = Vec::new();
+    let mut list_items: Vec<String> = Vec::new();
     let mut body_hasher = blake3::Hasher::new();
     let mut fence: Option<(u8, usize)> = None;
 
@@ -506,6 +515,19 @@ pub fn extract_markdown_snapshot(bytes: &[u8], opts: &MarkdownOptions) -> Markdo
             }
         }
 
+        if opts.list_items {
+            if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                let item = rest.trim();
+                if !item.is_empty() {
+                    if list_items.len() < MAX_LIST_ITEMS {
+                        list_items.push(truncate_chars(item, MAX_LIST_ITEM_CHARS));
+                    }
+                    after_stripped_heading = true;
+                    continue;
+                }
+            }
+        }
+
         if line.trim().is_empty() {
             if !after_stripped_heading && has_body {
                 pending_blanks += 1;
@@ -528,6 +550,7 @@ pub fn extract_markdown_snapshot(bytes: &[u8], opts: &MarkdownOptions) -> Markdo
     MarkdownSnapshot {
         heading,
         sections,
+        list_items,
         frontmatter,
         body_hash: *body_hasher.finalize().as_bytes(),
         bytes: bytes.len(),
@@ -653,6 +676,18 @@ pub fn diff_snapshots(
                     ),
                 );
             }
+            if opts.list_items && !a.list_items.is_empty() {
+                payload.insert(
+                    "listItems".to_string(),
+                    CaptureValue::List(
+                        a.list_items
+                            .iter()
+                            .cloned()
+                            .map(CaptureValue::Str)
+                            .collect(),
+                    ),
+                );
+            }
             if opts.frontmatter {
                 let fm = filter_and_cap_fields(&a.frontmatter, &rule.ignore_fields);
                 if !fm.is_empty() {
@@ -698,6 +733,30 @@ pub fn diff_snapshots(
                 );
                 payload.insert("sections".to_string(), CaptureValue::Map(diff));
             }
+            if opts.list_items && b.list_items != a.list_items {
+                let mut diff = BTreeMap::new();
+                diff.insert(
+                    "from".to_string(),
+                    CaptureValue::List(
+                        b.list_items
+                            .iter()
+                            .cloned()
+                            .map(CaptureValue::Str)
+                            .collect(),
+                    ),
+                );
+                diff.insert(
+                    "to".to_string(),
+                    CaptureValue::List(
+                        a.list_items
+                            .iter()
+                            .cloned()
+                            .map(CaptureValue::Str)
+                            .collect(),
+                    ),
+                );
+                payload.insert("listItems".to_string(), CaptureValue::Map(diff));
+            }
             if opts.frontmatter {
                 if let Some(fm_diff) =
                     diff_field_maps(&b.frontmatter, &a.frontmatter, &rule.ignore_fields)
@@ -726,6 +785,18 @@ pub fn diff_snapshots(
                     "sections".to_string(),
                     CaptureValue::List(
                         b.sections
+                            .iter()
+                            .cloned()
+                            .map(CaptureValue::Str)
+                            .collect(),
+                    ),
+                );
+            }
+            if opts.list_items && !b.list_items.is_empty() {
+                payload.insert(
+                    "listItems".to_string(),
+                    CaptureValue::List(
+                        b.list_items
                             .iter()
                             .cloned()
                             .map(CaptureValue::Str)
@@ -821,6 +892,19 @@ impl CaptureCoalescer {
     /// Number of currently unsettled pending paths across all scopes.
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Sorted, deduplicated scope identifiers that currently have pending
+    /// unsettled entries or an open batch.
+    pub fn pending_scopes(&self) -> Vec<String> {
+        let mut scopes = BTreeSet::new();
+        for key in self.pending.keys() {
+            scopes.insert(key.scope.clone());
+        }
+        for scope in self.batches.keys() {
+            scopes.insert(scope.clone());
+        }
+        scopes.into_iter().collect()
     }
 
     /// Earliest `due_ms` among pending entries for `scope`, if any.
@@ -1429,6 +1513,7 @@ mod tests {
                     format: CaptureFormat::Markdown(MarkdownOptions {
                         heading: true,
                         sections: false,
+                        list_items: false,
                         frontmatter: false,
                     }),
                     ignore_fields: vec![],
@@ -1454,6 +1539,7 @@ mod tests {
                     format: CaptureFormat::Markdown(MarkdownOptions {
                         heading: true,
                         sections: true,
+                        list_items: false,
                         frontmatter: false,
                     }),
                     ignore_fields: vec![],
@@ -1665,6 +1751,7 @@ extra = "ignored"
         let opts = MarkdownOptions {
             heading: true,
             sections: true,
+            list_items: false,
             frontmatter: true,
         };
         let rule = CaptureRule {
@@ -1828,6 +1915,7 @@ extra = "ignored"
             &MarkdownOptions {
                 heading: true,
                 sections: false,
+                list_items: false,
                 frontmatter: false,
             },
         );
@@ -1843,6 +1931,7 @@ extra = "ignored"
             &MarkdownOptions {
                 heading: false,
                 sections: true,
+                list_items: false,
                 frontmatter: false,
             },
         );
@@ -2183,6 +2272,7 @@ extra = "ignored"
             format: CaptureFormat::Markdown(MarkdownOptions {
                 heading: true,
                 sections: true,
+                list_items: false,
                 frontmatter: false,
             }),
             ignore_fields: vec!["rank".into()],
@@ -2291,5 +2381,180 @@ extra = "ignored"
         let b_events = c.end_batch("scope-b", &tok_b);
         assert_eq!(b_events.len(), 1);
         assert_eq!(b_events[0].path, "items/2/row.toml");
+    }
+
+    #[test]
+    fn markdown_list_items_disabled_by_default_and_serde_omitted() {
+        let default_opts = MarkdownOptions::default();
+        assert!(!default_opts.list_items);
+
+        // Deserializing MarkdownOptions without `list_items` defaults it to false.
+        let entries: [(&str, bool); 1] = [("heading", true)];
+        let de: serde::de::value::MapDeserializer<_, serde::de::value::Error> =
+            serde::de::value::MapDeserializer::new(entries.into_iter());
+        let decoded = MarkdownOptions::deserialize(de).unwrap();
+        assert!(decoded.heading);
+        assert!(!decoded.sections);
+        assert!(!decoded.list_items);
+        assert!(!decoded.frontmatter);
+
+        // With list_items = false, bullets stay in body_hash and list_items is empty.
+        let rule = CaptureRule {
+            pattern: "board.md".to_string(),
+            format: CaptureFormat::Markdown(decoded),
+            ignore_fields: vec![],
+            settle_ms: 0,
+            max_wait_ms: 0,
+        };
+        let s1 = extract_snapshot(b"# Board\n- Todo\n- Done\n", &rule.format).unwrap();
+        let s2 = extract_snapshot(b"# Board\n- Todo\n- Doing\n- Done\n", &rule.format).unwrap();
+        let Snapshot::Markdown(m1) = &s1 else {
+            panic!("expected markdown snapshot");
+        };
+        assert!(m1.list_items.is_empty());
+        let created =
+            diff_snapshots(None, Some(&s1), &rule, "", "board.md", None, &BTreeMap::new())
+                .unwrap();
+        assert!(!created.payload.contains_key("listItems"));
+        let updated = diff_snapshots(
+            Some(&s1),
+            Some(&s2),
+            &rule,
+            "",
+            "board.md",
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!updated.payload.contains_key("listItems"));
+        assert_eq!(
+            updated.payload.get("bodyChanged"),
+            Some(&CaptureValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn markdown_list_items_create_update_delete_fences_and_nesting() {
+        let opts = MarkdownOptions {
+            heading: true,
+            sections: false,
+            list_items: true,
+            frontmatter: false,
+        };
+        let rule = CaptureRule {
+            pattern: "board.md".to_string(),
+            format: CaptureFormat::Markdown(opts),
+            ignore_fields: vec![],
+            settle_ms: 0,
+            max_wait_ms: 0,
+        };
+
+        let doc1 = b"# Board\n\n- Todo\n* Doing\n  - nested sub-bullet\n\t* tabbed sub-bullet\n-   \n\n```md\n- fenced bullet\n* fenced star\n```\n\n- Done\n";
+        let s1 = extract_snapshot(doc1, &rule.format).unwrap();
+        let created =
+            diff_snapshots(None, Some(&s1), &rule, "", "board.md", None, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(created.kind, KIND_FILE_CREATE);
+        assert_eq!(
+            created.payload.get("heading"),
+            Some(&CaptureValue::Str("Board".into()))
+        );
+        assert_eq!(
+            created.payload.get("listItems"),
+            Some(&CaptureValue::List(vec![
+                "Todo".into(),
+                "Doing".into(),
+                "Done".into(),
+            ]))
+        );
+
+        // List-only edit (reorder/add) emits listItems diff without bodyChanged.
+        let doc2 = b"# Board\n\n- Todo\n* In Progress\n  - nested sub-bullet\n\t* tabbed sub-bullet\n-   \n\n```md\n- fenced bullet\n* fenced star\n```\n\n- Done\n- Archived\n";
+        let s2 = extract_snapshot(doc2, &rule.format).unwrap();
+        let upd_list = diff_snapshots(
+            Some(&s1),
+            Some(&s2),
+            &rule,
+            "",
+            "board.md",
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(upd_list.kind, KIND_FILE_UPDATE);
+        assert!(!upd_list.payload.contains_key("bodyChanged"));
+        let expected_diff = CaptureValue::Map(BTreeMap::from([
+            (
+                "from".to_string(),
+                CaptureValue::List(vec!["Todo".into(), "Doing".into(), "Done".into()]),
+            ),
+            (
+                "to".to_string(),
+                CaptureValue::List(vec![
+                    "Todo".into(),
+                    "In Progress".into(),
+                    "Done".into(),
+                    "Archived".into(),
+                ]),
+            ),
+        ]));
+        assert_eq!(upd_list.payload.get("listItems"), Some(&expected_diff));
+
+        // Editing an indented sub-bullet changes bodyChanged without touching listItems.
+        let doc3 = b"# Board\n\n- Todo\n* In Progress\n  - edited nested sub-bullet\n\t* tabbed sub-bullet\n-   \n\n```md\n- fenced bullet\n* fenced star\n```\n\n- Done\n- Archived\n";
+        let s3 = extract_snapshot(doc3, &rule.format).unwrap();
+        let upd_sub = diff_snapshots(
+            Some(&s2),
+            Some(&s3),
+            &rule,
+            "",
+            "board.md",
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(upd_sub.kind, KIND_FILE_UPDATE);
+        assert_eq!(
+            upd_sub.payload.get("bodyChanged"),
+            Some(&CaptureValue::Bool(true))
+        );
+        assert!(!upd_sub.payload.contains_key("listItems"));
+
+        // Delete carries last-known listItems.
+        let deleted =
+            diff_snapshots(Some(&s3), None, &rule, "", "board.md", None, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(deleted.kind, KIND_FILE_DELETE);
+        assert_eq!(
+            deleted.payload.get("listItems"),
+            Some(&CaptureValue::List(vec![
+                "Todo".into(),
+                "In Progress".into(),
+                "Done".into(),
+                "Archived".into(),
+            ]))
+        );
+    }
+
+    #[test]
+    fn markdown_list_items_caps_enforced() {
+        let mut many_items = String::new();
+        for i in 0..(MAX_LIST_ITEMS + 20) {
+            let _ = writeln!(many_items, "- i{i}_{}", "é".repeat(MAX_LIST_ITEM_CHARS + 10));
+        }
+        let snap = extract_markdown_snapshot(
+            many_items.as_bytes(),
+            &MarkdownOptions {
+                heading: false,
+                sections: false,
+                list_items: true,
+                frontmatter: false,
+            },
+        );
+        assert_eq!(snap.list_items.len(), MAX_LIST_ITEMS);
+        assert!(snap
+            .list_items
+            .iter()
+            .all(|s| s.chars().count() == MAX_LIST_ITEM_CHARS));
     }
 }

@@ -441,6 +441,7 @@ mod tests {
                     format: CaptureFormat::Markdown(MarkdownOptions {
                         heading: true,
                         sections: false,
+                        list_items: false,
                         frontmatter: false,
                     }),
                     ignore_fields: vec![],
