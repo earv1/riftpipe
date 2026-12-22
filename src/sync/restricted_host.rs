@@ -307,6 +307,19 @@ impl RestrictedHost {
             .map_err(|_| anyerr("restricted host mesh loop dropped attach_server reply"))?
             .map_err(anyerr)
     }
+    /// Remove the active board server from the live `TreePeer`'s `TrustLog`
+    /// (revoking its `device_id`, clearing `TrustEntry::Server`, and rotating the epoch),
+    /// persist `auth.state`, and broadcast the updates.
+    pub async fn remove_server(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.host_cmd_tx
+            .send(HostCommand::RemoveServer { reply: reply_tx })
+            .map_err(|_| anyerr("restricted host mesh loop is not running"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyerr("restricted host mesh loop dropped remove_server reply"))?
+            .map_err(anyerr)
+    }
 
     pub fn endpoint_addr(&self) -> &EndpointAddr {
         &self.endpoint_addr

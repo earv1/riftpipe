@@ -7,7 +7,12 @@
 //! - `LocalPkarrRelay` on `127.0.0.1:0`
 //! - isolated temp `RIFTPIPE_CONFIG_DIR` and `RIFTPIPE_SECRETS_DIR`
 
-#![cfg(all(feature = "server", feature = "mesh", feature = "tree"))]
+#![cfg(all(
+    feature = "server",
+    feature = "mesh",
+    feature = "tree",
+    feature = "http-server"
+))]
 
 use std::ffi::OsString;
 use std::net::Ipv4Addr;

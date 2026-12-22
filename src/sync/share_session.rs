@@ -469,6 +469,7 @@ impl ShareHostSession {
             )
             .await
             {
+                let _ = host.remove_server().await;
                 host.shutdown().await;
                 node.shutdown().await;
                 return Err(format!("POST /admin/boards failed: {e}"));
@@ -494,6 +495,7 @@ impl ShareHostSession {
             {
                 Ok(WakeOutcome::Settled { .. }) => {}
                 Ok(other) => {
+                    let _ = host.remove_server().await;
                     host.shutdown().await;
                     node.shutdown().await;
                     return Err(format!(
@@ -501,6 +503,7 @@ impl ShareHostSession {
                     ));
                 }
                 Err(e) => {
+                    let _ = host.remove_server().await;
                     host.shutdown().await;
                     node.shutdown().await;
                     return Err(format!("initial server seed wake failed: {e}"));

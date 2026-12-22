@@ -34,6 +34,7 @@ use crate::sync::wake_client::{build_safe_http_client, fetch_server_info, WakeEr
 
 const PICKUP_REQ_TIMEOUT: Duration = Duration::from_secs(60);
 const PICKUP_COMPLETE_TIMEOUT: Duration = Duration::from_secs(10);
+const PICKUP_AEAD_TAG_LEN: usize = 16;
 
 /// Errors returned by offline pickup client operations.
 #[derive(Debug)]
@@ -480,27 +481,11 @@ pub async fn claim_offline_pickup(
         .and_then(|v| v.to_str().ok())
         .map(|s| Zeroizing::new(s.trim().to_string()));
 
-    if let Some(len) = resp.content_length() {
-        if len > MAX_PICKUP_ENVELOPE_BYTES as u64 {
-            return Err(PickupClientError::Crypto(PickupError::EnvelopeTooLarge(
-                len.min(usize::MAX as u64) as usize,
-            )));
-        }
-    }
-
-    let ciphertext = resp
-        .bytes()
-        .await
-        .map_err(|e| PickupClientError::Network(format!("read pickup envelope: {e}")))?;
+    let ciphertext = read_bounded_body(resp, MAX_PICKUP_ENVELOPE_BYTES).await?;
 
     let env = open_pickup_envelope(&ciphertext, invite, &keys, now_ms)?;
 
     // Validate target compatibility before touching the destination filesystem.
-    enum MaterializeTarget {
-        Dir(PathBuf),
-        SingleFile(PathBuf),
-    }
-
     let mat_target = match &env.target_kind {
         PickupTargetKind::Dir => match dest_target {
             ContentTarget::Dir(d) => MaterializeTarget::Dir(d.clone()),
@@ -522,6 +507,10 @@ pub async fn claim_offline_pickup(
             }
         }
     };
+
+    // Reject any existing symlink at the destination root, intermediate directory
+    // components, or final target path BEFORE downloading blobs or writing any files.
+    validate_materialize_paths(&mat_target, dest_target, &env.files, &env.blobs)?;
 
     // Download & verify ALL blobs into staging BEFORE writing any final files.
     let mut staged_blobs: Vec<(PathBuf, BlobStaging)> = Vec::with_capacity(env.blobs.len());
@@ -580,15 +569,14 @@ pub async fn claim_offline_pickup(
                     discard_all_staged(staged_blobs);
                     return Err(map_http_status(status, "download blob chunk"));
                 }
-                let chunk_ct = match chunk_resp.bytes().await {
+                let max_chunk_ct = (entry.manifest.chunk_size as usize)
+                    .saturating_add(PICKUP_NONCE_LEN + PICKUP_AEAD_TAG_LEN);
+                let chunk_ct = match read_bounded_body(chunk_resp, max_chunk_ct).await {
                     Ok(b) => b,
                     Err(e) => {
                         staging.discard();
                         discard_all_staged(staged_blobs);
-                        return Err(PickupClientError::Network(format!(
-                            "read blob chunk {}[{chunk_index}]: {e}",
-                            entry.path
-                        )));
+                        return Err(e);
                     }
                 };
                 let plain = match open_pickup_blob_chunk(
@@ -622,6 +610,12 @@ pub async fn claim_offline_pickup(
             }
             staged_blobs.push((dest_path, staging));
         }
+    }
+
+    // Re-verify no symlink components immediately before materializing.
+    if let Err(e) = validate_materialize_paths(&mat_target, dest_target, &env.files, &env.blobs) {
+        discard_all_staged(staged_blobs);
+        return Err(e);
     }
 
     // All blobs verified! Now materialize regular files and commit staged blobs atomically.
@@ -768,5 +762,209 @@ pub async fn revoke_offline_pickup(
         Ok(())
     } else {
         Err(map_http_status(resp.status(), "revoke pickup"))
+    }
+}
+
+/// Stream an HTTP response body into memory while enforcing a hard upper bound of
+/// `max_bytes`. Fails closed immediately if `Content-Length` or accumulated chunks
+/// exceed `max_bytes` (including for `Transfer-Encoding: chunked` responses).
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PickupClientError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(PickupClientError::Network(format!(
+                "response body size {len} exceeds maximum allowed {max_bytes} bytes"
+            )));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(256 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| PickupClientError::Network(format!("read response body: {e}")))?
+    {
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(PickupClientError::Network(format!(
+                "response body exceeded maximum allowed {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Fail closed if `root` itself, any existing intermediate prefix component of `rel`
+/// under `root`, or the final target path `root.join(rel)` is a symlink.
+fn ensure_no_symlink_components(root: &Path, rel: &str) -> Result<(), PickupClientError> {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(PickupClientError::Io(format!(
+                "refusing to materialize into symlinked directory: {}",
+                root.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(PickupClientError::Io(format!(
+                "inspect destination root {}: {e}",
+                root.display()
+            )));
+        }
+    }
+
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(PickupClientError::Io(format!(
+                            "refusing to materialize through symlink path: {}",
+                            cur.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        return Err(PickupClientError::Io(format!(
+                            "inspect destination path {}: {e}",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+            _ => {
+                return Err(PickupClientError::Io(format!(
+                    "unsafe path component in pickup entry: {rel}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+enum MaterializeTarget {
+    Dir(PathBuf),
+    SingleFile(PathBuf),
+}
+
+fn validate_materialize_paths(
+    mat_target: &MaterializeTarget,
+    dest_target: &ContentTarget,
+    files: &[(String, Vec<u8>)],
+    blobs: &[PickupBlobEntry],
+) -> Result<(), PickupClientError> {
+    match mat_target {
+        MaterializeTarget::Dir(d) => {
+            if let Ok(meta) = std::fs::symlink_metadata(d) {
+                if meta.file_type().is_symlink() {
+                    return Err(PickupClientError::Io(format!(
+                        "refusing to materialize into symlinked directory: {}",
+                        d.display()
+                    )));
+                }
+            }
+            for (rel, _) in files {
+                ensure_no_symlink_components(d, rel)?;
+            }
+            for entry in blobs {
+                ensure_no_symlink_components(d, &entry.path)?;
+            }
+        }
+        MaterializeTarget::SingleFile(f) => {
+            if let ContentTarget::Dir(d) = dest_target {
+                if let Some(name) = f.file_name().and_then(|s| s.to_str()) {
+                    ensure_no_symlink_components(d, name)?;
+                }
+            } else if let Ok(meta) = std::fs::symlink_metadata(f) {
+                if meta.file_type().is_symlink() {
+                    return Err(PickupClientError::Io(format!(
+                        "refusing to overwrite symlinked file target: {}",
+                        f.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_subdir_under_dest_is_rejected_with_no_writes_outside() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "riftpipe-pickup-symlink-test-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let outside = base.join("outside");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let link = dest.join("sub");
+        symlink(&outside, &link).unwrap();
+
+        // Direct helper check rejects nested path through symlinked subdir.
+        let err = ensure_no_symlink_components(&dest, "sub/pwn.txt").unwrap_err();
+        assert!(
+            matches!(err, PickupClientError::Io(ref msg) if msg.contains("symlink")),
+            "expected symlink Io error, got: {err:?}"
+        );
+
+        // validate_materialize_paths also rejects it before any file writes happen.
+        let files = vec![
+            ("ok.txt".to_string(), b"safe".to_vec()),
+            ("sub/pwn.txt".to_string(), b"evil".to_vec()),
+        ];
+        let err = validate_materialize_paths(
+            &MaterializeTarget::Dir(dest.clone()),
+            &ContentTarget::Dir(dest.clone()),
+            &files,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PickupClientError::Io(ref msg) if msg.contains("symlink")),
+            "expected symlink Io error, got: {err:?}"
+        );
+
+        // Verify zero files were written outside or inside dest.
+        assert!(!outside.join("pwn.txt").exists());
+        assert!(!dest.join("ok.txt").exists());
+
+        // Also reject a direct symlink at the target file path itself.
+        let target_link = dest.join("direct.txt");
+        symlink(outside.join("escaped.txt"), &target_link).unwrap();
+        let err = ensure_no_symlink_components(&dest, "direct.txt").unwrap_err();
+        assert!(
+            matches!(err, PickupClientError::Io(ref msg) if msg.contains("symlink")),
+            "expected symlink Io error for target file, got: {err:?}"
+        );
+        assert!(!outside.join("escaped.txt").exists());
     }
 }

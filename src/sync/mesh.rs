@@ -1020,6 +1020,12 @@ pub enum HostCommand {
             std::result::Result<Vec<riftpipe_core::security::identity::TrustEntry>, String>,
         >,
     },
+    /// Remove the active board server from the board's `TrustLog` (revoking its
+    /// `device_id`, appending `TrustEntry::Server { server: None }`, rotating the
+    /// epoch), persist `auth.state`, and broadcast the resulting messages.
+    RemoveServer {
+        reply: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    },
 }
 
 /// Options for driving a mesh sync session via [`run_with`] or [`join_and_run_with_opts`].
@@ -2810,6 +2816,32 @@ async fn run_inner(
                             None => {
                                 let _ = reply.send(Err(
                                     "failed to attach server to TrustLog (not an Admin or invalid server spec)".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    HostCommand::RemoveServer { reply } => {
+                        if peer.auth_recovery_blocked() {
+                            sync.set_blocked(peer.write_block());
+                            sync.save();
+                            let _ = reply.send(Err("auth recovery is blocked".to_string()));
+                            continue;
+                        }
+                        match peer.remove_server(dir) {
+                            Some(msgs) => {
+                                for m in msgs {
+                                    out.swarm(&m);
+                                }
+                                peer.save_auth(dir);
+                                board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
+                                sync_state(peer, state_dir, &mut last_state);
+                                sync.set_blocked(peer.write_block());
+                                sync.save();
+                                let _ = reply.send(Ok(()));
+                            }
+                            None => {
+                                let _ = reply.send(Err(
+                                    "failed to remove server from TrustLog (not an Admin or no server attached)".to_string(),
                                 ));
                             }
                         }
