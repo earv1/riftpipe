@@ -793,4 +793,17 @@ impl Syncer {
         Applied { change, replies: vec![], save: None }
     }
 
+    /// Whether `path` already exists in any replicated store (text, LWW, blob manifest,
+    /// image, WAL, record) or has an active tombstone.
+    pub fn path_exists_or_tombstoned(&self, path: &str) -> bool {
+        self.docs.contains_key(path)
+            || self.lww.contains_key(path)
+            || self.blob_manifests.contains_key(path)
+            || self.pending_blobs.contains_key(path)
+            || self.images.contains_key(path)
+            || self.wals.contains_key(path)
+            || self.records.contains_key(path)
+            || self.tombs.contains_key(path)
+    }
+
 }
