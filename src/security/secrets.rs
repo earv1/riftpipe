@@ -32,6 +32,9 @@ const SECURITY_NOT_FOUND: i32 = 44;
 
 /// A board dir's device signing seed (`sync::mesh::load_or_create_device`).
 const DEVICE_FILE: &str = ".device";
+pub(crate) const HOST_FILE: &str = ".riftpipe-host";
+pub(crate) const HOST_FILE_V2: &str = ".riftpipe-host.v2";
+pub(crate) const ENDPOINT_KEY_FILE: &str = ".riftpipe-endpoint";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backend {
@@ -412,12 +415,31 @@ pub fn is_sealed_dir(dir: &Path) -> bool {
     dir.join(MARKER_FILE).exists()
 }
 
+/// Write `contents` to `path` so it is NEVER readable by others, not even
+/// briefly: a fresh tmp file created with mode 0600 (unix), then renamed over
+/// `path` (which replaces any looser-permissioned file there). The parent dir is
+/// fsynced after the rename (unix), so the new file survives a power loss.
+pub(crate) fn write_owner_only(path: &Path, contents: &[u8]) -> io::Result<()> {
+    // Unique temp (never a shared name, never pre-unlinked); removed on any failure.
+    let tmp = unique_tmp_path(path);
+    create_owner_only(&tmp, contents)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
 /// Write `bytes` to `path` owner-only (0600, via a .tmp + rename), sealed when `seal` is true.
 pub fn write_secret_file(path: &Path, bytes: &[u8], seal: bool) -> io::Result<()> {
     if seal {
-        crate::sync::mesh::write_owner_only(path, self::seal(bytes)?.as_bytes())
+        write_owner_only(path, self::seal(bytes)?.as_bytes())
     } else {
-        crate::sync::mesh::write_owner_only(path, bytes)
+        write_owner_only(path, bytes)
     }
 }
 
@@ -452,10 +474,10 @@ fn ticket_sidecar(dir: &Path) -> Option<PathBuf> {
 /// unseal, compare, rename over the file; then create MARKER_FILE. Idempotent.
 pub fn seal_dir(dir: &Path) -> io::Result<()> {
     let files = [
-        Some(dir.join(crate::sync::mesh::HOST_FILE)),
-        Some(dir.join(crate::sync::mesh::HOST_FILE_V2)),
+        Some(dir.join(HOST_FILE)),
+        Some(dir.join(HOST_FILE_V2)),
         Some(dir.join(DEVICE_FILE)),
-        Some(dir.join(crate::sync::mesh::ENDPOINT_KEY_FILE)),
+        Some(dir.join(ENDPOINT_KEY_FILE)),
         ticket_sidecar(dir),
     ];
     for path in files.into_iter().flatten() {
@@ -650,12 +672,12 @@ mod tests {
         let env = Env::new("sealdir");
         let dir = env.root.join("alpha");
         std::fs::create_dir_all(&dir).unwrap();
-        let host = dir.join(crate::sync::mesh::HOST_FILE);
+        let host = dir.join(HOST_FILE);
         let host_text = format!("{}\n{}\n7\n", "ab".repeat(32), "cd".repeat(32));
         std::fs::write(&host, &host_text).unwrap();
         let ticket = env.root.join("alpha.ticket");
         std::fs::write(&ticket, "0123abcd").unwrap();
-        let endpoint = dir.join(crate::sync::mesh::ENDPOINT_KEY_FILE);
+        let endpoint = dir.join(ENDPOINT_KEY_FILE);
         std::fs::write(&endpoint, "ef".repeat(32)).unwrap();
         assert!(!is_sealed_dir(&dir));
 
@@ -688,7 +710,7 @@ mod tests {
         let env = Env::new("sealdirv2");
         let dir = env.root.join("beta");
         std::fs::create_dir_all(&dir).unwrap();
-        let host_v2 = dir.join(crate::sync::mesh::HOST_FILE_V2);
+        let host_v2 = dir.join(HOST_FILE_V2);
         let raw = vec![1u8, 2, 3, 4, 5, 6];
         std::fs::write(&host_v2, &raw).unwrap();
         seal_dir(&dir).unwrap();

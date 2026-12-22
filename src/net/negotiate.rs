@@ -299,11 +299,19 @@ mod tests {
         assert_eq!(negotiate(&a, &b).transport, Transport::WebrtcDirect);
     }
 
+    #[cfg(feature = "webrtc")]
     #[test]
     fn native_pair_negotiates_webrtc() {
         // Two native CLIs both carry webrtc-rs → upgrade to a WebRTC data channel.
         let (a, b) = (Caps::native(), Caps::native());
         assert_eq!(negotiate(&a, &b).transport, Transport::WebrtcDirect);
+    }
+
+    #[cfg(not(feature = "webrtc"))]
+    #[test]
+    fn native_pair_without_webrtc_negotiates_iroh_direct() {
+        let (a, b) = (Caps::native(), Caps::native());
+        assert_eq!(negotiate(&a, &b).transport, Transport::IrohDirect);
     }
 
     #[test]

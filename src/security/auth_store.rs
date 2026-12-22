@@ -13,8 +13,7 @@ pub use riftpipe_core::security::auth_store::{
 use riftpipe_core::security::epoch::EpochAnnounce;
 use riftpipe_core::security::identity::{DeviceKey, TrustEntry};
 
-use crate::sync::recovery::write_private;
-use crate::sync::tree::SYNC_DIR;
+use crate::sync::SYNC_DIR;
 
 /// `<state_dir>/.riftpipe-sync/<lowercase hex board>/auth.state`.
 pub fn auth_path(dir: &Path, board: &[u8; 32]) -> PathBuf {
@@ -61,7 +60,16 @@ pub fn save(
         Loaded::Absent | Loaded::Corrupt(_) => AuthState::default(),
     };
     let merged = merge_auth_state(stored, trust, epochs);
-    write_private(path, &encode(board, key, &merged))?;
+    let encoded = encode(board, key, &merged);
+    #[cfg(feature = "tree")]
+    crate::sync::recovery::write_private(path, &encoded)?;
+    #[cfg(not(feature = "tree"))]
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::security::secrets::write_owner_only(path, &encoded)?;
+    }
     Ok((merged.trust.len() + merged.epochs.len()) as u64)
 }
 

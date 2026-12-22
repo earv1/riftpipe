@@ -54,8 +54,13 @@ pub use auth::{AuthRestore, PendingRequest, StartupAccess, StartupGrant, REQUEST
 pub use bundle::{BundleSnapshot, WAKE_DEPOSIT_CAP_PER_CALLER, WAKE_DEPOSIT_CAP_PER_SESSION};
 pub use filter::load_path_filter;
 pub use fs_watch::{prepare_dir, watch, watch_filtered, watch_target, watch_target_filtered};
+#[cfg(any(feature = "http-server", feature = "manifest", feature = "mesh", test))]
 pub(crate) use fs_watch::is_change;
-pub(crate) use fs_watch::{scan_files, DELETE_CHECK, SYNC_DIR};
+#[cfg(feature = "mesh")]
+pub(crate) use fs_watch::DELETE_CHECK;
+#[cfg(any(feature = "mesh", test))]
+pub(crate) use fs_watch::scan_files;
+pub(crate) use fs_watch::SYNC_DIR;
 #[cfg(feature = "webrtc")]
 pub use wire::connect;
 pub use wire::{run, run_over};
@@ -96,6 +101,7 @@ pub(crate) struct Outbound {
     pub(crate) resync_request: bool,
 }
 
+#[cfg_attr(not(feature = "mesh"), allow(dead_code))]
 impl Outbound {
     /// Every swarm message with its coalescing key.
     pub(crate) fn keyed_swarm(self) -> impl Iterator<Item = (Option<String>, MeshMsg)> {
@@ -150,6 +156,7 @@ pub struct TreePeer {
     // --- board auth, trust log, epochs, join-request inbox (unified core session) ---
     auth: AuthSession,
     /// A view-only local edit was held once already (warned).
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     warned_view_only: bool,
     /// Epochs already reported as "dropped content (no key)", so the breadcrumb
     /// fires once per epoch.
@@ -157,8 +164,10 @@ pub struct TreePeer {
     /// An open peer received sealed content once already (warned to rejoin restricted).
     warned_restricted: bool,
     /// A local edit was held back because we hold no epoch key yet (warned once).
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     warned_keyless: bool,
     /// Epochs already reported as "not the current sealable epoch — writes held".
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     stale_epoch_reported: HashSet<u64>,
     /// The request list hit [`REQUEST_INBOX_CAP`] once already (warned).
     warned_inbox_full: bool,
@@ -181,6 +190,7 @@ pub struct TreePeer {
     recovery_auth_blocked: bool,
     // Trust is append-only and normal auth ingress is held during revoke recovery.
     // A failed recovery may already have refreshed live trust, but it owes these sends.
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     revoke_publication: Option<(usize, bool)>,
     #[cfg(test)]
     revoke_stop: Option<RevokeStop>,
@@ -391,16 +401,19 @@ impl TreePeer {
     }
 
     /// Shared core auth state machine (for `riftpipe_core::sync::session` catch-up helpers).
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) fn auth_session(&self) -> &AuthSession {
         &self.auth
     }
 
     /// Shared core tree syncer (for `riftpipe_core::sync::session` catch-up helpers).
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) fn syncer(&self) -> &Syncer {
         &self.syncer
     }
 
     /// Whether `path` is currently held back from publication by text recovery.
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) fn blocks_path(&self, path: &str) -> bool {
         self.text.blocks(path)
     }
@@ -531,6 +544,7 @@ impl TreePeer {
     }
 
     /// The syncer's change counter — the mesh driver feeds it to `AntiEntropy::poll`.
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) fn generation(&self) -> u64 {
         self.syncer.generation().wrapping_add(self.text.releases)
     }

@@ -89,7 +89,7 @@ tokio = { version = "1.52.3", features = ["test-util"] }
 
 [[test]]
 name = "dht_real"
-required-features = ["dht"]
+required-features = ["dht", "mesh"]
 
 [[test]]
 name = "invite"
@@ -104,7 +104,7 @@ required-features = ["mesh", "http-server"]
 
 [[test]]
 name = "networking"
-required-features = ["webrtc"]
+required-features = ["webrtc", "tree", "ws"]
 
 [[test]]
 name = "rendezvous_real"
@@ -112,7 +112,7 @@ required-features = ["mesh"]
 
 [[test]]
 name = "server_storage"
-required-features = ["server"]
+required-features = ["server", "http-server"]
 
 [[test]]
 name = "telemetry_producer"

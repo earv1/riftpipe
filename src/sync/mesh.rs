@@ -73,9 +73,11 @@ use riftpipe_core::sync::session::{self as core_session, MeshEffect, MeshInput, 
 use riftpipe_core::sync::status::{sync_health, SyncHealthInputs};
 use riftpipe_core::sync::progress::SyncProgressSnapshot;
 use riftpipe_core::sync::telemetry::{
-    confirm_lag_stats, NetTelemetryStats, OutQueueStats, SyncStateSnapshot, SyncTelemetrySnapshot,
+    confirm_lag_stats, NetTelemetryStats, SyncStateSnapshot, SyncTelemetrySnapshot,
     TelemetryClient, TelemetryKind, TELEMETRY_SCHEMA_VERSION,
 };
+#[cfg(feature = "server")]
+use riftpipe_core::sync::telemetry::OutQueueStats;
 pub use riftpipe_core::sync::{
     CommittedOffset, ConsumerCheckpoint, OutboundAllowList, PathAllowList, PathConfirm,
     PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker, SyncMode, CHECKPOINT_VERSION,
@@ -145,31 +147,22 @@ pub fn board_fingerprint(board: &BoardSecret) -> String {
 /// line 3 = a restricted host's auth.state high-water mark (decimal item count; see
 /// [`raise_auth_mark`]). Same key ⇒ same EndpointId, same secret ⇒ same topic: a restarted
 /// host is the SAME board.
-pub const HOST_FILE: &str = ".riftpipe-host";
+pub const HOST_FILE: &str = crate::security::secrets::HOST_FILE;
 /// `<dir>/.riftpipe-host.v2`: postcard-encoded v2 `HostFile` (for creator-bound boards).
-pub const HOST_FILE_V2: &str = ".riftpipe-host.v2";
+pub const HOST_FILE_V2: &str = crate::security::secrets::HOST_FILE_V2;
 /// `<dir>/.riftpipe-peers`: postcard `PeerBook` (peers seen on this board, with their
 /// last-seen times and last-known addresses). Machine-local: dot-paths never sync.
 pub const PEERS_FILE: &str = ".riftpipe-peers";
 /// `<dir>/.riftpipe-endpoint`: a joiner's iroh secret key (hex), so every session on this
 /// dir dials out as the same EndpointId — as a browser keeps `riftpipe:iroh_sk`. Without it
 /// each restart is a new id, and the host's peer book fills with dead ones.
-pub const ENDPOINT_KEY_FILE: &str = ".riftpipe-endpoint";
+pub const ENDPOINT_KEY_FILE: &str = crate::security::secrets::ENDPOINT_KEY_FILE;
 
 fn hex32(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-pub(super) fn parse_hex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
+use super::parse_hex32;
 
 /// Parse `<dir>/.riftpipe-host` (line 1 = iroh secret key hex, line 2 = board secret hex),
 /// sealed or plaintext (`secrets::read_secret_file`). `Ok(None)` if absent or unparseable;
@@ -446,20 +439,7 @@ pub fn claim_dir(dir: &Path, force: bool) -> std::result::Result<bool, String> {
 /// briefly: a fresh tmp file created with mode 0600 (unix), then renamed over
 /// `path` (which replaces any looser-permissioned file there). The parent dir is
 /// fsynced after the rename (unix), so the new file survives a power loss.
-pub(crate) fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    // Unique temp (never a shared name, never pre-unlinked); removed on any failure.
-    let tmp = crate::security::secrets::unique_tmp_path(path);
-    crate::security::secrets::create_owner_only(&tmp, contents)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
-    }
-    Ok(())
-}
+pub(crate) use crate::security::secrets::write_owner_only;
 
 /// May a `--restricted` host start? `resuming` = `host_resumes(dir, --new-board)`. A resumed
 /// restricted board needs its persisted trust log + epochs (`auth_store`), founded by this
@@ -1520,6 +1500,7 @@ impl Out {
     pub(crate) fn swarm(&self, m: &MeshMsg) {
         self.push(Scope::Swarm, None, m)
     }
+    #[cfg(feature = "server")]
     pub(crate) fn stats(&self) -> OutQueueStats {
         self.q.lock().unwrap().stats()
     }
@@ -1600,7 +1581,7 @@ fn handle_sync_effects(
 /// read/inject. A failed send must not kill the session (anti-entropy repairs
 /// it), but it must be VISIBLE — a silently dropped broadcast reads as
 /// "synced" when it isn't.
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 pub(crate) fn spawn_drain(sender: GossipSender, cipher: Arc<MeshCipher>, out: Out) -> AbortOnDrop {
     spawn_drain_with_counters(sender, cipher, out, None)
 }

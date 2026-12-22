@@ -206,6 +206,7 @@ impl TreePeer {
     /// and only if we hold its epoch key. Returns messages to broadcast, already
     /// wrapped for the wire. `Presence`/`Version`/`Chunk` are handled by the driver.
     /// Persists auth-state changes before returning (so before anything is broadcast).
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn authorize_and_apply(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
         if self.recovery_auth_blocked {
             return Outbound::default(); // the control tick retries the exact durable revoke first
@@ -218,6 +219,7 @@ impl TreePeer {
     /// Like [`authorize_and_apply`](Self::authorize_and_apply), but places bulk
     /// replies (`Hello` diff answers and `writes_unheld` full-state) into
     /// [`Outbound::bulk`] so the mesh driver can pace them via `BulkPacer`.
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     pub(crate) fn authorize_and_apply_paced(&mut self, msg: MeshMsg, dir: &Path) -> Outbound {
         if self.recovery_auth_blocked {
             return Outbound::default();
@@ -228,6 +230,7 @@ impl TreePeer {
     }
 
     /// [`authorize_and_apply`](Self::authorize_and_apply) without the persist step.
+    #[cfg_attr(not(feature = "mesh"), allow(dead_code))]
     fn route(&mut self, msg: MeshMsg, dir: &Path, pace_bulk: bool) -> Outbound {
         let is_content = matches!(msg, MeshMsg::Sealed(_) | MeshMsg::Sync(_) | MeshMsg::SignedSync(_));
         let effects = self.auth.accept(msg, now_ms());

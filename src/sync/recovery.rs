@@ -196,7 +196,7 @@ pub(super) fn check_other_namespaces(root: &Path, current: Option<&Path>) -> io:
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
-        if let Some((label, topic)) = name.to_str().and_then(|n| super::mesh::parse_hex32(n).map(|t| (n, t))) {
+        if let Some((label, topic)) = name.to_str().and_then(|n| super::parse_hex32(n).map(|t| (n, t))) {
             namespaces.push((entry.path(), topic, format!("mesh board {label}")));
         }
     }

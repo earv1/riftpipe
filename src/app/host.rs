@@ -50,6 +50,7 @@ impl Host {
     /// a `data:` frame — de-duplicated within one filesystem event. Failure to
     /// start the watcher is logged, never fatal: the app still serves, clients
     /// just get no change events.
+    #[cfg(feature = "tree")]
     pub fn watch(
         &self,
         dir: impl Into<PathBuf>,

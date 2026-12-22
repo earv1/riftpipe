@@ -73,6 +73,7 @@ pub(super) enum RevokeStop {
     AfterRefresh,
 }
 
+#[cfg_attr(not(feature = "mesh"), allow(dead_code))]
 impl TreePeer {
     /// Enable device-linking auth: sign our writes with `key`, and — when
     /// `restricted` — gate the board: content is sealed under epoch keys only
@@ -256,6 +257,7 @@ impl TreePeer {
             Ok(n) => n,
             Err(e) => return Some(Err(e)),
         };
+        #[cfg(feature = "mesh")]
         if self.auth_mark {
             if let Err(e) = crate::sync::mesh::raise_auth_mark(state, saved) {
                 eprintln!(
@@ -264,6 +266,8 @@ impl TreePeer {
                 );
             }
         }
+        #[cfg(not(feature = "mesh"))]
+        let _ = saved;
         Some(Ok(()))
     }
 
