@@ -6,6 +6,15 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-22
+
+### Added
+- **Opt-in Markdown `list_items` auto-capture** (`tk_214fe44b`, #212):
+  - Added `#[serde(default)] pub list_items: bool` on `MarkdownOptions`, `MarkdownSnapshot::list_items`, and `MAX_LIST_ITEMS` (64) / `MAX_LIST_ITEM_CHARS` (128) constants. Extracts top-level `- ` / `* ` items outside fenced code blocks, excludes captured list items from `body_hash`, and emits `"listItems"` on create/delete and `{"from": ..., "to": ...}` on update.
+
+### Fixed
+- **Prevent stray board secret minting in `riftpipe-web` `set_active_board()`** (`tk_214fe44b`, #212):
+  - Stopped falling back to `page_board_topic()` when `ACTIVE_BOARD` is `None` on invite-joined page reloads; `capture::on_board_switch()` now takes `Option<[u8; 32]>` and flushes any pending non-new scopes via `CaptureCoalescer::pending_scopes()` while treating a fresh empty load as a no-op.
 ## [0.1.25] - 2026-12-22
 
 ### Added
