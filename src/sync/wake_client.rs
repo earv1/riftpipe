@@ -6,9 +6,7 @@
 //! (`web/src/wake.rs`) stay in lockstep.
 
 use std::fmt;
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -87,13 +85,7 @@ impl Resolve for SafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let allow_dev = self.allow_dev;
         let host = name.as_str().to_string();
-        let fut: Pin<
-            Box<
-                dyn Future<
-                        Output = Result<Addrs, Box<dyn std::error::Error + Send + Sync>>,
-                    > + Send,
-            >,
-        > = Box::pin(async move {
+        let fut: Resolving = Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
                 .collect();
@@ -151,6 +143,7 @@ fn header_retry_after(resp: &reqwest::Response) -> Option<u64> {
 }
 
 /// Fetch `{head_base_url}/{head_id_hex}` and run the `docs/server.md` §2 two-layer compare.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_head(
     client: &Client,
     server: &ActiveServer,

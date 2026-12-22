@@ -1761,14 +1761,16 @@ async fn stop_boards(
     }
 }
 
-fn spawn_board_telemetry(
-    entry: &riftpipe::boards::list::BoardEntry,
-    discovery: riftpipe::net::rendezvous::DiscoveryConfig,
-) -> (
+type BoardTelemetryHandles = (
     Option<tokio::sync::watch::Sender<riftpipe_core::sync::telemetry::SyncTelemetrySnapshot>>,
     Option<tokio::sync::oneshot::Sender<()>>,
     Option<tokio::task::JoinHandle<()>>,
-) {
+);
+
+fn spawn_board_telemetry(
+    entry: &riftpipe::boards::list::BoardEntry,
+    discovery: riftpipe::net::rendezvous::DiscoveryConfig,
+) -> BoardTelemetryHandles {
     use riftpipe::sync::mesh;
     use riftpipe::sync::telemetry_producer::{
         load_telemetry_ticket, TelemetryProducer, TelemetryProducerConfig, TelemetryStopReason,

@@ -15,7 +15,7 @@ RELEASE_TARGET="${GATE_RELEASE_TARGET:-/cache/target-release}"
 find . -name '._*' -not -path './target/*' -delete 2>/dev/null
 
 lane_rust() {
-  local filter args=(--workspace --profile gate)
+  local filter args=(--workspace --all-features --profile gate)
   filter="$(deploy/ci/quarantine.sh rust-filter)"
   [ -n "$filter" ] && args+=(-E "$filter")
   $NICE cargo nextest run --no-run "${args[@]}"
@@ -26,7 +26,7 @@ lane_release() {
   CARGO_TARGET_DIR="$RELEASE_TARGET" $NICE cargo build --release --bin riftpipe
   ( cd web && $NICE cargo check --target wasm32-unknown-unknown --tests )
   ( cd web && $NICE cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings )
-  CARGO_TARGET_DIR="$RELEASE_TARGET" $NICE cargo clippy --workspace --all-targets -- -D warnings
+  CARGO_TARGET_DIR="$RELEASE_TARGET" $NICE cargo clippy --workspace --all-features --all-targets -- -D warnings
 }
 NICE="${GATE_NICE:+nice -n 10}"
 # Each cargo lane (rust, release) compiles with 2 jobs unless the caller sets CARGO_BUILD_JOBS: two

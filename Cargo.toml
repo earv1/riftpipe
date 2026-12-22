@@ -6,14 +6,14 @@ license = "MIT OR Apache-2.0"
 description = "A Unix-like terminal construct for live, peer-to-peer collaborative text (see DESIGN.md)"
 
 [features]
-# Default enables the full feature set so `riftpipe-cli` and existing callers are unchanged.
-default = ["mesh", "tree", "events", "dht", "webrtc", "http-server", "ws", "server", "manifest"]
+# Default enables lean native P2P/gossip tree sync; opt in to server/CLI/manifest/transport extras as needed.
+default = ["mesh", "tree"]
 # Native filesystem event-log store (`sync::events`).
 events = ["dep:sha2"]
 # Local file-tree sync driver (`sync::tree`, `sync::checkpoint`, `sync::control`, `sync::status`, `sync::events`).
 tree = ["events", "dep:notify"]
 # Gossip mesh driver (`sync::mesh`, `net::rendezvous` over n0/pkarr relays).
-mesh = ["tree", "dep:iroh-gossip", "dep:iroh-dns", "dep:toml"]
+mesh = ["tree", "dep:iroh-gossip", "dep:iroh-dns"]
 # Client-only BitTorrent DHT discovery backend (`net::dht`, `--direct-dht`).
 dht = ["dep:mainline", "dep:iroh-dns"]
 # Native WebRTC DataChannel transport and upgrade (`net::webrtc`, WebRTC rung in `net::negotiate`).
@@ -24,8 +24,9 @@ http-server = ["dep:tiny_http", "dep:iroh-dns"]
 ws = ["dep:tokio-tungstenite"]
 # On-demand encrypted board server (`server::*`: axum HTTP, S3/R2 storage, zstd bundles).
 server = ["mesh", "dep:axum", "dep:reqwest", "dep:zstd", "dep:hmac", "dep:sha2"]
-# TOML manifest, board metadata, folder workspace, and typed row queries (`sync::manifest`,
-# `sync::workspace`, `sync::folder`, `boards`, `file_types::record::rows`).
+# TOML manifest, board metadata, folder workspace, user/share TOML config, and typed row queries
+# (`sync::manifest`, `sync::workspace`, `sync::folder`, `sync::share_*`, `security::user_config`,
+# `boards`, `file_types::record::rows`).
 manifest = ["dep:toml", "riftpipe-core/manifest"]
 # Optional TimescaleDB/Postgres sink for `sync::telemetry_postgres`.
 telemetry-postgres = ["mesh", "dep:postgres"]
@@ -136,11 +137,11 @@ required-features = ["mesh", "tree"]
 
 [[test]]
 name = "share_session_integration"
-required-features = ["mesh", "tree", "http-server"]
+required-features = ["mesh", "tree", "manifest", "http-server"]
 
 [[test]]
 name = "share_offline_pickup"
-required-features = ["server", "mesh", "tree", "http-server"]
+required-features = ["server", "mesh", "tree", "manifest", "http-server"]
 
 # Debug and test builds keep file:line in backtraces and nothing more, and dependencies carry no debug info:
 # smaller objects, faster links, a smaller target/ (docs/ci.md → Measured → Lean builds).

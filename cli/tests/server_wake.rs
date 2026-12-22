@@ -1963,6 +1963,7 @@ impl Drop for CountingServerProxy {
 }
 
 impl LivePeer {
+    #[allow(clippy::too_many_arguments)]
     async fn start_with_wake_opts(
         dir: &Path,
         board: BoardSecret,

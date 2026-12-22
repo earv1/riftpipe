@@ -1954,6 +1954,13 @@ fn apply_blob_progress_event(
     );
 }
 
+type BlobFetchDone = (
+    String,
+    u64,
+    BlobManifest,
+    std::result::Result<(BlobStaging, FetchSummary), BlobFetchError>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_spawn_blob_fetches(
     peer: &mut TreePeer,
@@ -1966,12 +1973,7 @@ fn maybe_spawn_blob_fetches(
     blob_capable_peers: &HashSet<EndpointId>,
     in_flight_blobs: &mut HashSet<BlobHash>,
     retry_backoff: &mut BlobRetryBackoff,
-    blob_done_tx: &tokio::sync::mpsc::UnboundedSender<(
-        String,
-        u64,
-        BlobManifest,
-        std::result::Result<(BlobStaging, FetchSummary), BlobFetchError>,
-    )>,
+    blob_done_tx: &tokio::sync::mpsc::UnboundedSender<BlobFetchDone>,
     counters: &Arc<BlobTransferCounters>,
     blob_progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<BlobProgressEvent>>,
 ) {

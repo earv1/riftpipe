@@ -1117,10 +1117,12 @@ mod tests {
     }
 
     fn make_snap(board_fp: &str, device_id: &str, ts_ms: u64) -> Vec<u8> {
-        let mut s = SyncTelemetrySnapshot::default();
-        s.board_fp = board_fp.into();
-        s.device_id = device_id.into();
-        s.ts_ms = ts_ms;
+        let s = SyncTelemetrySnapshot {
+            board_fp: board_fp.into(),
+            device_id: device_id.into(),
+            ts_ms,
+            ..Default::default()
+        };
         serde_json::to_vec(&s).unwrap()
     }
 
@@ -1146,9 +1148,11 @@ mod tests {
         let mut rep = Replica::new();
 
         let bad_version = {
-            let mut s = SyncTelemetrySnapshot::default();
-            s.v = 99;
-            s.board_fp = "a1b2c3d4".into();
+            let s = SyncTelemetrySnapshot {
+                v: 99,
+                board_fp: "a1b2c3d4".into(),
+                ..Default::default()
+            };
             serde_json::to_vec(&s).unwrap()
         };
         let wrong_board = make_snap("deadbeef", "9f8e7d6c5b4a3210", 2_000);

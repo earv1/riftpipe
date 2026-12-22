@@ -139,8 +139,10 @@ async fn collector_invite_ingest_checkpoint_end_to_end() {
     std::env::set_var("RIFTPIPE_CONFIG_DIR", &cfg_dir);
     std::env::set_var("RIFTPIPE_KEYSTORE", "file");
 
-    let mut discovery = DiscoveryConfig::default();
-    discovery.pkarr_relays = Some(vec![pkarr.url().to_string()]);
+    let discovery = DiscoveryConfig {
+        pkarr_relays: Some(vec![pkarr.url().to_string()]),
+        ..Default::default()
+    };
     let iroh_net = IrohNet::from_env()
         .with_relay(url::Url::parse(relay_url.as_str()).unwrap())
         .with_pkarr(url::Url::parse(pkarr.url()).unwrap());
@@ -223,10 +225,12 @@ async fn collector_invite_ingest_checkpoint_end_to_end() {
         telemetry_wal_prefix(&main_board_fp, &dev_short)
     );
     let old_producer_path = producer_tree.join(&old_rel_path);
-    let mut old_snap = SyncTelemetrySnapshot::default();
-    old_snap.board_fp = main_board_fp.clone();
-    old_snap.device_id = dev_short.clone();
-    old_snap.ts_ms = 1_735_689_600_000;
+    let mut old_snap = SyncTelemetrySnapshot {
+        board_fp: main_board_fp.clone(),
+        device_id: dev_short.clone(),
+        ts_ms: 1_735_689_600_000,
+        ..Default::default()
+    };
     old_snap.sync.peers = 1;
     old_snap.net.bytes_sent_total = 1111;
     let old_frame = Frame {
@@ -291,9 +295,11 @@ async fn collector_invite_ingest_checkpoint_end_to_end() {
 
     // 7. Emit today's anomaly snapshot (creates today's active segment, pushing total > cap_bytes)
     //    and wait for collector sink to ingest it and update checkpoints/aggregator.json.
-    let mut snap = SyncTelemetrySnapshot::default();
-    snap.board_fp = main_board_fp.clone();
-    snap.ts_ms = 1_700_000_001_000;
+    let mut snap = SyncTelemetrySnapshot {
+        board_fp: main_board_fp.clone(),
+        ts_ms: 1_700_000_001_000,
+        ..Default::default()
+    };
     snap.sync.peers = 2;
     snap.net.bytes_sent_total = 4096;
     snap.mesh.lagged_total = 1; // anomaly -> immediate emit
@@ -434,8 +440,10 @@ async fn collector_failure_retry_and_restart_idempotency() {
     std::env::set_var("RIFTPIPE_CONFIG_DIR", &cfg_dir);
     std::env::set_var("RIFTPIPE_KEYSTORE", "file");
 
-    let mut discovery = DiscoveryConfig::default();
-    discovery.pkarr_relays = Some(vec![pkarr.url().to_string()]);
+    let discovery = DiscoveryConfig {
+        pkarr_relays: Some(vec![pkarr.url().to_string()]),
+        ..Default::default()
+    };
     let iroh_net = IrohNet::from_env()
         .with_relay(url::Url::parse(relay_url.as_str()).unwrap())
         .with_pkarr(url::Url::parse(pkarr.url()).unwrap());
@@ -450,10 +458,12 @@ async fn collector_failure_retry_and_restart_idempotency() {
     let wal_abs = collector_dir.join(&rel_wal);
     std::fs::create_dir_all(wal_abs.parent().unwrap()).unwrap();
 
-    let mut s1 = SyncTelemetrySnapshot::default();
-    s1.board_fp = board_fp.to_string();
-    s1.device_id = dev.to_string();
-    s1.ts_ms = 1_700_000_010_000;
+    let mut s1 = SyncTelemetrySnapshot {
+        board_fp: board_fp.to_string(),
+        device_id: dev.to_string(),
+        ts_ms: 1_700_000_010_000,
+        ..Default::default()
+    };
     s1.net.bytes_sent_total = 101;
     let f1 = Frame {
         writer: dev.to_string(),
@@ -527,10 +537,12 @@ async fn collector_failure_retry_and_restart_idempotency() {
     collector1.shutdown().await.expect("shutdown collector 1");
 
     // 3. Append one new valid record (seq 3), then restart collector with a fresh sink.
-    let mut s2 = SyncTelemetrySnapshot::default();
-    s2.board_fp = board_fp.to_string();
-    s2.device_id = dev.to_string();
-    s2.ts_ms = 1_700_000_020_000;
+    let mut s2 = SyncTelemetrySnapshot {
+        board_fp: board_fp.to_string(),
+        device_id: dev.to_string(),
+        ts_ms: 1_700_000_020_000,
+        ..Default::default()
+    };
     s2.net.bytes_sent_total = 202;
     let f3 = Frame {
         writer: dev.to_string(),

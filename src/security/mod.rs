@@ -7,5 +7,5 @@ pub mod auth_store;
 pub mod invite;
 pub mod secrets;
 pub mod secure;
-#[cfg(any(feature = "mesh", feature = "manifest"))]
+#[cfg(feature = "manifest")]
 pub mod user_config;

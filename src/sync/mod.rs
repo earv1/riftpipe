@@ -77,13 +77,13 @@ pub mod restricted_host;
 pub use restricted_host::{RestrictedHost, RestrictedHostConfig};
 #[cfg(all(feature = "mesh", feature = "tree"))]
 pub mod service;
-#[cfg(all(feature = "mesh", feature = "tree"))]
+#[cfg(all(feature = "mesh", feature = "tree", feature = "manifest"))]
 pub mod share_control;
-#[cfg(all(feature = "mesh", feature = "tree"))]
+#[cfg(all(feature = "mesh", feature = "tree", feature = "manifest"))]
 pub mod share_format;
-#[cfg(all(feature = "mesh", feature = "tree"))]
+#[cfg(all(feature = "mesh", feature = "tree", feature = "manifest"))]
 pub mod share_registry;
-#[cfg(all(feature = "mesh", feature = "tree"))]
+#[cfg(all(feature = "mesh", feature = "tree", feature = "manifest"))]
 pub mod share_session;
 #[cfg(feature = "tree")]
 pub mod status;

@@ -717,7 +717,9 @@ mod tests {
         assert!(!progress.forget_path(path));
     }
 
-    fn make_confirmed_env(paths_and_sizes: &[(&str, &str, Option<u32>, u64, bool, bool)]) -> (
+    type ConfirmedEnvSpec<'a> = (&'a str, &'a str, Option<u32>, u64, bool, bool);
+
+    fn make_confirmed_env(paths_and_sizes: &[ConfirmedEnvSpec<'_>]) -> (
         Vec<WalSegmentEntry>,
         SyncConfirmSnapshot,
         ConsumerCheckpoint,
