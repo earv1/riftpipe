@@ -15,6 +15,7 @@
 pub mod antientropy;
 pub mod blob;
 pub mod board_meta;
+pub mod capture;
 pub mod checkpoint;
 pub mod confirm;
 pub mod events;
@@ -50,6 +51,15 @@ pub use blob::{
     DEFAULT_LARGE_FILE_THRESHOLD, LARGE_FILE_TRANSPORT_VERSION, MAX_BLOB_BYTES,
     MAX_CHUNK_REQUEST_BATCH, MAX_CHUNK_SIZE, MAX_HANDSHAKE_REPLY_BYTES, MAX_STREAM_OPEN_BYTES,
     MAX_WIRE_FRAME_BYTES, MIN_CHUNK_SIZE,
+};
+pub use capture::{
+    diff_snapshots, extract_blob_snapshot, extract_kv_toml_snapshot, extract_markdown_snapshot,
+    extract_record_snapshot, extract_snapshot, is_excluded_capture_path, parse_context_json,
+    BlobSnapshot, CaptureAction, CaptureCoalescer, CaptureConfig, CaptureFormat, CaptureRule,
+    CaptureValue, CapturedEvent, MarkdownOptions, MarkdownSnapshot, RecordSnapshot, Snapshot,
+    KIND_FILE_CREATE, KIND_FILE_DELETE, KIND_FILE_UPDATE, KIND_RECORD_CREATE, KIND_RECORD_DELETE,
+    KIND_RECORD_UPDATE, MAX_FIELDS_PER_EVENT, MAX_FRONTMATTER_BYTES, MAX_HEADING_CHARS,
+    MAX_KV_TOML_BYTES, MAX_SECTIONS, MAX_SECTION_CHARS, MAX_VALUE_CHARS,
 };
 pub use checkpoint::{CommittedOffset, ConsumerCheckpoint, CHECKPOINT_VERSION};
 pub use confirm::{PathConfirm, PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker};

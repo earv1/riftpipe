@@ -419,7 +419,7 @@ pub fn event_line(ts: &str, device: &str, kind: &str, data_json: &str) -> String
 const MAX_JSON_DEPTH: usize = 128;
 
 #[derive(Debug, PartialEq, Eq)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Num(String),
@@ -428,7 +428,7 @@ enum JsonValue {
     Object(BTreeMap<String, JsonValue>),
 }
 
-fn write_json_string(out: &mut String, s: &str) {
+pub(crate) fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -486,7 +486,7 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
-fn parse_json(src: &str) -> Option<JsonValue> {
+pub(crate) fn parse_json(src: &str) -> Option<JsonValue> {
     let mut p = JsonParser { src, bytes: src.as_bytes(), pos: 0 };
     p.skip_ws();
     let v = p.parse_value(0)?;
