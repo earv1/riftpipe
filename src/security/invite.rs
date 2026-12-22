@@ -36,7 +36,7 @@ use crate::net::mesh_address_lookup::MeshAddressLookup;
 use crate::net::rendezvous::{DiscoveryConfig, Rendezvous};
 use crate::net::transport::IrohNet;
 use crate::security::auth_store;
-use crate::sync::mesh::{decode_ticket, encode_ticket, load_or_create_device, raise_auth_mark, read_host, topic_of};
+use crate::sync::mesh::{decode_ticket, encode_ticket, load_or_create_device, raise_auth_mark, read_host, topic_of, GrantNotice};
 use crate::sync::mesh_node::MeshNode;
 
 pub fn now_ms() -> u64 {
@@ -590,8 +590,8 @@ pub struct InviteHostConfig {
     pub device_key: Option<DeviceKey>,
     /// Default display name included in signed invite answers ("Approved by …").
     pub by_name: String,
-    /// Optional channel notified immediately whenever an approval grants `Role::Member`.
-    pub grant_notify: Option<mpsc::UnboundedSender<DeviceId>>,
+    /// Optional channel notified immediately whenever an approval grants a device.
+    pub grant_notify: Option<mpsc::UnboundedSender<GrantNotice>>,
 }
 
 struct HostChannel {
@@ -833,7 +833,7 @@ struct HostLoopArgs {
     gossip: Gossip,
     owner: InviteEndpointOwner,
     ticket_override: Option<String>,
-    grant_notify: Option<mpsc::UnboundedSender<DeviceId>>,
+    grant_notify: Option<mpsc::UnboundedSender<GrantNotice>>,
     relay_only: bool,
 }
 
@@ -1210,7 +1210,7 @@ fn handle_host_answer(
         return Ok(false);
     }
     if let Some(tx) = &args.grant_notify {
-        let _ = tx.send(device);
+        let _ = tx.send(GrantNotice::member(device));
     }
 
     // 4. Seal board link and commit approval in the state machine.
@@ -1696,7 +1696,7 @@ mod tests {
             };
 
             let notified = grant_rx.try_recv().expect("grant_notify fires for winner");
-            assert_eq!(notified, winner_id);
+            assert_eq!(notified, GrantNotice::member(winner_id));
             assert!(grant_rx.try_recv().is_err(), "only one grant notification emitted");
 
             let reloaded = load_auth_session(&dir, &board, &founder).expect("reload auth.state");
@@ -1789,7 +1789,7 @@ mod tests {
             .await
             .expect("hot-reload create should approve within 2s (no wake())")
             .expect("grant_notify channel open");
-        assert_eq!(granted, alice_id);
+        assert_eq!(granted, GrantNotice::member(alice_id));
         let outcome1 = tokio::time::timeout(Duration::from_secs(2), &mut joiner1.outcome_rx)
             .await
             .expect("joiner1 outcome should arrive within 2s")

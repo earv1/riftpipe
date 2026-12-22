@@ -227,6 +227,10 @@ impl TreePeer {
     /// persisted merge.
     pub(super) fn save_record(&mut self, dir: &Path, rel: &str) {
         debug_assert!(!is_text_path(rel), "managed text records go through recovery");
+        self.write_durable_record(dir, rel);
+    }
+
+    fn write_durable_record(&self, dir: &Path, rel: &str) {
         let records = self.records_dir(dir);
         let path = record_path(&records, rel);
         let Some(rec) = self.syncer.durable(rel) else {
@@ -351,6 +355,76 @@ impl TreePeer {
             .filter(|m| m.path().is_none_or(|p| self.allows_path(p)))
             .filter_map(|m| self.publishable_outbound(m))
             .collect()
+    }
+    /// Apply and persist one create/append-only message from a `Role::Drop` peer.
+    /// Respects [`SyncMode`] and [`PathFilter`], persists only newly created or appended
+    /// files, never deletes files on disk, and never emits outbound replies.
+    pub(crate) fn apply_drop_and_persist(&mut self, msg: SyncMsg, dir: &Path) {
+        let Some(msg) = self.mode.filter_inbound(msg) else {
+            return;
+        };
+        let target = msg.path().map(str::to_owned);
+        if target.as_deref().is_some_and(|p| !self.allows_path(p)) {
+            return;
+        }
+        let Some(msg) = self.publishable(msg) else {
+            return;
+        };
+        let Applied { change, save, .. } = self.syncer.receive_drop(msg);
+        self.report_parked();
+        let mut saved_by_change = None;
+        match change {
+            Some(Change::Write { path, .. }) if self.undecodable.contains(&path) => {
+                eprintln!("[tree] {path}: not overwriting the undecodable file with a drop write");
+            }
+            Some(Change::Write { path, bytes }) if !escapes(&path) && self.allows_path(&path) => {
+                self.failed_removes.remove(&path);
+                saved_by_change = Some(path.clone());
+                if is_wal_path(&path) {
+                    let _ = self.write_wal_merged(dir, path, Some(bytes));
+                } else if is_text_path(&path) {
+                    self.write_drop_text(dir, path, bytes);
+                } else {
+                    self.write_merged(dir, path, bytes);
+                }
+            }
+            Some(Change::WalAppend { path, bytes }) if !escapes(&path) && self.allows_path(&path) => {
+                self.failed_removes.remove(&path);
+                saved_by_change = Some(path.clone());
+                let _ = self.append_wal_in_place(dir, path, &bytes);
+            }
+            Some(Change::Remove { .. }) | None => {}
+            Some(Change::Write { .. } | Change::WalAppend { .. }) => {}
+        }
+        if let Some(p) = save.filter(|p| {
+            !escapes(p) && self.allows_path(p) && saved_by_change.as_ref() != Some(p)
+        }) {
+            self.write_durable_record(dir, &p);
+        }
+    }
+
+    /// Persist a create/append-only text write from a `Role::Drop` peer without triggering
+    /// the ordinary managed-text `debug_assert!`, keeping the durable record aligned.
+    fn write_drop_text(&mut self, dir: &Path, path: String, bytes: Vec<u8>) {
+        let full = dir.join(&path);
+        match super::atomic::atomic_write(&full, &bytes) {
+            Ok(()) => {
+                self.failed_writes.remove(&path);
+                self.failed_removes.remove(&path);
+                self.text.confirmed_missing.remove(&path);
+                self.missing.remove(&path);
+                let meta = std::fs::metadata(&full).ok();
+                self.seen.insert(path.clone(), *blake3::hash(&bytes).as_bytes());
+                self.set_seen_stat(&path, meta.as_ref());
+                self.write_durable_record(dir, &path);
+                println!("SYNCED:{path}");
+            }
+            Err(e) => {
+                eprintln!("[sync] writing dropped text {path} failed: {e} — retrying");
+                self.seen_stat.remove(&path);
+                self.failed_writes.insert(path);
+            }
+        }
     }
 
     pub(super) fn retry_tick(&mut self, dir: &Path, except_text: Option<&str>) -> Vec<SyncMsg> {

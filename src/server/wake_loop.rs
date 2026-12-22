@@ -2518,10 +2518,11 @@ fn build_server_board_auth_snapshot(
 ) -> BoardAuthSnapshot {
     let latest_slot = peer.epochs().and_then(|e| e.latest_known());
     let is_restricted = peer.mode() == AccessMode::Restricted || latest_slot.is_some();
-    let authorized_devices = peer
+    let readable_devices = peer
         .trust_log()
         .devices()
         .into_iter()
+        .filter(|(_, role)| role.can_read())
         .map(|(id, _)| id)
         .collect();
     let active_epoch_gen = latest_slot.map(|(seq, _)| seq);
@@ -2541,7 +2542,7 @@ fn build_server_board_auth_snapshot(
         board_binding: BoardBinding::from_secret(&board),
         cipher: board.mesh_cipher(),
         is_restricted,
-        authorized_devices,
+        readable_devices,
         active_epoch_gen,
         active_epoch_key,
         active_blobs,
@@ -3784,5 +3785,183 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&admin_dir);
         let _ = std::fs::remove_dir_all(&joiner_dir);
+    }
+
+    #[test]
+    fn server_pod_enforces_rogue_viewer_and_drop_and_blob_read_auth() {
+        use riftpipe_core::sync::SyncMsg;
+        let admin_dir = temp_dir("pod-roles-admin");
+        let server_dir = temp_dir("pod-roles-server");
+        let viewer_dir = temp_dir("pod-roles-viewer");
+        let drop_dir = temp_dir("pod-roles-drop");
+
+        let admin = DeviceKey::from_seed(&[0x71; 32]);
+        let server_dk = DeviceKey::from_seed(&[0x72; 32]);
+        let viewer = DeviceKey::from_seed(&[0x73; 32]);
+        let dropper = DeviceKey::from_seed(&[0x74; 32]);
+        let board = BoardSecret::CreatorBound {
+            nonce: [0x75; 32],
+            creator: admin.id(),
+        };
+        let binding = BoardBinding::from_secret(&board);
+
+        let genesis = admin.bound_genesis(&board.topic(), None);
+        let grant_server = admin.grant(server_dk.id(), Role::Member, [1; 16]);
+        let grant_viewer = admin.grant(viewer.id(), Role::Viewer, [2; 16]);
+        let grant_drop = admin.grant_drop(dropper.id(), "drop-aabbccdd/".to_string(), [3; 16]);
+
+        let mut admin_peer = TreePeer::new();
+        admin_peer.set_board(binding);
+        admin_peer.set_identity(DeviceKey::from_seed(&[0x71; 32]), true);
+        for entry in [&genesis, &grant_server, &grant_viewer, &grant_drop] {
+            let _ = admin_peer.authorize_and_apply(MeshMsg::Trust(entry.clone()), &admin_dir);
+        }
+        let srv_req = JoinRequest::create(&server_dk, "server");
+        let viewer_req = JoinRequest::create(&viewer, "viewer");
+        let drop_req = JoinRequest::create(&dropper, "dropper");
+        for req in [srv_req, viewer_req, drop_req] {
+            let _ = admin_peer.authorize_and_apply(MeshMsg::Request(req), &admin_dir);
+        }
+        let _ = admin_peer.startup();
+
+        // Admin creates a file on the board.
+        std::fs::write(admin_dir.join("board.bin"), b"original").unwrap();
+        let admin_msgs = admin_peer.local_changes(&admin_dir.join("board.bin"), &admin_dir);
+
+        // Bring up server pod peer, viewer peer, and drop peer with full auth catch-up.
+        let mut server_peer = TreePeer::new();
+        server_peer.set_board(binding);
+        server_peer.set_identity(DeviceKey::from_seed(&[0x72; 32]), true);
+
+        let mut viewer_peer = TreePeer::new();
+        viewer_peer.set_board(binding);
+        viewer_peer.set_identity(DeviceKey::from_seed(&[0x73; 32]), true);
+
+        let mut drop_peer = TreePeer::new();
+        drop_peer.set_board(binding);
+        drop_peer.set_identity(DeviceKey::from_seed(&[0x74; 32]), true);
+
+        for entry in [&genesis, &grant_server, &grant_viewer, &grant_drop] {
+            let _ = server_peer.authorize_and_apply(MeshMsg::Trust(entry.clone()), &server_dir);
+            let _ = viewer_peer.authorize_and_apply(MeshMsg::Trust(entry.clone()), &viewer_dir);
+            let _ = drop_peer.authorize_and_apply(MeshMsg::Trust(entry.clone()), &drop_dir);
+        }
+        for ann in admin_peer.epochs().unwrap().announces() {
+            let _ = server_peer.authorize_and_apply(MeshMsg::Epoch(ann.clone()), &server_dir);
+            let _ = viewer_peer.authorize_and_apply(MeshMsg::Epoch(ann.clone()), &viewer_dir);
+            let _ = drop_peer.authorize_and_apply(MeshMsg::Epoch(ann.clone()), &drop_dir);
+        }
+        for msg in admin_msgs {
+            let sealed = admin_peer.sign_mesh(msg).unwrap();
+            let _ = server_peer.authorize_and_apply(sealed, &server_dir);
+        }
+        assert_eq!(std::fs::read(server_dir.join("board.bin")).unwrap(), b"original");
+
+        // Server BlobAuth allows Admin/Member/Viewer and rejects Drop.
+        let blob_snap = build_server_board_auth_snapshot(board, &server_peer, &HashMap::new());
+        assert!(blob_snap.can_read(&admin.id()));
+        assert!(blob_snap.can_read(&server_dk.id()));
+        assert!(blob_snap.can_read(&viewer.id()));
+        assert!(!blob_snap.can_read(&dropper.id()), "server BlobAuth must reject Role::Drop");
+
+        // Rogue Viewer sends signed+sealed create, overwrite, and delete -> server drops all writes.
+        let seal_as = |key: &DeviceKey, peer: &TreePeer, msg: &SyncMsg| -> MeshMsg {
+            let plain = postcard::to_allocvec(msg).unwrap();
+            let inner = MeshMsg::SignedSync(key.sign_write(plain));
+            peer.epochs().unwrap().seal(&inner, peer.trust_log()).unwrap()
+        };
+        let _ = server_peer.authorize_and_apply(
+            seal_as(
+                &viewer,
+                &viewer_peer,
+                &SyncMsg::Lww {
+                    path: "rogue.bin".into(),
+                    version: 1000,
+                    bytes: b"bad".to_vec(),
+                },
+            ),
+            &server_dir,
+        );
+        let _ = server_peer.authorize_and_apply(
+            seal_as(
+                &viewer,
+                &viewer_peer,
+                &SyncMsg::Lww {
+                    path: "board.bin".into(),
+                    version: u64::MAX,
+                    bytes: b"corrupted".to_vec(),
+                },
+            ),
+            &server_dir,
+        );
+        let _ = server_peer.authorize_and_apply(
+            seal_as(
+                &viewer,
+                &viewer_peer,
+                &SyncMsg::Delete {
+                    path: "board.bin".into(),
+                    ids: vec![1],
+                    seen: vec![],
+                    origin: None,
+                    vv: vec![],
+                    version: u64::MAX,
+                },
+            ),
+            &server_dir,
+        );
+        assert!(!server_dir.join("rogue.bin").exists());
+        assert_eq!(std::fs::read(server_dir.join("board.bin")).unwrap(), b"original");
+
+        // Honest Viewer Hello -> server answers with sealed board state.
+        let v_hello = viewer_peer.sign_mesh(viewer_peer.hello()).unwrap();
+        let ob = server_peer.authorize_and_apply(v_hello, &server_dir);
+        assert!(!ob.swarm.is_empty(), "server pod must answer Viewer Hello");
+        for m in ob.swarm {
+            let _ = viewer_peer.authorize_and_apply(m, &viewer_dir);
+        }
+        assert_eq!(std::fs::read(viewer_dir.join("board.bin")).unwrap(), b"original");
+
+        // Drop peer creates under prefix -> server accepts & persists, sends no replies.
+        let drop_create = drop_peer
+            .sign_mesh(SyncMsg::Lww {
+                path: "drop-aabbccdd/in.bin".into(),
+                version: 1000,
+                bytes: b"deposited".to_vec(),
+            })
+            .unwrap();
+        let ob = server_peer.authorize_and_apply(drop_create, &server_dir);
+        assert!(ob.swarm.is_empty(), "server must not reply to Drop peer");
+        assert_eq!(std::fs::read(server_dir.join("drop-aabbccdd/in.bin")).unwrap(), b"deposited");
+
+        // Rogue Drop overwrite, delete, and out-of-prefix create -> all rejected.
+        for bad in [
+            SyncMsg::Lww {
+                path: "drop-aabbccdd/in.bin".into(),
+                version: u64::MAX,
+                bytes: b"overwritten".to_vec(),
+            },
+            SyncMsg::Delete {
+                path: "drop-aabbccdd/in.bin".into(),
+                ids: vec![1],
+                seen: vec![],
+                origin: None,
+                vv: vec![],
+                version: u64::MAX,
+            },
+            SyncMsg::Lww {
+                path: "other/escape.bin".into(),
+                version: 1000,
+                bytes: b"nope".to_vec(),
+            },
+        ] {
+            let ob = server_peer.authorize_and_apply(seal_as(&dropper, &drop_peer, &bad), &server_dir);
+            assert!(ob.swarm.is_empty());
+        }
+        assert_eq!(std::fs::read(server_dir.join("drop-aabbccdd/in.bin")).unwrap(), b"deposited");
+        assert!(!server_dir.join("other/escape.bin").exists());
+
+        for d in [&admin_dir, &server_dir, &viewer_dir, &drop_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

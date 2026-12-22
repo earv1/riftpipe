@@ -88,8 +88,9 @@ pub struct BoardAuthSnapshot {
     pub cipher: MeshCipher,
     /// `true` when `AccessMode::Restricted` OR `EpochBook` has an active epoch.
     pub is_restricted: bool,
-    /// Active, non-revoked members in the board's `TrustLog`.
-    pub authorized_devices: HashSet<DeviceId>,
+    /// Active, non-revoked members with read capability (`role.can_read()`:
+    /// Admin, Member, Viewer — explicitly excluding `Role::Drop`).
+    pub readable_devices: HashSet<DeviceId>,
     /// Latest known epoch generation sequence (`EpochBook::latest_known_seq()`).
     pub active_epoch_gen: Option<u64>,
     /// Held symmetric key for `active_epoch_gen`, if this peer holds it.
@@ -104,7 +105,7 @@ impl fmt::Debug for BoardAuthSnapshot {
         f.debug_struct("BoardAuthSnapshot")
             .field("topic", &self.board_binding.topic)
             .field("is_restricted", &self.is_restricted)
-            .field("authorized_devices", &self.authorized_devices.len())
+            .field("readable_devices", &self.readable_devices.len())
             .field("active_epoch_gen", &self.active_epoch_gen)
             .field("has_active_epoch_key", &self.active_epoch_key.is_some())
             .field("active_blobs", &self.active_blobs.len())
@@ -115,7 +116,7 @@ impl fmt::Debug for BoardAuthSnapshot {
 impl BoardAuthSnapshot {
     /// Whether `device_id` is currently authorized to read this board.
     pub fn can_read(&self, device_id: &DeviceId) -> bool {
-        self.authorized_devices.contains(device_id)
+        self.readable_devices.contains(device_id)
     }
 
     /// Return the symmetric key for `epoch_gen` iff it matches the active epoch generation.
@@ -1220,4 +1221,58 @@ async fn recv_sealed_response(
         .map_err(BlobFetchError::Verify)?;
     *seq = seq.saturating_add(1);
     postcard::from_bytes(&plain).map_err(|_| BlobFetchError::Verify(BlobError::WireDecode))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use riftpipe_core::security::identity::{Role, TrustLog};
+
+    fn snapshot_from_trust(trust: &TrustLog) -> BoardAuthSnapshot {
+        let board = BoardSecret::generate_bound([0x42; 32]);
+        let binding = BoardBinding::from_secret(&board);
+        let readable_devices = trust
+            .devices()
+            .into_iter()
+            .filter(|(_, role)| role.can_read())
+            .map(|(id, _)| id)
+            .collect();
+        BoardAuthSnapshot {
+            board_secret: board,
+            board_binding: binding,
+            cipher: board.mesh_cipher(),
+            is_restricted: true,
+            readable_devices,
+            active_epoch_gen: Some(1),
+            active_epoch_key: Some([0x11; 32]),
+            active_blobs: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn blob_auth_allows_admin_member_viewer_and_rejects_drop_and_unknown() {
+        let founder = DeviceKey::generate();
+        let member = DeviceKey::generate();
+        let viewer = DeviceKey::generate();
+        let dropper = DeviceKey::generate();
+        let stranger = DeviceKey::generate();
+
+        let mut trust = TrustLog::new();
+        trust.set_board(BoardBinding::legacy([0x42; 32]));
+        assert!(trust.apply(founder.genesis()));
+        assert!(trust.apply(founder.grant(member.id(), Role::Member, [1; 16])));
+        assert!(trust.apply(founder.grant(viewer.id(), Role::Viewer, [2; 16])));
+        assert!(trust.apply(founder.grant_drop(
+            dropper.id(),
+            "drop-aabbccdd/".to_string(),
+            [3; 16],
+        )));
+
+        let snap = snapshot_from_trust(&trust);
+        assert!(snap.can_read(&founder.id()), "Admin must be allowed to read blobs");
+        assert!(snap.can_read(&member.id()), "Member must be allowed to read blobs");
+        assert!(snap.can_read(&viewer.id()), "Viewer must be allowed to read blobs");
+        assert!(!snap.can_read(&dropper.id()), "Drop must be rejected from reading blobs");
+        assert!(!snap.can_read(&stranger.id()), "Unknown device must be rejected");
+    }
 }

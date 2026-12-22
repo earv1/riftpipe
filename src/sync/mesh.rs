@@ -1008,6 +1008,42 @@ pub enum HostCommand {
     },
 }
 
+/// Live grant notification delivered over [`RunOpts::grant_rx`] (for example from
+/// [`crate::security::invite::InviteHost`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantNotice {
+    pub device: riftpipe_core::security::identity::DeviceId,
+    pub role: riftpipe_core::security::identity::Role,
+    pub drop_prefix: Option<String>,
+}
+
+impl GrantNotice {
+    pub fn member(device: riftpipe_core::security::identity::DeviceId) -> Self {
+        Self {
+            device,
+            role: riftpipe_core::security::identity::Role::Member,
+            drop_prefix: None,
+        }
+    }
+
+    pub fn viewer(device: riftpipe_core::security::identity::DeviceId) -> Self {
+        Self {
+            device,
+            role: riftpipe_core::security::identity::Role::Viewer,
+            drop_prefix: None,
+        }
+    }
+
+    pub fn drop(device: riftpipe_core::security::identity::DeviceId, prefix: String) -> Self {
+        Self {
+            device,
+            role: riftpipe_core::security::identity::Role::Drop,
+            drop_prefix: Some(prefix),
+        }
+    }
+}
+
+
 /// Options for driving a mesh sync session via [`run_with`] or [`join_and_run_with_opts`].
 #[derive(Default)]
 pub struct RunOpts {
@@ -1027,10 +1063,10 @@ pub struct RunOpts {
     /// Optional cooperative shutdown watch channel. When the value becomes `true` (or the
     /// sender is dropped), the session exits cleanly just like [`Self::shutdown`].
     pub shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
-    /// Optional channel of newly approved [`riftpipe_core::security::identity::DeviceId`]s
+    /// Optional channel of newly approved [`GrantNotice`]s
     /// (for example from [`crate::security::invite::InviteHost`]). Grants are applied and
     /// broadcast immediately without waiting for the 1 s control-file poll tick.
-    pub grant_rx: Option<UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
+    pub grant_rx: Option<UnboundedReceiver<GrantNotice>>,
     /// Optional channel of live host-side admin commands (e.g. [`HostCommand::AttachServer`]
     /// from [`crate::sync::RestrictedHost::attach_server`]).
     pub host_cmd_rx: Option<UnboundedReceiver<HostCommand>>,
@@ -1183,7 +1219,7 @@ impl RunOpts {
     /// to apply and broadcast newly approved devices immediately.
     pub fn with_grant_rx(
         mut self,
-        rx: UnboundedReceiver<riftpipe_core::security::identity::DeviceId>,
+        rx: UnboundedReceiver<GrantNotice>,
     ) -> Self {
         self.grant_rx = Some(rx);
         self
@@ -1659,8 +1695,8 @@ async fn recv_wal_evict(rx: &mut Option<&mut UnboundedReceiver<String>>) -> Opti
 }
 
 async fn recv_grant(
-    rx: &mut Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
-) -> Option<riftpipe_core::security::identity::DeviceId> {
+    rx: &mut Option<&mut UnboundedReceiver<GrantNotice>>,
+) -> Option<GrantNotice> {
     match rx.as_mut() {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -1786,10 +1822,11 @@ fn build_board_auth_snapshot(
 ) -> BoardAuthSnapshot {
     let latest_slot = peer.epochs().and_then(|e| e.latest_known());
     let is_restricted = peer.mode() == AccessMode::Restricted || latest_slot.is_some();
-    let authorized_devices = peer
+    let readable_devices = peer
         .trust_log()
         .devices()
         .into_iter()
+        .filter(|(_, role)| role.can_read())
         .map(|(id, _)| id)
         .collect();
     let active_epoch_gen = latest_slot.map(|(seq, _)| seq);
@@ -1806,7 +1843,7 @@ fn build_board_auth_snapshot(
         board_binding: binding,
         cipher: board.mesh_cipher(),
         is_restricted,
-        authorized_devices,
+        readable_devices,
         active_epoch_gen,
         active_epoch_key,
         active_blobs,
@@ -2227,7 +2264,7 @@ async fn run_inner(
     wake_missing_secs: Option<u64>,
     state_dir_opt: Option<PathBuf>,
     shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
-    mut grant_rx: Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
+    mut grant_rx: Option<&mut UnboundedReceiver<GrantNotice>>,
     mut host_cmd_rx: Option<&mut UnboundedReceiver<HostCommand>>,
     path_filter: Option<riftpipe_core::sync::PathFilter>,
     large_file_threshold: Option<u64>,
@@ -2759,8 +2796,20 @@ async fn run_inner(
                         batch.push(id);
                     }
                 }
-                for id in batch {
-                    for m in peer.grant_device(id, dir) {
+                for notice in batch {
+                    let msgs = match (notice.role, notice.drop_prefix) {
+                        (riftpipe_core::security::identity::Role::Drop, Some(prefix)) => {
+                            peer.grant_drop(notice.device, prefix, dir)
+                        }
+                        (riftpipe_core::security::identity::Role::Drop, None) => {
+                            eprintln!(
+                                "[auth] grant_rx ignored Drop grant without prefix"
+                            );
+                            Vec::new()
+                        }
+                        (role, _) => peer.grant_with_role(notice.device, role, dir),
+                    };
+                    for m in msgs {
                         out.swarm(&m);
                     }
                 }

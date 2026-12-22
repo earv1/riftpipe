@@ -183,6 +183,35 @@ impl TreePeer {
         self.auth.device_id()
     }
 
+    /// This device's role in the trust log, if an identity is set and authorized.
+    pub fn my_role(&self) -> Option<Role> {
+        self.auth.my_role()
+    }
+
+    /// This device's assigned drop prefix, if it holds `Role::Drop`.
+    pub fn my_drop_prefix(&self) -> Option<&str> {
+        self.auth.my_drop_prefix()
+    }
+
+    /// Whether this device holds `Role::Drop` on this board.
+    pub fn is_drop(&self) -> bool {
+        self.auth.is_drop()
+    }
+
+    /// Whether this device holds `Role::Viewer` on this board.
+    pub fn is_viewer(&self) -> bool {
+        self.auth.is_viewer()
+    }
+
+    /// Whether this device may write to the board (full write or drop).
+    pub fn can_write(&self) -> bool {
+        self.auth.can_write()
+    }
+
+    /// Whether this device may read board content.
+    pub fn can_read(&self) -> bool {
+        self.auth.can_read()
+    }
     /// Re-sign our join request with display name `name` (`--name`; cleaned of
     /// control characters and capped). No-op without an identity.
     pub fn set_request_name(&mut self, name: &str) {
@@ -796,10 +825,11 @@ impl TreePeer {
         }
     }
 
-    /// Admin action on a live board: grant `id` as a Member and run the follow-ups
-    /// (on a restricted board: wrap it into the current epoch once its request is
-    /// known). Returns everything to broadcast.
-    pub(crate) fn grant_device(&mut self, id: [u8; 32], dir: &Path) -> Vec<MeshMsg> {
+    /// Admin action on a live board: grant `id` with `role` (`Admin`, `Member`, or `Viewer`)
+    /// and run the follow-ups (on a restricted board: wrap it into the current epoch once its
+    /// request is known). `Role::Drop` is rejected here — use [`grant_drop`](Self::grant_drop).
+    /// Returns everything to broadcast.
+    pub fn grant_with_role(&mut self, id: [u8; 32], role: Role, dir: &Path) -> Vec<MeshMsg> {
         if self.recovery_auth_blocked {
             return Vec::new();
         }
@@ -815,13 +845,53 @@ impl TreePeer {
             eprintln!("[auth] grant ignored: the founder is already the owner");
             return Vec::new();
         }
-        let Some(effects) = self.auth.grant(id, Role::Member, rand::random::<[u8; 16]>()) else {
+        if role == Role::Drop {
+            eprintln!("[auth] grant ignored: use grant_drop with a validated prefix for Role::Drop");
+            return Vec::new();
+        }
+        let Some(effects) = self.auth.grant(id, role, rand::random::<[u8; 16]>()) else {
             return Vec::new();
         };
-        eprintln!("[auth] granted device {} (Member)", hex32(&id));
+        eprintln!("[auth] granted device {} ({})", hex32(&id), role_str(role));
         let out = self.apply_auth_effects(effects, dir, false).swarm;
         self.save_auth(dir);
         out
+    }
+
+    /// Admin action on a live board: grant `id` `Role::Drop` scoped to `prefix` and run the
+    /// follow-ups (wrapping into the current epoch once its request is known).
+    /// Returns everything to broadcast.
+    pub fn grant_drop(&mut self, id: [u8; 32], prefix: String, dir: &Path) -> Vec<MeshMsg> {
+        if self.recovery_auth_blocked {
+            return Vec::new();
+        }
+        if self.auth.identity().is_none() {
+            eprintln!("[auth] grant_drop ignored: no device identity (not --restricted)");
+            return Vec::new();
+        }
+        if !self.auth.is_admin() {
+            eprintln!("[auth] grant_drop ignored: this device is not an Admin");
+            return Vec::new();
+        }
+        if self.auth.founder() == Some(id) {
+            eprintln!("[auth] grant_drop ignored: the founder is already the owner");
+            return Vec::new();
+        }
+        let Some(effects) = self.auth.grant_drop(id, prefix.clone(), rand::random::<[u8; 16]>()) else {
+            eprintln!("[auth] grant_drop ignored: invalid drop prefix for {}", hex32(&id));
+            return Vec::new();
+        };
+        eprintln!("[auth] granted device {} (drop prefix={prefix})", hex32(&id));
+        let out = self.apply_auth_effects(effects, dir, false).swarm;
+        self.save_auth(dir);
+        out
+    }
+
+    /// Admin action on a live board: grant `id` as a Member and run the follow-ups
+    /// (on a restricted board: wrap it into the current epoch once its request is
+    /// known). Returns everything to broadcast.
+    pub(crate) fn grant_device(&mut self, id: [u8; 32], dir: &Path) -> Vec<MeshMsg> {
+        self.grant_with_role(id, Role::Member, dir)
     }
 
     /// Admin action (`riftpipe access <dir> <mode>`, `connect --accept --access`): sign an

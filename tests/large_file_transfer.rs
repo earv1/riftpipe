@@ -1147,7 +1147,7 @@ async fn corrupt_chunk_rejected_and_target_remains_uncorrupted() {
                 board_binding: binding,
                 cipher: board.mesh_cipher(),
                 is_restricted: false,
-                authorized_devices: Default::default(),
+                readable_devices: Default::default(),
                 active_epoch_gen: None,
                 active_epoch_key: None,
                 active_blobs,

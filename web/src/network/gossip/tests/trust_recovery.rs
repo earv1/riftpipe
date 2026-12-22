@@ -198,6 +198,7 @@ async fn creator_bound_stray_claim_rejected_on_third_device() {
     let stray = Accepted {
         apply: vec![],
         read_only: vec![],
+        drop_sync: vec![],
         send: vec![
             MeshMsg::Trust(b_key.bound_genesis(&binding.topic, None)),
             MeshMsg::Trust(b_key.genesis()),
@@ -208,6 +209,7 @@ async fn creator_bound_stray_claim_rejected_on_third_device() {
     let creator_claim = Accepted {
         apply: vec![],
         read_only: vec![],
+        drop_sync: vec![],
         send: vec![MeshMsg::Trust(a_key.bound_genesis(&binding.topic, None))],
         send_full_state: false,
         auth_changed: false,
@@ -501,6 +503,7 @@ async fn creator_bound_passkey_claim_roles() {
             let acc = Accepted {
                 apply: vec![],
                 read_only: vec![],
+                drop_sync: vec![],
                 send: entries.into_iter().map(MeshMsg::Trust).collect(),
                 send_full_state: false,
                 auth_changed: false,

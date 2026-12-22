@@ -40,6 +40,8 @@ pub(super) struct Accepted {
     pub(super) apply: Vec<SyncMsg>,
     /// Read requests from a reader that may not write: answered via Syncer::receive_untrusted_read, never applied.
     pub(super) read_only: Vec<SyncMsg>,
+    /// Create/append-only writes from a `Role::Drop` peer: applied via `Syncer::receive_drop`, never deleting or replying.
+    pub(super) drop_sync: Vec<SyncMsg>,
     pub(super) send: Vec<MeshMsg>,
     pub(super) send_full_state: bool,
     pub(super) auth_changed: bool,
@@ -49,6 +51,7 @@ impl Accepted {
     pub(super) fn merge(&mut self, o: Accepted) {
         self.apply.extend(o.apply);
         self.read_only.extend(o.read_only);
+        self.drop_sync.extend(o.drop_sync);
         self.send.extend(o.send);
         self.send_full_state |= o.send_full_state;
         self.auth_changed |= o.auth_changed;
@@ -224,6 +227,7 @@ impl Auth {
         Accepted {
             apply: effects.admitted_sync.into_iter().map(|(m, _)| m).collect(),
             read_only: effects.read_only_sync.into_iter().map(|(m, _)| m).collect(),
+            drop_sync: effects.drop_sync.into_iter().map(|(m, _)| m).collect(),
             send: effects.send.into_iter().map(|(_, m)| m).collect(),
             send_full_state: effects.writes_unheld,
             auth_changed: effects.auth_changed,
@@ -351,7 +355,22 @@ impl Auth {
     /// current epoch if we know its encryption key. Returns what to broadcast.
     #[cfg(test)]
     pub(super) fn make_grant(&mut self, device: [u8; 32]) -> Option<Accepted> {
-        let effects = self.session.grant(device, Role::Member, Self::fresh_nonce())?;
+        self.grant_role(device, Role::Member)
+    }
+
+    /// Grant `device` a specific `role` (`Admin`, `Member`, or `Viewer`) and wrap it
+    /// into the current epoch if we know its encryption key.
+    #[cfg(test)]
+    pub(super) fn grant_role(&mut self, device: [u8; 32], role: Role) -> Option<Accepted> {
+        let effects = self.session.grant(device, role, Self::fresh_nonce())?;
+        Some(self.apply_effects(effects))
+    }
+
+    /// Grant `device` `Role::Drop` restricted to canonical directory `prefix` and wrap
+    /// it into the current epoch if we know its encryption key.
+    #[cfg(test)]
+    pub(super) fn grant_drop(&mut self, device: [u8; 32], prefix: String) -> Option<Accepted> {
+        let effects = self.session.grant_drop(device, prefix, Self::fresh_nonce())?;
         Some(self.apply_effects(effects))
     }
 

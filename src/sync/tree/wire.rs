@@ -120,7 +120,9 @@ impl TreePeer {
         pace_bulk: bool,
     ) -> Outbound {
         self.report_notices(&effects.notices, Some(dir));
-        let has_content = !effects.admitted_sync.is_empty() || !effects.read_only_sync.is_empty();
+        let has_content = !effects.admitted_sync.is_empty()
+            || !effects.read_only_sync.is_empty()
+            || !effects.drop_sync.is_empty();
         if is_content || has_content {
             let defer = self.defer_conflicts_for(None);
             self.syncer.set_defer_conflicts(defer);
@@ -167,6 +169,10 @@ impl TreePeer {
                 out.resync_request |= ob.resync_request;
                 out.author = ob.author;
             }
+            for (inner, author) in effects.drop_sync {
+                self.apply_drop_and_persist(inner, dir);
+                out.author = Some(author);
+            }
             out.swarm.extend(effects.send.into_iter().map(|(_, m)| m));
             return out;
         }
@@ -188,6 +194,9 @@ impl TreePeer {
                 out.state_digest = ob.state_digest;
             }
             out.resync_request |= ob.resync_request;
+        }
+        for (inner, _author) in effects.drop_sync {
+            self.apply_drop_and_persist(inner, dir);
         }
         out.swarm.extend(effects.send.into_iter().map(|(_, m)| m));
         if effects.writes_unheld {
