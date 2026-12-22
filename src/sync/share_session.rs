@@ -976,7 +976,7 @@ impl ShareHostSession {
     pub async fn wait_exit(&mut self) -> Result<()> {
         match &mut self.backend {
             HostBackend::Restricted(h) => h.wait_exit().await,
-            HostBackend::DropBox(_) => std::future::pending().await,
+            HostBackend::DropBox(d) => d.wait_exit().await,
         }
     }
 

@@ -40,12 +40,14 @@ use crate::security::invite::{
     create_invite_with_opts, list_live_invites, load_auth_session, revoke_invite_on_disk,
     CreateInviteOpts, InviteHost, InviteHostConfig, InviteSummary, PendingInviteRequest,
 };
+use crate::sync::control;
 use crate::sync::layout::{ContentTarget, StateLayout};
 use crate::sync::mesh::{
     self, check_restricted_resume, encode_ticket, found_restricted_host, load_or_create_device,
     load_or_create_host, read_auth_mark, HostFile, RunOpts,
 };
 use crate::sync::mesh_node::MeshNode;
+use crate::sync::status::SyncTracker;
 use crate::sync::tree::{atomic_write, TreePeer};
 
 const DROP_CHANNELS_DIR: &str = "drop_channels";
@@ -171,6 +173,18 @@ pub struct DropBoxHost {
     channels: HashMap<InviteId, DropChannel>,
     pending_by_channel: Arc<Mutex<HashMap<InviteId, Vec<PendingInviteRequest>>>>,
     requests_tx: Arc<watch::Sender<Vec<PendingInviteRequest>>>,
+    host_shutdown_tx: watch::Sender<bool>,
+    control_task: Option<JoinHandle<Result<()>>>,
+    sync_tracker: Option<SyncTracker>,
+}
+
+impl Drop for DropBoxHost {
+    fn drop(&mut self) {
+        let _ = self.host_shutdown_tx.send(true);
+        if let Some(t) = self.control_task.take() {
+            t.abort();
+        }
+    }
 }
 
 impl DropBoxHost {
@@ -193,6 +207,39 @@ impl DropBoxHost {
         layout.ensure_state_dir().map_err(anyerr)?;
         std::fs::create_dir_all(Self::channels_root(layout.state_dir())).map_err(anyerr)?;
 
+        let mut sync_tracker = SyncTracker::start(
+            layout.state_dir(),
+            control::lock_peer(layout.state_dir()),
+            control::unix_now_secs(),
+            0,
+            None,
+        );
+        sync_tracker.save();
+
+        let (host_shutdown_tx, mut host_shutdown_rx) = watch::channel(false);
+        let mut host_control = control::Control::open(layout.state_dir());
+        let control_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = host_shutdown_rx.changed() => {
+                        if changed.is_err() || *host_shutdown_rx.borrow() {
+                            return Ok(());
+                        }
+                    }
+                    _ = tick.tick() => {
+                        for cmd in host_control.poll() {
+                            if matches!(cmd, control::Command::Stop) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         let (requests_tx, _requests_rx) = watch::channel(Vec::new());
         let mut this = Self {
             node,
@@ -205,6 +252,9 @@ impl DropBoxHost {
             channels: HashMap::new(),
             pending_by_channel: Arc::new(Mutex::new(HashMap::new())),
             requests_tx: Arc::new(requests_tx),
+            host_shutdown_tx,
+            control_task: Some(control_task),
+            sync_tracker: Some(sync_tracker),
         };
 
         // Reload persisted drop channels on resume.
@@ -590,13 +640,33 @@ impl DropBoxHost {
         pairs
     }
 
+    /// Wait until this host exits on its own (for example, after
+    /// [`crate::sync::control::Command::Stop`] is written to `.riftpipe-control`).
+    /// Cancellation-safe across `tokio::select!`.
+    pub async fn wait_exit(&mut self) -> Result<()> {
+        let Some(task) = self.control_task.as_mut() else {
+            return Ok(());
+        };
+        let out = task.await;
+        self.control_task = None;
+        match out {
+            Ok(res) => res,
+            Err(e) => Err(anyerr(format!("dropbox control task panicked: {e}"))),
+        }
+    }
+
     /// Cooperatively shut down all drop channel [`InviteHost`]s and mesh sync loops
     /// while leaving the shared [`MeshNode`] alive.
     pub async fn shutdown(mut self) {
+        let _ = self.host_shutdown_tx.send(true);
+        if let Some(task) = self.control_task.take() {
+            let _ = task.await;
+        }
         let drained: Vec<DropChannel> = self.channels.drain().map(|(_, ch)| ch).collect();
         for ch in drained {
             ch.shutdown().await;
         }
+        drop(self.sync_tracker.take());
     }
 }
 
@@ -866,6 +936,78 @@ mod tests {
         })
         .await
         .expect("resume test timed out");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn dropbox_host_wait_exit_and_control_stop_are_cancellation_safe() {
+        let root = temp_dir("control-stop");
+        let target = root.join("inbox");
+        let state = root.join("state");
+        std::fs::create_dir_all(&target).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (relay_server, relay_url) = local_relay().await;
+            let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
+            let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
+            let node = MeshNode::bind(MeshNodeConfig {
+                secret_key: None,
+                discovery,
+                iroh_net: Some(iroh_net),
+                relay_only: false,
+                allowed_relays: Vec::new(),
+                online_timeout: Duration::from_secs(5),
+            })
+            .await
+            .expect("bind MeshNode");
+
+            let mut cfg = DropBoxHostConfig::new(target.clone());
+            cfg.state_dir = Some(state.clone());
+            let mut host = DropBoxHost::start(node.clone(), cfg)
+                .await
+                .expect("start DropBoxHost");
+
+            assert!(
+                control::peer_running(&state),
+                "DropBoxHost must hold the top-level peer lock while running"
+            );
+
+            // Cancel a first wait_exit() future via tokio::select!.
+            tokio::select! {
+                res = host.wait_exit() => {
+                    panic!("wait_exit should not resolve before stop: {res:?}");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+            }
+
+            // Subsequent wait_exit() must still wait rather than resolving early.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), host.wait_exit())
+                    .await
+                    .is_err(),
+                "cancelled wait_exit must not resolve early"
+            );
+
+            // Request stop via .riftpipe-control and verify wait_exit completes cleanly.
+            control::request_stop(&state).expect("request_stop");
+            tokio::time::timeout(Duration::from_secs(5), host.wait_exit())
+                .await
+                .expect("wait_exit should complete after Command::Stop")
+                .expect("wait_exit should return Ok(())");
+
+            host.shutdown().await;
+            assert!(
+                !control::peer_running(&state),
+                "DropBoxHost::shutdown must release the top-level peer lock"
+            );
+
+            node.shutdown().await;
+            relay_server.shutdown().await.ok();
+            drop(pkarr);
+        })
+        .await
+        .expect("control-stop test timed out");
 
         std::fs::remove_dir_all(&root).ok();
     }
