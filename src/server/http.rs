@@ -3102,4 +3102,198 @@ mod tests {
         handle.abort();
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[tokio::test]
+    async fn viewer_and_drop_wake_enforcement_and_admin_endpoints_reject_non_admin() {
+        let d = temp_dir("viewer-drop-wake");
+        let cfg = ServerConfig::new(TEST_ADMIN_TOKEN.to_string()).unwrap();
+        let mgr = Arc::new(RecordingWakeManager::new());
+        let (base, state, handle) = spawn_test_server(&d, cfg, mgr.clone()).await;
+        let client = reqwest::Client::new();
+
+        let founder = DeviceKey::from_seed(&[0x61; 32]);
+        let viewer = DeviceKey::from_seed(&[0x62; 32]);
+        let dropper = DeviceKey::from_seed(&[0x63; 32]);
+        let stranger = DeviceKey::from_seed(&[0x64; 32]);
+        let board = BoardSecret::CreatorBound {
+            nonce: [0x65; 32],
+            creator: founder.id(),
+        };
+        let topic = board.topic();
+        let (_, host_bytes, _) = make_peer_addr();
+        let ticket_str = ticket::encode(&board, &host_bytes, &[]).unwrap();
+        let genesis = founder.bound_genesis(&topic, None);
+        let grant_viewer = founder.grant(viewer.id(), Role::Viewer, [1; 16]);
+        let grant_drop = founder.grant_drop(dropper.id(), "drop-aabbccdd/".to_string(), [2; 16]);
+
+        // Admin endpoint rejects missing/wrong bearer token (Viewer/Drop cannot call Admin endpoints).
+        let r_unauth = client
+            .post(format!("{base}/admin/boards"))
+            .json(&serde_json::json!({
+                "ticket": ticket_str,
+                "claimed": true,
+                "trust_entries": [&genesis, &grant_viewer, &grant_drop],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r_unauth.status() == StatusCode::UNAUTHORIZED
+                || r_unauth.status() == StatusCode::FORBIDDEN
+        );
+
+        // Enroll claimed board with Viewer + Drop trust entries.
+        let r_enroll = client
+            .post(format!("{base}/admin/boards"))
+            .header("Authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .json(&serde_json::json!({
+                "ticket": ticket_str,
+                "claimed": true,
+                "trust_entries": [&genesis, &grant_viewer, &grant_drop],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_enroll.status(), 200);
+
+        // Verify persisted metadata preserves GrantDrop alongside Viewer grant.
+        let (mut meta, meta_etag) = state.store().load_meta(&board).await.unwrap();
+        let persisted_trust = verify_trust_log(&board, &meta.trust, false).unwrap();
+        assert_eq!(persisted_trust.role(&viewer.id()), Some(Role::Viewer));
+        assert_eq!(persisted_trust.role(&dropper.id()), Some(Role::Drop));
+        assert_eq!(persisted_trust.drop_prefix(&dropper.id()), Some("drop-aabbccdd/"));
+
+        let srv_ep = state.endpoint_id_bytes();
+        let now_secs = current_time_ms() / 1000;
+        let (_, peer_bytes, peer_b64) = make_peer_addr();
+
+        // Pre-seed window (`auth_caught_up = false`): Viewer and Drop wakes are rejected (401).
+        for (idx, key) in [(10u8, &viewer), (11u8, &dropper)] {
+            let auth = sign_wake_device(
+                key,
+                &topic,
+                &srv_ep,
+                now_secs,
+                [idx; 16],
+                &peer_bytes,
+                WakeReason::Catchup,
+            );
+            let r = client
+                .post(format!("{base}/wake"))
+                .json(&make_wake_json(
+                    topic,
+                    now_secs,
+                    [idx; 16],
+                    &peer_b64,
+                    WakeReason::Catchup,
+                    auth,
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 401, "pre-seed wake must reject non-Admin");
+        }
+
+        // Mark `auth_caught_up = true` in both storage and the in-memory meta cache.
+        let now_ms = current_time_ms();
+        meta.auth_caught_up = true;
+        let srv_dk = state.identity().device_key();
+        let committed = state
+            .store()
+            .commit_state(&board, &srv_dk, meta, Some(meta_etag), None, false, now_ms)
+            .await
+            .unwrap();
+        state
+            .update_cached_meta(topic, committed.meta, committed.meta_etag)
+            .await;
+        // Post-catchup: Viewer can wake the pod (200).
+        let viewer_auth = sign_wake_device(
+            &viewer,
+            &topic,
+            &srv_ep,
+            now_secs,
+            [20; 16],
+            &peer_bytes,
+            WakeReason::Catchup,
+        );
+        let r_viewer = client
+            .post(format!("{base}/wake"))
+            .json(&make_wake_json(
+                topic,
+                now_secs,
+                [20; 16],
+                &peer_b64,
+                WakeReason::Catchup,
+                viewer_auth,
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_viewer.status(), 200, "Viewer must be allowed to wake caught-up board");
+
+        // Post-catchup: Drop peer can wake the pod (200) (coalesced while active).
+        mgr.active.store(true, Ordering::SeqCst);
+        let drop_auth = sign_wake_device(
+            &dropper,
+            &topic,
+            &srv_ep,
+            now_secs,
+            [21; 16],
+            &peer_bytes,
+            WakeReason::Catchup,
+        );
+        let r_drop = client
+            .post(format!("{base}/wake"))
+            .json(&make_wake_json(
+                topic,
+                now_secs,
+                [21; 16],
+                &peer_b64,
+                WakeReason::Catchup,
+                drop_auth,
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_drop.status(), 200, "Drop peer must be allowed to wake caught-up board");
+
+        // Unknown stranger is still rejected (401).
+        let stranger_auth = sign_wake_device(
+            &stranger,
+            &topic,
+            &srv_ep,
+            now_secs,
+            [22; 16],
+            &peer_bytes,
+            WakeReason::Catchup,
+        );
+        let r_stranger = client
+            .post(format!("{base}/wake"))
+            .json(&make_wake_json(
+                topic,
+                now_secs,
+                [22; 16],
+                &peer_b64,
+                WakeReason::Catchup,
+                stranger_auth,
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_stranger.status(), 401, "unknown device must be rejected");
+
+        // Admin delete endpoint without admin bearer token is rejected.
+        let r_del = client
+            .delete(format!("{base}/admin/boards/{}", HEXLOWER.encode(&topic)))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r_del.status() == StatusCode::UNAUTHORIZED
+                || r_del.status() == StatusCode::FORBIDDEN
+        );
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
