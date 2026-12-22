@@ -45,21 +45,19 @@ thread_local! {
 
 /// Scope the path API to board `topic` (on connect).
 pub(crate) fn set_active_board(topic: [u8; 32]) {
-    let prev_board = ACTIVE_BOARD.with(|board| {
+    let switched = ACTIVE_BOARD.with(|board| {
         let current = board.get();
         if current.is_some_and(|active| active.topic == topic) {
             return None;
         }
-        let prev = current
-            .map(|active| active.topic)
-            .unwrap_or_else(crate::sync::tree_sync::page_board_topic);
+        let prev = current.map(|active| active.topic);
         // A return to a previously opened topic is a new activation.
         let generation = current.map_or(1, |active| active.generation.wrapping_add(1));
         board.set(Some(BoardActivation { topic, generation }));
-        (prev != topic).then_some(prev)
+        Some(prev)
     });
-    if let Some(prev) = prev_board {
-        crate::storage::capture::on_board_switch(Some(prev), topic);
+    if let Some(prev) = switched {
+        crate::storage::capture::on_board_switch(prev, topic);
     }
 }
 

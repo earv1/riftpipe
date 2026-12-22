@@ -59,7 +59,8 @@ pub use capture::{
     CaptureValue, CapturedEvent, MarkdownOptions, MarkdownSnapshot, RecordSnapshot, Snapshot,
     KIND_FILE_CREATE, KIND_FILE_DELETE, KIND_FILE_UPDATE, KIND_RECORD_CREATE, KIND_RECORD_DELETE,
     KIND_RECORD_UPDATE, MAX_FIELDS_PER_EVENT, MAX_FRONTMATTER_BYTES, MAX_HEADING_CHARS,
-    MAX_KV_TOML_BYTES, MAX_SECTIONS, MAX_SECTION_CHARS, MAX_VALUE_CHARS,
+    MAX_KV_TOML_BYTES, MAX_LIST_ITEMS, MAX_LIST_ITEM_CHARS, MAX_SECTIONS, MAX_SECTION_CHARS,
+    MAX_VALUE_CHARS,
 };
 pub use checkpoint::{CommittedOffset, ConsumerCheckpoint, CHECKPOINT_VERSION};
 pub use confirm::{PathConfirm, PeerSyncConfirm, SyncConfirmSnapshot, SyncConfirmTracker};

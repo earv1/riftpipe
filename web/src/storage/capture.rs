@@ -25,6 +25,18 @@ pub(crate) fn scope_hex(topic: &[u8; 32]) -> String {
     topic.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Decode a 64-char hex scope identifier back into a 32-byte board topic.
+pub(crate) fn parse_scope_hex(scope: &str) -> Option<[u8; 32]> {
+    if scope.len() != 64 || !scope.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&scope[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 /// Pure, browser-independent capture shell state (unit-testable without DOM/OPFS).
 #[derive(Debug, Default)]
 pub(crate) struct CaptureRuntime {
@@ -134,23 +146,46 @@ impl CaptureRuntime {
         self.coalescer.flush_scope(scope)
     }
 
-    /// Flush `prev_scope` (if any) — including any buffered events in an open
-    /// batch — drop all pending entries/batches outside `new_scope`, and
-    /// invalidate any armed timer so pending entries never leak across boards.
+    /// Flush `prev_scope` (if `Some`), or any pending other scopes already in the coalescer
+    /// (when `prev_scope` is `None`), including any buffered events in open batches. Drops all
+    /// pending entries/batches outside `new_scope`, and invalidates any armed timer when a
+    /// switch/flush occurred so pending entries never leak across boards.
     pub(crate) fn switch_scope(
         &mut self,
         prev_scope: Option<&str>,
         new_scope: &str,
-    ) -> Vec<CapturedEvent> {
-        self.timer_gen = self.timer_gen.wrapping_add(1);
-        self.armed_due_ms = None;
-        let flushed = prev_scope
-            .map(|prev| {
+    ) -> Vec<(String, Vec<CapturedEvent>)> {
+        let mut flushed = Vec::new();
+        match prev_scope {
+            Some(prev) => {
+                self.timer_gen = self.timer_gen.wrapping_add(1);
+                self.armed_due_ms = None;
                 let mut events = self.coalescer.drain_batches(prev);
                 events.extend(self.coalescer.flush_scope(prev));
-                events
-            })
-            .unwrap_or_default();
+                if !events.is_empty() {
+                    flushed.push((prev.to_string(), events));
+                }
+            }
+            None => {
+                let other_scopes: Vec<String> = self
+                    .coalescer
+                    .pending_scopes()
+                    .into_iter()
+                    .filter(|scope| scope != new_scope)
+                    .collect();
+                if !other_scopes.is_empty() {
+                    self.timer_gen = self.timer_gen.wrapping_add(1);
+                    self.armed_due_ms = None;
+                    for scope in other_scopes {
+                        let mut events = self.coalescer.drain_batches(&scope);
+                        events.extend(self.coalescer.flush_scope(&scope));
+                        if !events.is_empty() {
+                            flushed.push((scope, events));
+                        }
+                    }
+                }
+            }
+        }
         self.coalescer.drop_other_scopes(new_scope);
         flushed
     }
@@ -259,20 +294,27 @@ pub(crate) async fn after_delete(board: [u8; 32], rel_path: &str, before: Option
 
 /// Called by [`crate::storage::opfs::set_active_board`] whenever the active board changes.
 ///
-/// Flushes all pending unsettled entries for `prev_board` directly into `prev_board`'s
-/// event log (never into `new_board`), drops any remaining state for non-active scopes,
-/// and invalidates any pending settle timer.
+/// Flushes all pending unsettled entries and open batches for `prev_board` (or any pending
+/// non-`new_board` scopes when `prev_board` is `None`) directly into each flushed board's
+/// event log (never into `new_board`), drops any remaining state for non-active scopes, and
+/// invalidates any pending settle timer.
 pub(crate) fn on_board_switch(prev_board: Option<[u8; 32]>, new_board: [u8; 32]) {
     let prev_scope = prev_board.as_ref().map(scope_hex);
     let new_scope = scope_hex(&new_board);
-    let flushed = RUNTIME.with(|rt| {
+    let flushed_by_scope = RUNTIME.with(|rt| {
         rt.borrow_mut()
             .switch_scope(prev_scope.as_deref(), &new_scope)
     });
-    if let Some(prev) = prev_board {
-        for ev in flushed {
-            let data = event_data_value(&ev);
-            crate::storage::events::log_on_board(prev, &ev.log_dir, ev.kind, data);
+    for (scope, events) in flushed_by_scope {
+        let board = match prev_board {
+            Some(prev) if prev_scope.as_deref() == Some(scope.as_str()) => Some(prev),
+            _ => parse_scope_hex(&scope),
+        };
+        if let Some(board) = board {
+            for ev in events {
+                let data = event_data_value(&ev);
+                crate::storage::events::log_on_board(board, &ev.log_dir, ev.kind, data);
+            }
         }
     }
 }
@@ -418,8 +460,10 @@ mod tests {
         // Switching board before gen2 fires flushes board-a and invalidates gen2.
         let flushed = rt.switch_scope(Some("board-a"), "board-b");
         assert_eq!(flushed.len(), 1);
-        assert_eq!(flushed[0].kind, KIND_FILE_UPDATE);
-        assert_eq!(flushed[0].path, "tickets/tk_1/card.md");
+        assert_eq!(flushed[0].0, "board-a");
+        assert_eq!(flushed[0].1.len(), 1);
+        assert_eq!(flushed[0].1[0].kind, KIND_FILE_UPDATE);
+        assert_eq!(flushed[0].1[0].path, "tickets/tk_1/card.md");
 
         // Stale timer gen2 is ignored when it fires later on board-b.
         assert!(rt.on_timer_fire(gen2, "board-b", 3000).is_none());
@@ -490,15 +534,92 @@ mod tests {
         );
 
         let flushed = rt.switch_scope(Some("board-a"), "board-b");
-        assert_eq!(flushed.len(), 2);
-        assert_eq!(flushed[0].path, "tickets/tk_2/row.toml");
-        assert_eq!(flushed[0].batch.as_deref(), Some(tok.as_str()));
-        assert_eq!(flushed[1].path, "tickets/tk_1/card.md");
-        assert_eq!(flushed[1].batch, None);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].0, "board-a");
+        assert_eq!(flushed[0].1.len(), 2);
+        assert_eq!(flushed[0].1[0].path, "tickets/tk_2/row.toml");
+        assert_eq!(flushed[0].1[0].batch.as_deref(), Some(tok.as_str()));
+        assert_eq!(flushed[0].1[1].path, "tickets/tk_1/card.md");
+        assert_eq!(flushed[0].1[1].batch, None);
 
         // Ending the old batch after switching produces nothing.
         assert!(rt.end_batch("board-a", &tok).is_empty());
         assert!(rt.end_batch("board-b", &tok).is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn switch_scope_prev_none_empty_is_noop() {
+        let mut rt = CaptureRuntime::new();
+        rt.configure_json(SAMPLE_CONFIG).unwrap();
+        let new_board = [0xab; 32];
+        let new_scope = scope_hex(&new_board);
+        assert!(rt.switch_scope(None, &new_scope).is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn switch_scope_prev_none_flushes_pending_pre_connect_scope() {
+        let mut rt = CaptureRuntime::new();
+        rt.configure_json(SAMPLE_CONFIG).unwrap();
+        let pre_board = [0x11; 32];
+        let new_board = [0x22; 32];
+        let pre_scope = scope_hex(&pre_board);
+        let new_scope = scope_hex(&new_board);
+
+        // Pending unsettled write + open batch on pre-connect scope.
+        assert!(matches!(
+            rt.record_write(
+                &pre_scope,
+                "tickets/tk_1/card.md",
+                Some(b"# Old\n"),
+                b"# Pre-connect\n",
+                1000,
+            ),
+            CaptureAction::ScheduleWake(_)
+        ));
+        let (gen, _) = rt.plan_timer(&pre_scope, 1000).expect("timer armed");
+        let tok = rt.begin_batch(&pre_scope);
+        assert_eq!(
+            rt.record_write(
+                &pre_scope,
+                "tickets/tk_2/row.toml",
+                None,
+                b"column = \"Todo\"\n",
+                1010,
+            ),
+            CaptureAction::None
+        );
+
+        // Also stage a pending entry already on new_scope; it must be retained.
+        assert!(matches!(
+            rt.record_write(
+                &new_scope,
+                "tickets/tk_3/card.md",
+                None,
+                b"# New board\n",
+                1020,
+            ),
+            CaptureAction::ScheduleWake(_)
+        ));
+
+        let flushed = rt.switch_scope(None, &new_scope);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].0, pre_scope);
+        assert_eq!(parse_scope_hex(&flushed[0].0), Some(pre_board));
+        assert_eq!(flushed[0].1.len(), 2);
+        assert_eq!(flushed[0].1[0].path, "tickets/tk_2/row.toml");
+        assert_eq!(flushed[0].1[0].batch.as_deref(), Some(tok.as_str()));
+        assert_eq!(flushed[0].1[1].path, "tickets/tk_1/card.md");
+        assert_eq!(flushed[0].1[1].batch, None);
+
+        // Armed timer from pre-connect scope was invalidated, and new_scope entry remains.
+        assert!(rt.on_timer_fire(gen, &new_scope, 3000).is_none());
+        let remaining = rt.flush_scope(&new_scope);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, "tickets/tk_3/card.md");
+
+        // parse_scope_hex rejects malformed scope strings.
+        assert_eq!(parse_scope_hex("short"), None);
+        assert_eq!(parse_scope_hex(&"z".repeat(64)), None);
     }
     async fn read_active_events() -> Vec<serde_json::Value> {
         let raw = crate::storage::events::read_events(Some(String::new())).await;
