@@ -1829,9 +1829,11 @@ impl WakeCoordinator {
                     if !dirty && !attached_wake_waiting {
                         continue;
                     }
+                    let blobs_settled =
+                        in_flight_blobs.is_empty() && peer.pending_blobs().is_empty();
                     let quiet = last_quiet_reset.elapsed() >= grace
                         && last_request_msg_at.is_none_or(|t| t.elapsed() >= grace);
-                    if !quiet || !out.drained() {
+                    if !quiet || !blobs_settled || !out.drained() {
                         continue;
                     }
                     let neighbors: Vec<[u8; 32]> =

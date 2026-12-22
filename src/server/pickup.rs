@@ -225,6 +225,12 @@ impl From<StorageError> for PickupStoreError {
 }
 
 /// Server-side zero-knowledge pickup store backed by [`Storage`] and [`StorageCrypto`].
+///
+/// # Lock-ordering invariant
+/// Whenever both a per-pickup lock and `index_lock` are needed, `pickup_lock(id)` MUST be
+/// acquired BEFORE `index_lock` (never `index_lock` -> `pickup_lock`). `reap_expired`
+/// snapshots the index under `index_lock`, drops `index_lock`, and then acquires each
+/// `pickup_lock(id)` before taking `index_lock` again to prune the entry.
 pub struct PickupStore {
     storage: Arc<dyn Storage>,
     crypto: StorageCrypto,
@@ -858,29 +864,27 @@ impl PickupStore {
     }
 
     /// Reap all expired or exhausted-with-expired-leases pickups from storage and the index.
+    ///
+    /// Preserves the canonical `pickup_lock(id) -> index_lock` lock hierarchy by snapshotting
+    /// the index, releasing `index_lock`, and then re-verifying and deleting each candidate
+    /// under its own `pickup_lock(id)` before updating the index.
     pub async fn reap_expired(&self, now_ms: u64) -> usize {
-        let _index_guard = self.index_lock.lock().await;
-        let Ok((mut index, index_etag)) = self.load_index().await else {
-            return 0;
+        let snapshot: Vec<(String, PickupIndexEntry)> = {
+            let _index_guard = self.index_lock.lock().await;
+            let Ok((index, _)) = self.load_index().await else {
+                return 0;
+            };
+            index
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
         };
 
-        let snapshot: Vec<(String, PickupIndexEntry)> = index
-            .entries
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        let mut removed_ids = Vec::new();
+        let mut reaped = 0usize;
         for (pickup_id_hex, entry) in snapshot {
             let lock = self.pickup_lock(&pickup_id_hex);
             let _guard = lock.lock().await;
-
-            if entry.expires_at_ms <= now_ms {
-                self.delete_pickup_objects_from_index(&pickup_id_hex, &entry)
-                    .await;
-                removed_ids.push(pickup_id_hex);
-                continue;
-            }
 
             let meta_key = pickup_meta_key(&pickup_id_hex);
             match self
@@ -901,38 +905,46 @@ impl PickupStore {
                         if meta.expires_at_ms <= now_ms
                             || (meta.remaining_uses == Some(0) && all_leases_expired)
                         {
-                            self.delete_pickup_objects(&meta).await;
-                            removed_ids.push(pickup_id_hex);
+                            self.delete_pickup_internal(&meta).await;
+                            reaped += 1;
                         }
                     }
                 }
                 Err(StorageError::NotFound) => {
                     self.delete_pickup_objects_from_index(&pickup_id_hex, &entry)
                         .await;
-                    removed_ids.push(pickup_id_hex);
+                    if self.remove_index_entry(&pickup_id_hex).await {
+                        reaped += 1;
+                    }
                 }
                 Err(_) => {}
             }
         }
 
-        let reaped = removed_ids.len();
-        if reaped > 0 {
-            for id in &removed_ids {
-                index.entries.remove(id);
-            }
-            let _ = self.save_index_bulk(index, index_etag, &removed_ids).await;
-        }
         reaped
     }
 
+    /// Delete all objects for `meta` and remove its index entry.
+    /// Caller MUST hold `pickup_lock(&meta.pickup_id_hex)` and MUST NOT hold `index_lock`.
     async fn delete_pickup_internal(&self, meta: &PickupMetaV1) {
         self.delete_pickup_objects(meta).await;
+        let _ = self.remove_index_entry(&meta.pickup_id_hex).await;
+    }
+
+    /// Remove a single entry from `PickupIndexV1` if present.
+    /// Caller MUST hold `pickup_lock(pickup_id_hex)` and MUST NOT hold `index_lock`.
+    async fn remove_index_entry(&self, pickup_id_hex: &str) -> bool {
         let _index_guard = self.index_lock.lock().await;
         if let Ok((index, etag)) = self.load_index().await {
+            if !index.entries.contains_key(pickup_id_hex) {
+                return false;
+            }
             let _ = self
-                .save_index_with_entry(index, etag, meta.pickup_id_hex.clone(), None)
+                .save_index_with_entry(index, etag, pickup_id_hex.to_string(), None)
                 .await;
+            return true;
         }
+        false
     }
 
     async fn delete_pickup_objects(&self, meta: &PickupMetaV1) {
@@ -1024,48 +1036,6 @@ impl PickupStore {
                 None => {
                     index.entries.remove(&pickup_id_hex);
                 }
-            }
-            let sealed = self.crypto.seal(
-                PICKUP_INDEX_KEY,
-                &index,
-                MAX_PICKUP_INDEX_DECODED,
-                MAX_PICKUP_INDEX_COMPRESSED,
-            )?;
-            let put_res = match &etag {
-                Some(cur_etag) => {
-                    self.storage
-                        .put_if_match(PICKUP_INDEX_KEY, sealed, cur_etag)
-                        .await
-                }
-                None => self.storage.put_if_absent(PICKUP_INDEX_KEY, sealed).await,
-            };
-            match put_res {
-                Ok(_) => return Ok(()),
-                Err(StorageError::PreconditionFailed)
-                    if attempt + 1 < MAX_INDEX_CAS_RETRIES =>
-                {
-                    let (refreshed, refreshed_etag) = self.load_index().await?;
-                    index = refreshed;
-                    etag = refreshed_etag;
-                }
-                Err(e) => return Err(PickupStoreError::from(e)),
-            }
-        }
-        Err(PickupStoreError::Conflict(
-            "pickup index CAS contention".to_string(),
-        ))
-    }
-
-    async fn save_index_bulk(
-        &self,
-        mut index: PickupIndexV1,
-        mut etag: Option<String>,
-        removed_ids: &[String],
-    ) -> Result<(), PickupStoreError> {
-        for attempt in 0..MAX_INDEX_CAS_RETRIES {
-            index.format = PICKUP_FORMAT_V1;
-            for id in removed_ids {
-                index.entries.remove(id);
             }
             let sealed = self.crypto.seal(
                 PICKUP_INDEX_KEY,
@@ -1374,6 +1344,102 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, PickupStoreError::TooManyRequests(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pickup_reap_concurrent_with_mutations_no_deadlock() {
+        let dir = temp_dir("reap-deadlock");
+        let store = Arc::new(make_store(
+            &dir,
+            PickupLimits {
+                max_pickups: 64,
+                ..PickupLimits::default()
+            },
+        ));
+        let now_ms = 1_700_000_000_000u64;
+        let claim_token = [0x33; 32];
+        let revoke_token = [0x44; 32];
+        let claim_hash = claim_token_hash(&claim_token);
+        let revoke_hash = revoke_token_hash(&revoke_token);
+
+        // Pre-populate a mix of expired and live pickups.
+        for i in 0..16u8 {
+            let pid = hex32(0x80 + i);
+            let expires_at_ms = if i % 2 == 0 {
+                now_ms + 1_000
+            } else {
+                now_ms + 60_000
+            };
+            store
+                .commit_pickup(
+                    CommitPickupInput {
+                        pickup_id_hex: pid,
+                        claim_token_hash: claim_hash,
+                        revoke_token_hash: revoke_hash,
+                        expires_at_ms,
+                        max_uses: Some(1),
+                        envelope_ciphertext: b"env".to_vec(),
+                        blobs: vec![],
+                    },
+                    now_ms,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Hammer reap_expired concurrently with commit, claim, and revoke under a strict timeout.
+        let run = async {
+            let mut tasks = Vec::new();
+            for _ in 0..4 {
+                let s = Arc::clone(&store);
+                tasks.push(tokio::spawn(async move {
+                    for step in 0..10u64 {
+                        let _ = s.reap_expired(now_ms + 2_000 + step * 100).await;
+                    }
+                }));
+            }
+            for worker in 0..4u8 {
+                let s = Arc::clone(&store);
+                tasks.push(tokio::spawn(async move {
+                    for j in 0..8u8 {
+                        let pid = hex32(0xa0 + worker * 16 + j);
+                        let _ = s
+                            .commit_pickup(
+                                CommitPickupInput {
+                                    pickup_id_hex: pid.clone(),
+                                    claim_token_hash: claim_hash,
+                                    revoke_token_hash: revoke_hash,
+                                    expires_at_ms: now_ms + 10_000,
+                                    max_uses: Some(1),
+                                    envelope_ciphertext: b"env-live".to_vec(),
+                                    blobs: vec![],
+                                },
+                                now_ms + 2_000,
+                            )
+                            .await;
+                        let _ = s.claim_pickup(&pid, &claim_token, now_ms + 2_100).await;
+                        let _ = s.revoke_pickup(&pid, Some(&revoke_token), false).await;
+                    }
+                }));
+            }
+            for i in 0..16u8 {
+                let s = Arc::clone(&store);
+                let pid = hex32(0x80 + i);
+                tasks.push(tokio::spawn(async move {
+                    let _ = s.claim_pickup(&pid, &claim_token, now_ms + 2_500).await;
+                    let _ = s.revoke_pickup(&pid, None, true).await;
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("concurrent reap_expired and pickup mutations must not deadlock");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
