@@ -860,3 +860,70 @@ fn syncer_ignores_strategy_channel_messages() {
         s.apply(SyncMsg::StratDelete { path: "x.bin".into(), ids: vec![1], seen: vec![] });
     assert!(persist.is_none() && replies.is_empty());
 }
+
+/// Pin `Role` variant indices (`Admin=0, Member=1, Viewer=2, Drop=3`) and
+/// `TrustEntry::Grant` (1) / `TrustEntry::GrantDrop` (8) wire compatibility.
+#[test]
+fn role_and_trust_entry_wire_compat() {
+    use crate::security::identity::{DeviceKey, Role, TrustEntry};
+
+    assert_eq!(postcard::to_allocvec(&Role::Admin).unwrap(), vec![0]);
+    assert_eq!(postcard::to_allocvec(&Role::Member).unwrap(), vec![1]);
+    assert_eq!(postcard::to_allocvec(&Role::Viewer).unwrap(), vec![2]);
+    assert_eq!(postcard::to_allocvec(&Role::Drop).unwrap(), vec![3]);
+
+    let f = DeviceKey::from_seed(&[1; 32]);
+    let peer = [2u8; 32];
+    let grant_member = f.grant(peer, Role::Member, [3; 16]);
+    let grant_viewer = f.grant(peer, Role::Viewer, [4; 16]);
+    let grant_drop = f.grant_drop(peer, "drop-02020202/".into(), [5; 16]);
+
+    let gm_bytes = postcard::to_allocvec(&grant_member).unwrap();
+    let gv_bytes = postcard::to_allocvec(&grant_viewer).unwrap();
+    let gd_bytes = postcard::to_allocvec(&grant_drop).unwrap();
+    assert_eq!(gm_bytes[0], 1, "TrustEntry::Grant index must stay 1");
+    assert_eq!(gv_bytes[0], 1, "TrustEntry::Grant index must stay 1");
+    assert_eq!(gd_bytes[0], 8, "TrustEntry::GrantDrop index must be 8");
+
+    /// Legacy v10 `Role` (only Admin=0, Member=1) and `TrustEntry` (variants 0..=7).
+    #[derive(serde::Deserialize)]
+    enum LegacyRole {
+        #[allow(dead_code)]
+        Admin,
+        #[allow(dead_code)]
+        Member,
+    }
+    #[derive(serde::Deserialize)]
+    enum LegacyTrustEntry {
+        #[allow(dead_code)]
+        Genesis { founder: [u8; 32], sig: Vec<u8> },
+        #[allow(dead_code)]
+        Grant { device: [u8; 32], role: LegacyRole, by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+        #[allow(dead_code)]
+        Revoke { device: [u8; 32], by: [u8; 32], nonce: [u8; 16], sig: Vec<u8> },
+    }
+
+    assert!(
+        postcard::from_bytes::<LegacyTrustEntry>(&gm_bytes).is_ok(),
+        "legacy v10 peers must still decode Member grants identically"
+    );
+    assert!(
+        postcard::from_bytes::<LegacyTrustEntry>(&gv_bytes).is_err(),
+        "legacy v10 peers must reject (fail closed) Viewer grants"
+    );
+    assert!(
+        postcard::from_bytes::<LegacyTrustEntry>(&gd_bytes).is_err(),
+        "legacy v10 peers must reject (fail closed) GrantDrop entries"
+    );
+
+    // Round-trip GrantDrop through current TrustEntry.
+    match postcard::from_bytes::<TrustEntry>(&gd_bytes).unwrap() {
+        TrustEntry::GrantDrop { device, prefix, by, nonce, .. } => {
+            assert_eq!(device, peer);
+            assert_eq!(prefix, "drop-02020202/");
+            assert_eq!(by, f.id());
+            assert_eq!(nonce, [5; 16]);
+        }
+        other => panic!("expected GrantDrop, got {other:?}"),
+    }
+}
