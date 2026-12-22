@@ -128,8 +128,9 @@ impl CaptureRuntime {
         self.coalescer.flush_scope(scope)
     }
 
-    /// Flush `prev_scope` (if any), drop all pending entries/batches outside `new_scope`,
-    /// and invalidate any armed timer so pending entries never leak across boards.
+    /// Flush `prev_scope` (if any) — including any buffered events in an open
+    /// batch — drop all pending entries/batches outside `new_scope`, and
+    /// invalidate any armed timer so pending entries never leak across boards.
     pub(crate) fn switch_scope(
         &mut self,
         prev_scope: Option<&str>,
@@ -138,7 +139,11 @@ impl CaptureRuntime {
         self.timer_gen = self.timer_gen.wrapping_add(1);
         self.armed_due_ms = None;
         let flushed = prev_scope
-            .map(|prev| self.coalescer.flush_scope(prev))
+            .map(|prev| {
+                let mut events = self.coalescer.drain_batches(prev);
+                events.extend(self.coalescer.flush_scope(prev));
+                events
+            })
             .unwrap_or_default();
         self.coalescer.drop_other_scopes(new_scope);
         flushed
@@ -436,5 +441,46 @@ mod tests {
         assert_eq!(events[1].kind, KIND_FILE_UPDATE);
         assert_eq!(events[0].batch.as_deref(), Some(tok.as_str()));
         assert_eq!(events[1].batch.as_deref(), Some(tok.as_str()));
+    }
+
+    #[wasm_bindgen_test]
+    fn switch_scope_drains_open_batch_and_unsettled_entries() {
+        let mut rt = CaptureRuntime::new();
+        rt.configure_json(SAMPLE_CONFIG).unwrap();
+
+        // Pending unsettled entry on board-a.
+        assert!(matches!(
+            rt.record_write(
+                "board-a",
+                "tickets/tk_1/card.md",
+                Some(b"# Old\n"),
+                b"# New\n",
+                1000,
+            ),
+            CaptureAction::ScheduleWake(_)
+        ));
+        // Open batch on board-a that is never explicitly ended before switch.
+        let tok = rt.begin_batch("board-a");
+        assert_eq!(
+            rt.record_write(
+                "board-a",
+                "tickets/tk_2/row.toml",
+                None,
+                b"column = \"Todo\"\n",
+                1010,
+            ),
+            CaptureAction::None
+        );
+
+        let flushed = rt.switch_scope(Some("board-a"), "board-b");
+        assert_eq!(flushed.len(), 2);
+        assert_eq!(flushed[0].path, "tickets/tk_2/row.toml");
+        assert_eq!(flushed[0].batch.as_deref(), Some(tok.as_str()));
+        assert_eq!(flushed[1].path, "tickets/tk_1/card.md");
+        assert_eq!(flushed[1].batch, None);
+
+        // Ending the old batch after switching produces nothing.
+        assert!(rt.end_batch("board-a", &tok).is_empty());
+        assert!(rt.end_batch("board-b", &tok).is_empty());
     }
 }
