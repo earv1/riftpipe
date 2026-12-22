@@ -128,6 +128,12 @@ impl CaptureRuntime {
         self.coalescer.flush_scope(scope)
     }
 
+    /// Flush all pending unsettled entries for an inactive `scope` without
+    /// disturbing the currently active board's settle timer.
+    pub(crate) fn flush_inactive_scope(&mut self, scope: &str) -> Vec<CapturedEvent> {
+        self.coalescer.flush_scope(scope)
+    }
+
     /// Flush `prev_scope` (if any) — including any buffered events in an open
     /// batch — drop all pending entries/batches outside `new_scope`, and
     /// invalidate any armed timer so pending entries never leak across boards.
@@ -195,6 +201,21 @@ pub(crate) fn should_capture(rel_path: &str) -> bool {
     RUNTIME.with(|rt| rt.borrow().should_capture(rel_path))
 }
 
+fn apply_action(
+    rt: &mut CaptureRuntime,
+    scope: &str,
+    now: u64,
+    active: bool,
+    action: CaptureAction,
+) -> (Vec<CapturedEvent>, Option<(u64, u64)>) {
+    match action {
+        CaptureAction::None => (Vec::new(), None),
+        CaptureAction::EmitNow(ev) => (vec![ev], None),
+        CaptureAction::ScheduleWake(_) if active => (Vec::new(), rt.plan_timer(scope, now)),
+        CaptureAction::ScheduleWake(_) => (rt.flush_inactive_scope(scope), None),
+    }
+}
+
 /// Record a completed local OPFS write (`before` = `None` when the file did not exist).
 pub(crate) async fn after_write(
     board: [u8; 32],
@@ -204,19 +225,17 @@ pub(crate) async fn after_write(
 ) {
     let scope = scope_hex(&board);
     let now = now_ms();
+    let active = crate::storage::opfs::active_board() == board;
     let (emit_now, timer) = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
-        match rt.record_write(&scope, rel_path, before, after, now) {
-            CaptureAction::None => (None, None),
-            CaptureAction::EmitNow(ev) => (Some(ev), None),
-            CaptureAction::ScheduleWake(_) => (None, rt.plan_timer(&scope, now)),
-        }
+        let action = rt.record_write(&scope, rel_path, before, after, now);
+        apply_action(&mut rt, &scope, now, active, action)
     });
     if let Some((gen, delay_ms)) = timer {
         arm_timer(gen, delay_ms);
     }
-    if let Some(ev) = emit_now {
-        emit_events_on_board(board, vec![ev]).await;
+    if !emit_now.is_empty() {
+        emit_events_on_board(board, emit_now).await;
     }
 }
 
@@ -224,19 +243,17 @@ pub(crate) async fn after_write(
 pub(crate) async fn after_delete(board: [u8; 32], rel_path: &str, before: Option<&[u8]>) {
     let scope = scope_hex(&board);
     let now = now_ms();
+    let active = crate::storage::opfs::active_board() == board;
     let (emit_now, timer) = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
-        match rt.record_delete(&scope, rel_path, before, now) {
-            CaptureAction::None => (None, None),
-            CaptureAction::EmitNow(ev) => (Some(ev), None),
-            CaptureAction::ScheduleWake(_) => (None, rt.plan_timer(&scope, now)),
-        }
+        let action = rt.record_delete(&scope, rel_path, before, now);
+        apply_action(&mut rt, &scope, now, active, action)
     });
     if let Some((gen, delay_ms)) = timer {
         arm_timer(gen, delay_ms);
     }
-    if let Some(ev) = emit_now {
-        emit_events_on_board(board, vec![ev]).await;
+    if !emit_now.is_empty() {
+        emit_events_on_board(board, emit_now).await;
     }
 }
 
@@ -313,8 +330,8 @@ mod tests {
 
     const SAMPLE_CONFIG: &str = r#"{
         "rules": [
-            { "pattern": "tickets/*/row.toml", "format": { "type": "record" }, "ignore_fields": ["updated_at"] },
-            { "pattern": "tickets/*/card.md", "format": { "type": "markdown", "heading": true }, "settle_ms": 1500, "max_wait_ms": 5000 }
+            { "pattern": "tickets/*/row.toml", "format": "record", "ignore_fields": ["updated_at"] },
+            { "pattern": "tickets/*/card.md", "format": { "markdown": { "heading": true } }, "settle_ms": 1500, "max_wait_ms": 5000 }
         ],
         "context": { "author": "alice", "client": "web" }
     }"#;
@@ -482,5 +499,211 @@ mod tests {
         // Ending the old batch after switching produces nothing.
         assert!(rt.end_batch("board-a", &tok).is_empty());
         assert!(rt.end_batch("board-b", &tok).is_empty());
+    }
+    async fn read_active_events() -> Vec<serde_json::Value> {
+        let raw = crate::storage::events::read_events(Some(String::new())).await;
+        serde_json::from_str(&raw).expect("valid events JSON array")
+    }
+
+    #[wasm_bindgen_test]
+    async fn opfs_local_write_bytes_and_delete_emit_events() {
+        let board = riftpipe_core::security::crypto::generate_secret();
+        crate::storage::opfs::set_active_board(board);
+        configure_auto_capture(
+            r#"{
+                "rules": [
+                    { "pattern": "tickets/*/row.toml", "format": "record" },
+                    { "pattern": "assets/*", "format": "blob" }
+                ],
+                "context": { "author": "alice", "client": "web" }
+            }"#
+            .into(),
+        )
+        .unwrap();
+
+        crate::storage::file::write_file(
+            "tickets/tk_1/row.toml".into(),
+            "column = \"Todo\"\n".into(),
+        )
+        .await
+        .unwrap();
+        crate::storage::file::write_file(
+            "tickets/tk_1/row.toml".into(),
+            "column = \"Done\"\n".into(),
+        )
+        .await
+        .unwrap();
+        crate::storage::file::write_file_bytes("assets/logo.bin".into(), vec![1, 2, 3, 4])
+            .await
+            .unwrap();
+        assert!(
+            crate::storage::file::delete_file("tickets/tk_1/row.toml".into())
+                .await
+                .unwrap()
+        );
+        assert!(
+            crate::storage::file::delete_file("assets/logo.bin".into())
+                .await
+                .unwrap()
+        );
+
+        let events = read_active_events().await;
+        assert_eq!(events.len(), 5, "events: {events:?}");
+
+        assert_eq!(events[0]["kind"], "record.create");
+        assert_eq!(events[0]["path"], "tickets/tk_1/row.toml");
+        assert_eq!(events[0]["author"], "alice");
+        assert_eq!(events[0]["client"], "web");
+
+        assert_eq!(events[1]["kind"], "record.update");
+        assert_eq!(events[1]["path"], "tickets/tk_1/row.toml");
+        assert_eq!(events[1]["set"]["column"]["from"], "Todo");
+        assert_eq!(events[1]["set"]["column"]["to"], "Done");
+
+        assert_eq!(events[2]["kind"], "file.create");
+        assert_eq!(events[2]["path"], "assets/logo.bin");
+        assert_eq!(events[2]["bytes"], 4);
+
+        assert_eq!(events[3]["kind"], "record.delete");
+        assert_eq!(events[3]["path"], "tickets/tk_1/row.toml");
+
+        assert_eq!(events[4]["kind"], "file.delete");
+        assert_eq!(events[4]["path"], "assets/logo.bin");
+
+        configure_auto_capture("{}".into()).unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn opfs_remote_merge_emits_zero_capture_events() {
+        let board = riftpipe_core::security::crypto::generate_secret();
+        crate::storage::opfs::set_active_board(board);
+        configure_auto_capture(
+            r#"{
+                "rules": [
+                    { "pattern": "tickets/*/row.toml", "format": "record" },
+                    { "pattern": "assets/*", "format": "blob" }
+                ]
+            }"#
+            .into(),
+        )
+        .unwrap();
+
+        crate::storage::opfs::queue_merged_file(
+            board,
+            "assets/remote.bin".into(),
+            vec![9, 8, 7],
+            || {},
+        );
+        crate::storage::opfs::queue_merged_file(
+            board,
+            "tickets/tk_r/row.toml".into(),
+            b"column = \"Remote\"\n".to_vec(),
+            || {},
+        );
+        crate::storage::opfs::writes_settled(board, None).await;
+        assert_eq!(
+            crate::storage::opfs::read_path_bytes_in(&board, "assets/remote.bin").await,
+            Some(vec![9, 8, 7])
+        );
+
+        flush_auto_capture().await;
+        crate::storage::events::push_unsynced(board).await;
+        let events = read_active_events().await;
+        let captured: Vec<_> = events
+            .iter()
+            .filter(|ev| {
+                ev["kind"]
+                    .as_str()
+                    .is_some_and(|k| k.starts_with("file.") || k.starts_with("record."))
+            })
+            .collect();
+        assert!(captured.is_empty(), "remote merge must emit 0 capture events: {captured:?}");
+
+        configure_auto_capture("{}".into()).unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn opfs_settle_ms_coalesces_rapid_writes_and_flushes() {
+        let board = riftpipe_core::security::crypto::generate_secret();
+        crate::storage::opfs::set_active_board(board);
+        configure_auto_capture(SAMPLE_CONFIG.into()).unwrap();
+
+        crate::storage::file::write_file("tickets/tk_1/card.md".into(), "# Draft 1\n".into())
+            .await
+            .unwrap();
+        crate::storage::file::write_file("tickets/tk_1/card.md".into(), "# Draft 2\n".into())
+            .await
+            .unwrap();
+        crate::storage::file::write_file("tickets/tk_1/card.md".into(), "# Final\n".into())
+            .await
+            .unwrap();
+
+        assert!(
+            read_active_events().await.is_empty(),
+            "writes within settle_ms must remain buffered before flush"
+        );
+
+        flush_auto_capture().await;
+        let events = read_active_events().await;
+        assert_eq!(events.len(), 1, "events: {events:?}");
+        assert_eq!(events[0]["kind"], "file.create");
+        assert_eq!(events[0]["path"], "tickets/tk_1/card.md");
+        assert_eq!(events[0]["heading"], "Final");
+
+        configure_auto_capture("{}".into()).unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn opfs_board_switch_flushes_pending_and_open_batch_without_leak() {
+        let board_a = riftpipe_core::security::crypto::generate_secret();
+        let board_b = riftpipe_core::security::crypto::generate_secret();
+        crate::storage::opfs::set_active_board(board_a);
+        configure_auto_capture(SAMPLE_CONFIG.into()).unwrap();
+
+        crate::storage::file::write_file(
+            "tickets/tk_1/card.md".into(),
+            "# Board A Card\n".into(),
+        )
+        .await
+        .unwrap();
+        let tok = begin_capture_batch();
+        crate::storage::file::write_file(
+            "tickets/tk_2/row.toml".into(),
+            "column = \"Doing\"\n".into(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            read_active_events().await.is_empty(),
+            "pending unsettled and batched writes must not emit before switch"
+        );
+
+        crate::storage::opfs::set_active_board(board_b);
+        // Drain the tab's event writer queue so fire-and-forget switch flushes land in OPFS.
+        crate::storage::events::push_unsynced(board_a).await;
+
+        assert!(
+            read_active_events().await.is_empty(),
+            "flushed events from board_a must never leak into board_b"
+        );
+
+        // Ending the stale batch token on board_b must be a no-op.
+        end_capture_batch(tok.clone()).await;
+        assert!(read_active_events().await.is_empty());
+
+        // Switch back to board_a and verify both events landed in board_a's log.
+        crate::storage::opfs::set_active_board(board_a);
+        let events_a = read_active_events().await;
+        assert_eq!(events_a.len(), 2, "board_a events: {events_a:?}");
+        assert_eq!(events_a[0]["path"], "tickets/tk_2/row.toml");
+        assert_eq!(events_a[0]["kind"], "record.create");
+        assert_eq!(events_a[0]["batch"], tok);
+        assert_eq!(events_a[1]["path"], "tickets/tk_1/card.md");
+        assert_eq!(events_a[1]["kind"], "file.create");
+        assert_eq!(events_a[1]["heading"], "Board A Card");
+        assert!(events_a[1].get("batch").is_none());
+
+        configure_auto_capture("{}".into()).unwrap();
     }
 }

@@ -322,7 +322,41 @@ fn resolve_safe_path(root_dir: &Path, rel_path: &str) -> io::Result<PathBuf> {
             }
         }
     }
+    ensure_no_symlink_components(root_dir, rel_path)?;
     Ok(resolved)
+}
+
+/// Fail closed if `root_dir` itself, any existing intermediate prefix component
+/// of `rel_path` under `root_dir`, or the final target path is a symlink.
+fn ensure_no_symlink_components(root_dir: &Path, rel_path: &str) -> io::Result<()> {
+    match fs::symlink_metadata(root_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("symlinked root directory rejected: {}", root_dir.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+
+    let mut cur = root_dir.to_path_buf();
+    for seg in rel_path.split('/') {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("symlink path component rejected: {}", cur.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -720,5 +754,75 @@ mod tests {
         assert_eq!(events[0]["device"], "dev99");
         assert_eq!(events[0]["kind"], "record.create");
         assert_eq!(events[0]["path"], "items/1/row.toml");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_target_and_parent_directory() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("symlink");
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(root.join("items/1")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_file = outside.join("secret.txt");
+        fs::write(&outside_file, b"original").unwrap();
+        let outside_dir_file = outside.join("row.toml");
+        fs::write(&outside_dir_file, b"status = \"untouched\"\n").unwrap();
+
+        // Symlinked target file inside root pointing outside.
+        let linked_file = root.join("items/1/row.toml");
+        symlink(&outside_file, &linked_file).unwrap();
+
+        // Symlinked parent directory inside root pointing outside.
+        let linked_dir = root.join("items/linked");
+        symlink(&outside, &linked_dir).unwrap();
+
+        let mut store = CaptureStore::new(&root, "dev01", test_config()).unwrap();
+
+        let err = store
+            .write_bytes("items/1/row.toml", b"status = \"pwned\"\n", 1_000)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&outside_file).unwrap(), b"original");
+
+        let err = store.remove_file("items/1/row.toml", 1_100).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(outside_file.exists());
+        assert!(fs::symlink_metadata(&linked_file).unwrap().file_type().is_symlink());
+
+        let err = store
+            .write_bytes("items/linked/row.toml", b"status = \"pwned\"\n", 1_200)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = store
+            .write_bytes("items/linked/new.toml", b"status = \"new\"\n", 1_300)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read(&outside_dir_file).unwrap(),
+            b"status = \"untouched\"\n"
+        );
+        assert!(!outside.join("new.toml").exists());
+
+        let err = store.remove_file("items/linked/row.toml", 1_400).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(outside_dir_file.exists());
+
+        // Symlinked root_dir itself is also rejected.
+        let linked_root = tmp.path().join("linked_root");
+        symlink(&outside, &linked_root).unwrap();
+        let mut root_store = CaptureStore::new(&linked_root, "dev01", test_config()).unwrap();
+        let err = root_store
+            .write_bytes("row.toml", b"status = \"pwned\"\n", 1_500)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read(&outside_dir_file).unwrap(),
+            b"status = \"untouched\"\n"
+        );
+
+        assert_eq!(read_events(&root, Some("")).unwrap().len(), 0);
     }
 }

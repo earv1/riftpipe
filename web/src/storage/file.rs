@@ -136,20 +136,32 @@ pub async fn read_file(path: String) -> Result<Option<String>, JsValue> {
     Ok(read_bytes_in(opfs::active_board(), path).await?.and_then(|b| String::from_utf8(b).ok()))
 }
 
+/// Snapshot `path`'s pre-mutation bytes for auto-capture when `path` matches a
+/// capture rule. Returns `Some(before)` when capture should proceed (`before` is
+/// `None` if the file did not exist), or `None` when capture is disabled/unmatched
+/// or the snapshot read failed (logged and skipped so we never fabricate `None`).
+async fn snapshot_for_capture(topic: [u8; 32], path: &str) -> Option<Option<Vec<u8>>> {
+    if !crate::storage::capture::should_capture(path) {
+        return None;
+    }
+    match read_bytes_in(topic, path.to_string()).await {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            web_sys::console::warn_1(&e);
+            None
+        }
+    }
+}
+
 /// Write `content` to `path` on the synced tree: persist to OPFS **and** push the
 /// change to peers. Creates parent directories as needed.
 #[wasm_bindgen(js_name = writeFile)]
 pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
     let topic = opfs::active_board();
-    let capture = crate::storage::capture::should_capture(&path);
-    let before = if capture {
-        read_bytes_in(topic, path.clone()).await.ok().flatten()
-    } else {
-        None
-    };
+    let capture_before = snapshot_for_capture(topic, &path).await;
     if addresses_text(&path) {
         produce_text(topic, path.clone(), Some(content.clone())).await?;
-        if capture {
+        if let Some(before) = capture_before {
             crate::storage::capture::after_write(topic, &path, before.as_deref(), content.as_bytes()).await;
         }
         return Ok(());
@@ -157,15 +169,21 @@ pub async fn write_file(path: String, content: String) -> Result<(), JsValue> {
     if riftpipe_core::sync::is_wal_path(&path) {
         // Under the board's `.wal` lock until the framed rewrite lands, so a merge landing
         // meanwhile can't read the raw lines and frame them a second time.
-        let _wal = crate::storage::opfs::wal_lock(topic).await;
-        crate::storage::opfs::write_path(&path, content.as_bytes()).await?;
-        crate::sync::tree_sync::push(&path, content.as_bytes());
-        crate::storage::opfs::writes_settled(topic, Some(&path)).await;
+        let _wal = opfs::wal_lock(topic).await;
+        opfs::writes_settled(topic, Some(&path)).await;
+        opfs::write_path_in(&topic, &path, content.as_bytes()).await?;
+        if opfs::active_board() == topic {
+            crate::sync::tree_sync::push(&path, content.as_bytes());
+        }
+        opfs::writes_settled(topic, Some(&path)).await;
         return Ok(());
     }
-    crate::storage::opfs::write_path(&path, content.as_bytes()).await?;
-    crate::sync::tree_sync::push(&path, content.as_bytes());
-    if capture {
+    opfs::writes_settled(topic, Some(&path)).await;
+    opfs::write_path_in(&topic, &path, content.as_bytes()).await?;
+    if opfs::active_board() == topic {
+        crate::sync::tree_sync::push(&path, content.as_bytes());
+    }
+    if let Some(before) = capture_before {
         crate::storage::capture::after_write(topic, &path, before.as_deref(), content.as_bytes()).await;
     }
     Ok(())
@@ -186,25 +204,25 @@ pub async fn read_file_bytes(path: String) -> Result<Option<Vec<u8>>, JsValue> {
 #[wasm_bindgen(js_name = writeFileBytes)]
 pub async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<bool, JsValue> {
     let topic = opfs::active_board();
-    let capture = crate::storage::capture::should_capture(&path);
-    let before = if capture {
-        read_bytes_in(topic, path.clone()).await.ok().flatten()
-    } else {
-        None
-    };
+    let capture_before = snapshot_for_capture(topic, &path).await;
     if addresses_text(&path) {
         let text =
             String::from_utf8(bytes).map_err(|_| JsValue::from_str("text files require UTF-8"))?;
         let text_bytes = text.as_bytes().to_vec();
         produce_text(topic, path.clone(), Some(text)).await?;
-        if capture {
+        if let Some(before) = capture_before {
             crate::storage::capture::after_write(topic, &path, before.as_deref(), &text_bytes).await;
         }
         return Ok(true);
     }
-    crate::storage::opfs::write_path(&path, &bytes).await?;
-    let synced = crate::sync::tree_sync::push(&path, &bytes);
-    if capture {
+    opfs::writes_settled(topic, Some(&path)).await;
+    opfs::write_path_in(&topic, &path, &bytes).await?;
+    let synced = if opfs::active_board() == topic {
+        crate::sync::tree_sync::push(&path, &bytes)
+    } else {
+        false
+    };
+    if let Some(before) = capture_before {
         crate::storage::capture::after_write(topic, &path, before.as_deref(), &bytes).await;
     }
     Ok(synced)
@@ -221,23 +239,25 @@ pub async fn delete_file(path: String) -> Result<bool, JsValue> {
         ));
     }
     let topic = opfs::active_board();
-    let capture = crate::storage::capture::should_capture(&path);
-    let before = if capture {
-        read_bytes_in(topic, path.clone()).await.ok().flatten()
-    } else {
-        None
-    };
+    let capture_before = snapshot_for_capture(topic, &path).await;
     if addresses_text(&path) {
         let removed = produce_text(topic, path.clone(), None).await?;
-        if capture && removed {
-            crate::storage::capture::after_delete(topic, &path, before.as_deref()).await;
+        if removed {
+            if let Some(before) = capture_before {
+                crate::storage::capture::after_delete(topic, &path, before.as_deref()).await;
+            }
         }
         return Ok(removed);
     }
-    let removed = crate::storage::opfs::remove_path(&path).await?;
-    crate::sync::tree_sync::delete(&path);
-    if capture && removed {
-        crate::storage::capture::after_delete(topic, &path, before.as_deref()).await;
+    opfs::writes_settled(topic, Some(&path)).await;
+    let removed = opfs::remove_path_in(&topic, &path).await?;
+    if opfs::active_board() == topic {
+        crate::sync::tree_sync::delete(&path);
+    }
+    if removed {
+        if let Some(before) = capture_before {
+            crate::storage::capture::after_delete(topic, &path, before.as_deref()).await;
+        }
     }
     Ok(removed)
 }
