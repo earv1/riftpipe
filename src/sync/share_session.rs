@@ -11,8 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use notify::RecommendedWatcher;
 use riftpipe_core::security::epoch::AccessMode;
-use riftpipe_core::security::identity::BoardBinding;
-use riftpipe_core::security::invite::{board_id_of, ApprovalPolicy, InviteLink, InviteOutcome};
+use riftpipe_core::security::identity::{BoardBinding, DeviceId, Role};
+use riftpipe_core::security::invite::{
+    board_id_of, ApprovalPolicy, InviteLink, InviteOutcome, InviteRecord,
+};
 use riftpipe_core::sync::confirm::SyncConfirmSnapshot;
 use riftpipe_core::sync::filter::{PathFilter, PathFilterConfig};
 use riftpipe_core::sync::mode::SyncMode;
@@ -44,7 +46,10 @@ use crate::sync::wake_client::{
 use crate::net::rendezvous::DiscoveryConfig;
 use crate::net::transport::IrohNet;
 use crate::net::{anyerr, Result};
-use crate::security::invite::{CreateInviteOpts, InviteJoinConfig, InviteJoiner};
+use crate::security::invite::{
+    CreateInviteOpts, InviteJoinConfig, InviteJoiner, PendingInviteRequest,
+};
+use crate::sync::dropbox_host::{DropBoxHost, DropBoxHostConfig};
 use crate::sync::layout::{ContentTarget, StateLayout};
 use crate::sync::mesh::{self, RunOpts};
 use crate::sync::mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
@@ -287,10 +292,16 @@ impl ShareHostOptions {
     }
 }
 
-/// A live host share session combining a [`RestrictedHost`], persisted [`ShareMetadata`],
-/// initial [`ShareOutputInfo`], and live [`SyncProgressSnapshot`] receiver.
+enum HostBackend {
+    Restricted(Box<RestrictedHost>),
+    DropBox(Box<DropBoxHost>),
+}
+
+/// A live host share session combining a host backend ([`RestrictedHost`] for `rw`/`ro`,
+/// [`DropBoxHost`] for `drop`), persisted [`ShareMetadata`], initial [`ShareOutputInfo`],
+/// and live [`SyncProgressSnapshot`] receiver.
 pub struct ShareHostSession {
-    host: RestrictedHost,
+    backend: HostBackend,
     info: ShareOutputInfo,
     meta: ShareMetadata,
     progress_rx: watch::Receiver<SyncProgressSnapshot>,
@@ -299,8 +310,9 @@ pub struct ShareHostSession {
 impl ShareHostSession {
     /// Start (or resume) a hosted share according to `opts`.
     ///
-    /// Fails closed on unsupported [`ShareMode`] variants (`ro`, `drop`) before
-    /// creating any state on disk or opening network sockets.
+    /// Supports `rw` (`Role::Member`), `ro` (`Role::Viewer`), and `drop` (blind per-invite
+    /// `DropBoxHost` with `Role::Drop`). Fails closed on invalid mode/option combinations
+    /// before creating any state on disk or opening network sockets.
     pub async fn start(opts: ShareHostOptions) -> std::result::Result<Self, String> {
         if opts.offline {
             return Err(
@@ -309,7 +321,20 @@ impl ShareHostSession {
             );
         }
         opts.mode.ensure_supported().map_err(|e| e.to_string())?;
-
+        if opts.mode == ShareMode::Drop {
+            if matches!(opts.target, ContentTarget::File(_)) {
+                return Err("--mode drop requires a destination directory target".to_string());
+            }
+            if opts.max_uses != Some(1) {
+                return Err(
+                    "--mode drop requires --max-uses 1 (create additional invites for more droppers to preserve blind drop-box isolation)"
+                        .to_string(),
+                );
+            }
+            if opts.server_url.is_some() {
+                return Err("--server is not yet supported with --mode drop".to_string());
+            }
+        }
         #[cfg(not(feature = "server"))]
         if opts.server_url.is_some() {
             return Err(
@@ -419,135 +444,230 @@ impl ShareHostSession {
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| "host".to_string());
 
-        let mut cfg = RestrictedHostConfig::new(target);
-        cfg.state_dir = Some(state_dir.clone());
-        cfg.share_id = Some(share_id.clone());
-        cfg.access_mode = AccessMode::Restricted;
-        cfg.sync_mode = SyncMode::ReadWrite;
-        cfg.by_name = by_name.clone();
-        cfg.allow_dev_urls = opts.allow_dev_urls;
-        #[cfg(feature = "server")]
-        if let Some(ref attach) = server_attach {
-            cfg.exts.push(attach.hint_ext.clone());
-        }
-        cfg.progress_tx = Some(progress_tx);
-        cfg.path_filter = opts.path_filter;
-        cfg.large_file_threshold = opts.large_file_threshold;
-
-        let host = match RestrictedHost::start(node.clone(), cfg).await {
-            Ok(h) => h,
-            Err(e) => {
-                node.shutdown().await;
-                return Err(format!("start restricted host: {e}"));
-            }
-        };
-
-        #[cfg(feature = "server")]
-        let attached_server_url: Option<String> = if let Some(attach) = server_attach {
-            let trust_entries = match host.attach_server(attach.spec.clone(), attach.enc_pub).await
-            {
-                Ok(entries) => entries,
-                Err(e) => {
-                    host.shutdown().await;
-                    node.shutdown().await;
-                    return Err(format!("attach server to TrustLog: {e}"));
-                }
-            };
-
-            let req = EnrollBoardRequest {
-                ticket: host.ticket().to_string(),
-                claimed: true,
-                trust_entries: Some(trust_entries),
-                seed_device_id: Some(hex_bytes(&host.device_id())),
-            };
-            if let Err(e) = enroll_board_admin(
-                &attach.client,
-                &attach.normalized_url,
-                attach.token.as_str(),
-                &req,
-                opts.allow_dev_urls,
-            )
-            .await
-            {
-                let _ = host.remove_server().await;
-                host.shutdown().await;
-                node.shutdown().await;
-                return Err(format!("POST /admin/boards failed: {e}"));
-            }
-
-            let active = ActiveServer {
-                wake_url: attach.spec.wake_url.clone(),
-                head_base_url: attach.spec.head_base_url.clone(),
-                endpoint_id: attach.spec.endpoint_id,
-                device_id: Some(attach.spec.device_id),
-                trusted: true,
-            };
-            match send_wake(
-                &attach.client,
-                &active,
-                &host.board_secret(),
-                Some(host.device_key()),
-                host.endpoint_addr(),
-                WakeReason::Edit,
-                opts.allow_dev_urls,
-            )
-            .await
-            {
-                Ok(WakeOutcome::Settled { .. }) => {}
-                Ok(other) => {
-                    let _ = host.remove_server().await;
-                    host.shutdown().await;
-                    node.shutdown().await;
-                    return Err(format!(
-                        "initial server seed wake did not settle: {other:?}"
-                    ));
-                }
-                Err(e) => {
-                    let _ = host.remove_server().await;
-                    host.shutdown().await;
-                    node.shutdown().await;
-                    return Err(format!("initial server seed wake failed: {e}"));
-                }
-            }
-
-            Some(attach.normalized_url)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "server"))]
-        let attached_server_url: Option<String> = None;
-
         let approval = if opts.auto_approve {
             ApprovalPolicy::Auto
         } else {
             ApprovalPolicy::Manual
         };
 
-        let (invite_link, invite_id, expires_at_ms) = if opts.create_initial_invite {
-            match host.create_invite(CreateInviteOpts {
-                ttl_ms: opts.ttl_ms,
-                target: None,
-                title: opts.name.as_deref(),
-                by_name: Some(&by_name),
-                max_uses: opts.max_uses,
-                approval,
-                grant_role: riftpipe_core::security::identity::Role::Member,
-                drop_prefix: None,
-            }) {
-                Ok((link, _rec)) => (link.encode(), hex_bytes(&link.id()), link.expires_ms),
-                Err(e) => {
-                    host.shutdown().await;
+        let (backend, invite_link, invite_id, expires_at_ms, board_id, attached_server_url) =
+            if opts.mode == ShareMode::Drop {
+                let ContentTarget::Dir(target_dir) = target else {
                     node.shutdown().await;
-                    return Err(format!("create initial invite: {e}"));
-                }
-            }
-        } else {
-            (String::new(), String::new(), 0)
-        };
+                    return Err("--mode drop requires a destination directory target".to_string());
+                };
+                let mut dcfg = DropBoxHostConfig::new(target_dir);
+                dcfg.state_dir = Some(state_dir.clone());
+                dcfg.share_id = Some(share_id.clone());
+                dcfg.by_name = by_name.clone();
+                dcfg.progress_tx = Some(progress_tx);
+                dcfg.path_filter = opts.path_filter;
+                dcfg.large_file_threshold = opts.large_file_threshold;
 
-        let (target_path, target_kind) = target_path_and_kind(host.layout().target());
-        let board_id = hex_bytes(&host.board_id());
-        let existing_meta = ShareMetadata::load(host.layout().state_dir()).ok().flatten();
+                let mut dropbox = match DropBoxHost::start(node.clone(), dcfg).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        node.shutdown().await;
+                        return Err(format!("start drop-box host: {e}"));
+                    }
+                };
+
+                let (invite_link, invite_id, expires_at_ms, board_id) =
+                    if opts.create_initial_invite {
+                        match dropbox
+                            .create_drop_invite(CreateInviteOpts {
+                                ttl_ms: opts.ttl_ms,
+                                target: None,
+                                title: opts.name.as_deref(),
+                                by_name: Some(&by_name),
+                                max_uses: Some(1),
+                                approval,
+                                grant_role: Role::Drop,
+                                drop_prefix: None,
+                            })
+                            .await
+                        {
+                            Ok((link, _rec)) => (
+                                link.encode(),
+                                hex_bytes(&link.id()),
+                                link.expires_ms,
+                                hex_bytes(&link.board),
+                            ),
+                            Err(e) => {
+                                dropbox.shutdown().await;
+                                node.shutdown().await;
+                                return Err(format!("create initial drop invite: {e}"));
+                            }
+                        }
+                    } else {
+                        let first_board = dropbox
+                            .channel_board_secrets()
+                            .first()
+                            .map(|(_, secret)| hex_bytes(&board_id_of(&secret.topic())))
+                            .unwrap_or_default();
+                        (String::new(), String::new(), 0, first_board)
+                    };
+
+                (
+                    HostBackend::DropBox(Box::new(dropbox)),
+                    invite_link,
+                    invite_id,
+                    expires_at_ms,
+                    board_id,
+                    None,
+                )
+            } else {
+                let mut cfg = RestrictedHostConfig::new(target);
+                cfg.state_dir = Some(state_dir.clone());
+                cfg.share_id = Some(share_id.clone());
+                cfg.access_mode = AccessMode::Restricted;
+                cfg.sync_mode = SyncMode::ReadWrite;
+                cfg.by_name = by_name.clone();
+                cfg.allow_dev_urls = opts.allow_dev_urls;
+                #[cfg(feature = "server")]
+                if let Some(ref attach) = server_attach {
+                    cfg.exts.push(attach.hint_ext.clone());
+                }
+                cfg.progress_tx = Some(progress_tx);
+                cfg.path_filter = opts.path_filter;
+                cfg.large_file_threshold = opts.large_file_threshold;
+
+                let host = match RestrictedHost::start(node.clone(), cfg).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        node.shutdown().await;
+                        return Err(format!("start restricted host: {e}"));
+                    }
+                };
+
+                #[cfg(feature = "server")]
+                let attached_server_url: Option<String> = if let Some(attach) = server_attach {
+                    let trust_entries =
+                        match host.attach_server(attach.spec.clone(), attach.enc_pub).await {
+                            Ok(entries) => entries,
+                            Err(e) => {
+                                host.shutdown().await;
+                                node.shutdown().await;
+                                return Err(format!("attach server to TrustLog: {e}"));
+                            }
+                        };
+
+                    let req = EnrollBoardRequest {
+                        ticket: host.ticket().to_string(),
+                        claimed: true,
+                        trust_entries: Some(trust_entries),
+                        seed_device_id: Some(hex_bytes(&host.device_id())),
+                    };
+                    if let Err(e) = enroll_board_admin(
+                        &attach.client,
+                        &attach.normalized_url,
+                        attach.token.as_str(),
+                        &req,
+                        opts.allow_dev_urls,
+                    )
+                    .await
+                    {
+                        let _ = host.remove_server().await;
+                        host.shutdown().await;
+                        node.shutdown().await;
+                        return Err(format!("POST /admin/boards failed: {e}"));
+                    }
+
+                    let active = ActiveServer {
+                        wake_url: attach.spec.wake_url.clone(),
+                        head_base_url: attach.spec.head_base_url.clone(),
+                        endpoint_id: attach.spec.endpoint_id,
+                        device_id: Some(attach.spec.device_id),
+                        trusted: true,
+                    };
+                    match send_wake(
+                        &attach.client,
+                        &active,
+                        &host.board_secret(),
+                        Some(host.device_key()),
+                        host.endpoint_addr(),
+                        WakeReason::Edit,
+                        opts.allow_dev_urls,
+                    )
+                    .await
+                    {
+                        Ok(WakeOutcome::Settled { .. }) => {}
+                        Ok(other) => {
+                            let _ = host.remove_server().await;
+                            host.shutdown().await;
+                            node.shutdown().await;
+                            return Err(format!(
+                                "initial server seed wake did not settle: {other:?}"
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = host.remove_server().await;
+                            host.shutdown().await;
+                            node.shutdown().await;
+                            return Err(format!("initial server seed wake failed: {e}"));
+                        }
+                    }
+
+                    Some(attach.normalized_url)
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "server"))]
+                let attached_server_url: Option<String> = None;
+
+                let grant_role = match opts.mode {
+                    ShareMode::Ro => Role::Viewer,
+                    ShareMode::Rw => Role::Member,
+                    ShareMode::Drop => unreachable!("handled above"),
+                };
+
+                let (invite_link, invite_id, expires_at_ms) = if opts.create_initial_invite {
+                    match host.create_invite(CreateInviteOpts {
+                        ttl_ms: opts.ttl_ms,
+                        target: None,
+                        title: opts.name.as_deref(),
+                        by_name: Some(&by_name),
+                        max_uses: opts.max_uses,
+                        approval,
+                        grant_role,
+                        drop_prefix: None,
+                    }) {
+                        Ok((link, _rec)) => (link.encode(), hex_bytes(&link.id()), link.expires_ms),
+                        Err(e) => {
+                            host.shutdown().await;
+                            node.shutdown().await;
+                            return Err(format!("create initial invite: {e}"));
+                        }
+                    }
+                } else {
+                    (String::new(), String::new(), 0)
+                };
+
+                let board_id = hex_bytes(&host.board_id());
+                (
+                    HostBackend::Restricted(Box::new(host)),
+                    invite_link,
+                    invite_id,
+                    expires_at_ms,
+                    board_id,
+                    attached_server_url,
+                )
+            };
+
+        let layout = match &backend {
+            HostBackend::Restricted(h) => h.layout(),
+            HostBackend::DropBox(d) => d.layout(),
+        };
+        let (target_path, target_kind) = target_path_and_kind(layout.target());
+        let existing_meta = ShareMetadata::load(layout.state_dir()).ok().flatten();
+        let board_id = if board_id.is_empty() {
+            existing_meta
+                .as_ref()
+                .map(|m| m.board_id.clone())
+                .unwrap_or_default()
+        } else {
+            board_id
+        };
         let name = opts
             .name
             .or_else(|| existing_meta.as_ref().and_then(|m| m.name.clone()));
@@ -582,8 +702,12 @@ impl ShareHostSession {
             sealed_revoke_secret: None,
         };
 
-        if let Err(e) = share_registry::register_share(&meta, host.layout().state_dir()) {
-            host.shutdown().await;
+        let state_dir_for_info = layout.state_dir().to_path_buf();
+        if let Err(e) = share_registry::register_share(&meta, &state_dir_for_info) {
+            match backend {
+                HostBackend::Restricted(h) => h.shutdown().await,
+                HostBackend::DropBox(d) => d.shutdown().await,
+            }
             node.shutdown().await;
             return Err(format!("register share: {e}"));
         }
@@ -594,7 +718,7 @@ impl ShareHostSession {
             target_path,
             target_kind,
             mode: opts.mode,
-            state_dir: host.layout().state_dir().to_path_buf(),
+            state_dir: state_dir_for_info,
             board_id,
             invite_link,
             invite_id,
@@ -609,7 +733,7 @@ impl ShareHostSession {
         };
 
         Ok(Self {
-            host,
+            backend,
             info,
             meta,
             progress_rx,
@@ -751,7 +875,7 @@ impl ShareHostSession {
         let session = Self::start(opts).await?;
         let info = session.info.clone();
         let meta = session.meta.clone();
-        let state_dir = session.host.layout().state_dir().to_path_buf();
+        let state_dir = session.layout().state_dir().to_path_buf();
         session.shutdown().await;
         Ok((info, meta, state_dir))
     }
@@ -764,12 +888,85 @@ impl ShareHostSession {
         &self.meta
     }
 
-    pub fn host(&self) -> &RestrictedHost {
-        &self.host
+    pub fn layout(&self) -> &StateLayout {
+        match &self.backend {
+            HostBackend::Restricted(h) => h.layout(),
+            HostBackend::DropBox(d) => d.layout(),
+        }
     }
 
-    pub fn host_mut(&mut self) -> &mut RestrictedHost {
-        &mut self.host
+    pub fn restricted_host(&self) -> Option<&RestrictedHost> {
+        match &self.backend {
+            HostBackend::Restricted(h) => Some(h),
+            HostBackend::DropBox(_) => None,
+        }
+    }
+
+    pub fn restricted_host_mut(&mut self) -> Option<&mut RestrictedHost> {
+        match &mut self.backend {
+            HostBackend::Restricted(h) => Some(h),
+            HostBackend::DropBox(_) => None,
+        }
+    }
+
+    pub fn dropbox_host(&self) -> Option<&DropBoxHost> {
+        match &self.backend {
+            HostBackend::DropBox(d) => Some(d),
+            HostBackend::Restricted(_) => None,
+        }
+    }
+
+    pub fn dropbox_host_mut(&mut self) -> Option<&mut DropBoxHost> {
+        match &mut self.backend {
+            HostBackend::DropBox(d) => Some(d),
+            HostBackend::Restricted(_) => None,
+        }
+    }
+
+    pub fn subscribe_requests(&self) -> watch::Receiver<Vec<PendingInviteRequest>> {
+        match &self.backend {
+            HostBackend::Restricted(h) => h.subscribe_requests(),
+            HostBackend::DropBox(d) => d.subscribe_requests(),
+        }
+    }
+
+    pub fn pending_requests(&self) -> Vec<PendingInviteRequest> {
+        match &self.backend {
+            HostBackend::Restricted(h) => h.pending_requests(),
+            HostBackend::DropBox(d) => d.pending_requests(),
+        }
+    }
+
+    pub async fn approve(
+        &self,
+        device: DeviceId,
+        by_name: Option<&str>,
+    ) -> std::result::Result<bool, String> {
+        match &self.backend {
+            HostBackend::Restricted(h) => h.approve(device, by_name).await,
+            HostBackend::DropBox(d) => d.approve(device, by_name).await,
+        }
+    }
+
+    pub async fn deny(
+        &self,
+        device: DeviceId,
+        by_name: Option<&str>,
+    ) -> std::result::Result<bool, String> {
+        match &self.backend {
+            HostBackend::Restricted(h) => h.deny(device, by_name).await,
+            HostBackend::DropBox(d) => d.deny(device, by_name).await,
+        }
+    }
+
+    pub async fn create_invite(
+        &mut self,
+        opts: CreateInviteOpts<'_>,
+    ) -> std::result::Result<(InviteLink, InviteRecord), String> {
+        match &mut self.backend {
+            HostBackend::Restricted(h) => h.create_invite(opts),
+            HostBackend::DropBox(d) => d.create_drop_invite(opts).await.map_err(|e| e.to_string()),
+        }
     }
 
     pub fn progress_rx(&self) -> watch::Receiver<SyncProgressSnapshot> {
@@ -777,14 +974,26 @@ impl ShareHostSession {
     }
 
     pub async fn wait_exit(&mut self) -> Result<()> {
-        self.host.wait_exit().await
+        match &mut self.backend {
+            HostBackend::Restricted(h) => h.wait_exit().await,
+            HostBackend::DropBox(_) => std::future::pending().await,
+        }
     }
 
     /// Shut down the hosted share and its underlying [`MeshNode`].
     pub async fn shutdown(self) {
-        let node = self.host.node().clone();
-        self.host.shutdown().await;
-        node.shutdown().await;
+        match self.backend {
+            HostBackend::Restricted(h) => {
+                let node = h.node().clone();
+                h.shutdown().await;
+                node.shutdown().await;
+            }
+            HostBackend::DropBox(d) => {
+                let node = d.node().clone();
+                d.shutdown().await;
+                node.shutdown().await;
+            }
+        }
     }
 }
 
@@ -1670,6 +1879,56 @@ mod tests {
         // Subsequent wait_exit after completion returns Ok(()).
         session.wait_exit().await.expect("second wait_exit after completion");
         session.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn drop_mode_rejects_file_multi_use_and_server() {
+        let root = std::env::temp_dir().join(format!(
+            "riftpipe-share-session-drop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("dir");
+        let file = root.join("file.txt");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+
+        let mut opts_file = ShareHostOptions::new(ContentTarget::File(file));
+        opts_file.mode = ShareMode::Drop;
+        opts_file.state_dir = Some(state_dir.clone());
+        let err = ShareHostSession::start(opts_file)
+            .await
+            .err()
+            .expect("drop mode must reject file target");
+        assert!(err.contains("directory"), "unexpected err: {err}");
+        assert!(!state_dir.exists(), "must fail before touching state_dir");
+
+        for bad_uses in [Some(2), None] {
+            let mut opts_uses = ShareHostOptions::new(ContentTarget::Dir(dir.clone()));
+            opts_uses.mode = ShareMode::Drop;
+            opts_uses.max_uses = bad_uses;
+            opts_uses.state_dir = Some(state_dir.clone());
+            let err = ShareHostSession::start(opts_uses)
+                .await
+                .err()
+                .expect("drop mode must reject max_uses != Some(1)");
+            assert!(err.contains("max-uses 1"), "unexpected err: {err}");
+            assert!(!state_dir.exists(), "must fail before touching state_dir");
+        }
+
+        let mut opts_srv = ShareHostOptions::new(ContentTarget::Dir(dir));
+        opts_srv.mode = ShareMode::Drop;
+        opts_srv.server_url = Some("https://relay.example.com".to_string());
+        opts_srv.state_dir = Some(state_dir.clone());
+        let err = ShareHostSession::start(opts_srv)
+            .await
+            .err()
+            .expect("drop mode must reject --server");
+        assert!(err.contains("--server"), "unexpected err: {err}");
+        assert!(!state_dir.exists(), "must fail before touching state_dir");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

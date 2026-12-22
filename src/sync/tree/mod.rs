@@ -208,6 +208,8 @@ pub struct TreePeer {
     layout: Option<crate::sync::layout::StateLayout>,
     /// Symmetric path ignore/include/exclude filter (defaults to [`PathFilter::allow_all`]).
     path_filter: PathFilter,
+    /// Optional virtual outbound prefix for `Role::Drop` peers (overrides `auth.my_drop_prefix()`).
+    drop_outbound_prefix: Option<String>,
 }
 
 /// Minimum age a file's mtime must have before [`TreePeer::local_changes_for_rel`]
@@ -330,6 +332,7 @@ impl TreePeer {
             wal_state: HashMap::new(),
             layout: None,
             path_filter: PathFilter::allow_all(),
+            drop_outbound_prefix: None,
         }
     }
     /// Record or clear cached stat metadata for a path in `seen`.
@@ -351,6 +354,11 @@ impl TreePeer {
     pub fn set_sync_mode(&mut self, mode: SyncMode) {
         self.mode = mode;
         self.syncer.set_defer_conflicts(self.defer_conflicts_for(None));
+    }
+
+    /// Configure an explicit outbound prefix mount for `Role::Drop` peers.
+    pub fn set_drop_outbound_prefix(&mut self, prefix: Option<String>) {
+        self.drop_outbound_prefix = prefix;
     }
 
     /// Whether root-origin `.md` conflicts should yield to the remote peer.

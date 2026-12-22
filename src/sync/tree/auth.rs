@@ -457,11 +457,44 @@ impl TreePeer {
     /// sealed under the current epoch. `None` when restricted and we hold no epoch
     /// key yet (the edit stays in the syncer and goes out with our full state once
     /// we're wrapped in), and for anything but a read request while view-only.
+    /// Rewrite outbound drop-allowed sync messages to sit under this peer's assigned
+    /// `Role::Drop` prefix (if not already prefixed), so droppers can drop files directly
+    /// from their local directory without manually creating a `drop-<hex8>/` subfolder.
+    fn rewrite_drop_outbound(&self, mut msg: SyncMsg) -> SyncMsg {
+        let Some(prefix) = self
+            .drop_outbound_prefix
+            .as_deref()
+            .or_else(|| self.auth.my_drop_prefix())
+        else {
+            return msg;
+        };
+        if !msg.is_drop_write() {
+            return msg;
+        }
+        let prepend = |p: &mut String| {
+            if !p.starts_with(prefix) {
+                *p = format!("{prefix}{p}");
+            }
+        };
+        match &mut msg {
+            SyncMsg::TextDelta { path, .. }
+            | SyncMsg::Lww { path, .. }
+            | SyncMsg::WalFrames { path, .. }
+            | SyncMsg::Record { path, .. }
+            | SyncMsg::StratDelta { path, .. }
+            | SyncMsg::StratAdvert { path, .. }
+            | SyncMsg::BlobManifest { path, .. } => prepend(path),
+            _ => {}
+        }
+        msg
+    }
+
     pub(crate) fn sign_mesh(&self, msg: SyncMsg) -> Option<MeshMsg> {
         if self.recovery_auth_blocked {
             return None;
         }
         let msg = self.publishable_outbound(msg)?;
+        let msg = self.rewrite_drop_outbound(msg);
         self.auth.sign_mesh(msg)
     }
 
@@ -481,6 +514,7 @@ impl TreePeer {
             }
             return None;
         }
+        let msg = self.rewrite_drop_outbound(msg);
         match self.auth.sign_local(msg) {
             SignLocalOutcome::Send(out) => Some(out),
             SignLocalOutcome::ViewOnly | SignLocalOutcome::Unavailable => None,

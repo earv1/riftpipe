@@ -3380,6 +3380,12 @@ async fn run_inner(
                                         sync_state(peer, state_dir, &mut last_state);
                                         sync.set_blocked(peer.write_block());
                                         sync.save();
+                                        if peer.my_role()
+                                            == Some(riftpipe_core::security::identity::Role::Viewer)
+                                            && !peer.sync_mode().is_sink()
+                                        {
+                                            peer.set_sync_mode(SyncMode::sink());
+                                        }
                                     }
                                     if peer.founder().is_some() {
                                         active_delegation = None;

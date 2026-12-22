@@ -14,9 +14,9 @@ pub enum ShareMode {
     /// Bidirectional read-write sync (default).
     #[default]
     Rw,
-    /// Read-only broadcast from host to joiners (awaiting Share 3/7 enforcement).
+    /// Read-only broadcast from host to joiners (`Role::Viewer`).
     Ro,
-    /// Write-only dropbox from joiners to host (awaiting Share 3/7 enforcement).
+    /// Write-only blind drop-box from joiners to host (`Role::Drop`, per-invite isolated topic).
     Drop,
 }
 
@@ -49,7 +49,7 @@ impl ShareMode {
 
     /// Whether this share mode is currently enforced and safe to run.
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::Rw)
+        matches!(self, Self::Rw | Self::Ro | Self::Drop)
     }
 
     /// Fail closed unless this share mode is implemented and enforced.
@@ -133,20 +133,10 @@ mod tests {
     }
 
     #[test]
-    fn ensure_supported_fails_closed_on_ro_and_drop() {
-        assert!(ShareMode::Rw.is_implemented());
-        assert_eq!(ShareMode::Rw.ensure_supported(), Ok(()));
-
-        assert!(!ShareMode::Ro.is_implemented());
-        let ro_err = ShareMode::Ro.ensure_supported().unwrap_err();
-        assert_eq!(ro_err, ShareModeError::Unsupported(ShareMode::Ro));
-        assert!(ro_err.to_string().contains("Share 3/7"), "{ro_err}");
-        assert!(ro_err.to_string().contains("--mode rw"), "{ro_err}");
-
-        assert!(!ShareMode::Drop.is_implemented());
-        let drop_err = ShareMode::Drop.ensure_supported().unwrap_err();
-        assert_eq!(drop_err, ShareModeError::Unsupported(ShareMode::Drop));
-        assert!(drop_err.to_string().contains("Share 3/7"), "{drop_err}");
-        assert!(drop_err.to_string().contains("--mode rw"), "{drop_err}");
+    fn all_modes_are_supported() {
+        for mode in [ShareMode::Rw, ShareMode::Ro, ShareMode::Drop] {
+            assert!(mode.is_implemented(), "{mode:?} should be implemented");
+            assert_eq!(mode.ensure_supported(), Ok(()));
+        }
     }
 }
