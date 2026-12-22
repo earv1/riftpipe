@@ -65,6 +65,9 @@ who approves after comparing safety codes, and the board arrives sealed to the r
 ### [`wal-db-architecture.md`](wal-db-architecture.md) — hardening WAL for a production database
 Five-layer target architecture for making Riftpipe's WAL solid enough to back a real local-first or replicated database: crash-safe binary segments (`CRC32C` + `fsync` + `flock`), atomic transactions, disk-backed indexing with `u64` seqs, cryptographic `DeviceId` writer binding + equivocation proofs, signed causal-cut snapshots over direct iroh streams, retention/truncation, and a dual-mode deterministic SQLite/DuckDB materializer (commutative fast path + checkpoint/rewind-replay).
 
+### [`auto-capture-events.md`](auto-capture-events.md) — generic auto-captured file & record events
+Declarative opt-in write-diff capture (`CaptureConfig` + pure sans-I/O `CaptureCoalescer` in `riftpipe-core`) emitting compact `record.*` / `file.*` JSONL events on local writes with `ignore_fields`, settle coalescing, and generic multi-file `batch` IDs, letting apps like `riftboard` replace hand-written `logEvent` calls and `editSettle.ts` (`tk_214fe44b`, `tk_56d31e5a`).
+
 ### [`iroh-gossip-upstream.md`](iroh-gossip-upstream.md) — internal note (not filed upstream)
 Same-key restart and `Scope::Neighbors` vs lazy peers; the workarounds are
 shipped in the tree. Kept as an internal record, not planned to file with
