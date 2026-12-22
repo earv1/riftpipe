@@ -955,14 +955,18 @@ impl AuthSession {
             MeshMsg::SignedSync(sw) => {
                 let Some(author) = sw.author_verified() else { return };
                 let Ok(m) = postcard::from_bytes::<SyncMsg>(&sw.payload) else { return };
-                (m, Writer::Signed { authorized: self.trust.is_authorized(&author) }, Some(author))
+                let writer = Writer::Signed {
+                    role: self.trust.role(&author),
+                    drop_prefix: self.trust.drop_prefix(&author),
+                };
+                (m, writer, Some(author))
             }
             _ => return,
         };
         match self.mode().admit(&msg, writer) {
             Admit::Apply => effects.admitted_sync.push((msg, author)),
+            Admit::ApplyDrop | Admit::Drop => {}
             Admit::ReadOnly => effects.read_only_sync.push((msg, author)),
-            Admit::Drop => {}
         }
     }
 
