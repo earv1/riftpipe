@@ -4,6 +4,7 @@
 //! board's persisted auth state (`auth_store`) lives in `crate::security`.
 //!
 //!   control   live admin commands (revoke/grant) for a running mesh peer, via <dir>/.riftpipe-control
+//!   connect   reusable mesh/signaling connect accept/dial session driver
 //!   status    <dir>/.riftpipe-sync.json: a mesh session's neighbors, last peer, held edits
 //!   events    native filesystem append-only event-log store (`events/`, `<dir>/events/`)
 //!   manifest  riftpipe.toml: glob -> algorithm (§17)
@@ -43,6 +44,8 @@ pub use blob_transport::{
 };
 #[cfg(feature = "tree")]
 pub mod checkpoint;
+#[cfg(feature = "mesh")]
+pub mod connect;
 #[cfg(feature = "tree")]
 pub mod control;
 #[cfg(feature = "events")]

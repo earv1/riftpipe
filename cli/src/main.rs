@@ -977,8 +977,8 @@ async fn share(file: &str, opts: &Opts) -> riftpipe::net::Result<()> {
     let ticket = Ticket::new(addr);
     let secret = ticket.secret;
     let encoded = ticket.encode();
-    let sidecar = write_ticket_sidecar(std::path::Path::new(file), &encoded);
-    announce_ticket(&encoded, &sidecar, opts.print_ticket, "share this ticket with a peer");
+    let sidecar = riftpipe::sync::connect::write_ticket_sidecar(std::path::Path::new(file), &encoded);
+    riftpipe::sync::connect::announce_ticket(&encoded, &sidecar, opts.print_ticket, "share this ticket with a peer");
     eprintln!("waiting for a peer to join...");
 
     // A directory -> folder mode: multiplex every resource over one link, each on
@@ -1051,15 +1051,30 @@ async fn join(ticket: &str, file: &str, opts: &Opts) -> riftpipe::net::Result<()
     live_file_loop(file, &mut *nl.link).await
 }
 
-/// `riftpipe connect <target> <dir>`: tree-sync `dir` with a peer. `<target>`
-/// resolves in order:
-///
-/// 1. a browser share **link** (anything with `#`) → the fragment after the
-///    LAST `#` is the ticket, resolved by the rules below;
-/// 2. a mesh ticket — hex(postcard(EndpointAddr)), what `connect --accept` prints
-///    and a browser peer's share link carries → join its iroh-gossip mesh (same
-///    topic + wire frames browsers and CLI hosts speak; no signaling server);
-/// 3. anything else → a signaling connection-id (WebRTC via `--signal`).
+fn to_connect_options(
+    opts: &Opts,
+    discovery: riftpipe::net::rendezvous::DiscoveryConfig,
+) -> riftpipe::sync::connect::ConnectOptions {
+    riftpipe::sync::connect::ConnectOptions {
+        manifest: opts.manifest.as_ref().map(std::path::PathBuf::from),
+        metrics: opts.metrics.as_ref().map(std::path::PathBuf::from),
+        signal: opts.signal.clone(),
+        restricted: opts.restricted,
+        grant: opts.grant.clone(),
+        name: opts.name.clone(),
+        new_board: opts.new_board,
+        access: opts.access.clone(),
+        discovery,
+        print_ticket: opts.print_ticket,
+        state_dir: opts.state_dir.as_ref().map(std::path::PathBuf::from),
+        file: opts.file,
+        include: opts.include.clone(),
+        exclude: opts.exclude.clone(),
+        no_default_ignore: opts.no_default_ignore,
+        once: opts.once,
+    }
+}
+
 async fn connect_dial(
     target: &str,
     dir: &str,
@@ -1068,157 +1083,15 @@ async fn connect_dial(
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
     telemetry_tx: Option<tokio::sync::watch::Sender<riftpipe_core::sync::telemetry::SyncTelemetrySnapshot>>,
 ) -> riftpipe::net::Result<()> {
-    // A share link carries the ticket in its URL fragment (after the LAST '#').
-    let target = target.rsplit('#').next().unwrap_or(target);
-    if let Some(decoded) = riftpipe::sync::mesh::decode_ticket(target) {
-        // Browser mesh path: join the board's sealed gossip swarm as a native
-        // peer. The ticket's BoardSecret derives the topic + frame cipher.
-        let layout = resolve_cli_layout(dir, opts)?;
-        let content_root = layout.content_root().to_path_buf();
-        let state_dir = layout.state_dir().to_path_buf();
-        let path_filter = build_path_filter(&content_root, opts);
-        let (watcher, rx) = riftpipe::sync::tree::watch_target_filtered(layout.target(), path_filter.clone());
-        let mut peer = riftpipe::sync::tree::TreePeer::new();
-        peer.set_path_filter(path_filter.clone());
-        if layout.is_external() || matches!(layout.target(), riftpipe::sync::layout::ContentTarget::File(_)) {
-            peer.set_layout(layout.clone());
-        }
-        peer.lock_mesh_tree(&content_root)?;
-        let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&decoded.board);
-        apply_auth(&mut peer, &state_dir, opts, AuthRole::Joiner, binding)?;
-        eprintln!(
-            "[riftpipe] joining sealed board {} (host {}); syncing {}",
-            riftpipe::sync::mesh::board_fingerprint(&decoded.board),
-            decoded.addr.id,
-            content_root.display()
-        );
-        let (confirm_tx, mut confirm_rx) = riftpipe::sync::mesh::confirm_channel();
-        let (progress_tx, progress_rx) = riftpipe::sync::mesh::progress_channel();
-        let mut reporter_rx = progress_rx.clone();
-        let reporter_task = tokio::spawn(async move {
-            let mut last_line: Option<String> = None;
-            loop {
-                let snap = reporter_rx.borrow_and_update().clone();
-                if let Some(line) = format_progress_line(&snap) {
-                    if last_line.as_deref() != Some(line.as_str()) {
-                        eprintln!("{line}");
-                        last_line = Some(line);
-                    }
-                }
-                if reporter_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
-        let mut run_opts = riftpipe::sync::mesh::RunOpts::new()
-            .with_watch(rx)
-            .with_poll(watcher.is_none())
-            .with_path_filter(path_filter)
-            .with_confirm(confirm_tx)
-            .with_progress(progress_tx);
-        if layout.is_external() {
-            run_opts = run_opts.with_state_dir(state_dir);
-        }
-        if let Some(tx) = telemetry_tx {
-            run_opts = run_opts.with_telemetry(tx);
-        }
-        let allow_dev = riftpipe::sync::wake_client::allow_dev_urls_from_env();
-        if let Some(hint) = decoded.server_hint(allow_dev) {
-            run_opts = run_opts.with_server_hint(hint).with_fresh_invite(true);
-        }
-        let once_handle = if opts.once {
-            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-            let effective_shutdown = match shutdown {
-                Some(ext_stop) => {
-                    let (merged_tx, merged_rx) = tokio::sync::oneshot::channel();
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = ext_stop => {}
-                            _ = stop_rx => {}
-                        }
-                        let _ = merged_tx.send(());
-                    });
-                    merged_rx
-                }
-                None => stop_rx,
-            };
-            run_opts = run_opts.with_shutdown(effective_shutdown);
-            let mut once_progress_rx = progress_rx;
-            Some(tokio::spawn(async move {
-                let res = riftpipe::sync::wait_converged(
-                    &mut confirm_rx,
-                    &mut once_progress_rx,
-                    riftpipe::sync::ConvergeOpts::default(),
-                )
-                .await;
-                match &res {
-                    Ok(final_snap) => {
-                        eprintln!(
-                            "[riftpipe] converged — ↑{} files ({}B) ↓{} files ({}B), exiting (--once)",
-                            final_snap.files_sent,
-                            final_snap.bytes_sent,
-                            final_snap.files_received,
-                            final_snap.bytes_received,
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!("[riftpipe] --once failed: {e}");
-                    }
-                }
-                let _ = stop_tx.send(());
-                res
-            }))
-        } else {
-            if let Some(stop) = shutdown {
-                run_opts = run_opts.with_shutdown(stop);
-            }
-            None
-        };
-        let run_res = riftpipe::sync::mesh::join_and_run_with_opts(
-            decoded.board,
-            decoded.addr,
-            discovery,
-            &content_root,
-            &mut peer,
-            run_opts,
-        )
-        .await;
-        reporter_task.abort();
-        if let Some(handle) = once_handle {
-            let once_res = handle.await;
-            run_res?;
-            match once_res {
-                Ok(Ok(_)) => return Ok(()),
-                Ok(Err(e)) => return Err(anyerr(e)),
-                Err(e) => return Err(anyerr(e)),
-            }
-        }
-        return run_res;
-    }
-    if riftpipe_core::security::ticket::is_prefixed_link(target) {
-        return Err(riftpipe::net::anyerr("invalid or unsupported board ticket (t2./inv1.)"));
-    }
-    // Connection-id path (WebRTC via signaling). There's no iroh Endpoint here,
-    // so the tmux metrics side-car (which needs one for `connection_kind`)
-    // can't run — the session's byte totals are reported when it ends instead.
-    let signal = opts
-        .signal
-        .clone()
-        .unwrap_or_else(|| "ws://127.0.0.1:9000".to_string());
-    let counters = Arc::new(Counters::default());
-    let res = match shutdown {
-        Some(stop) => tokio::select! {
-            r = riftpipe::sync::tree::connect(&signal, target, dir, counters.clone()) => r,
-            _ = stop => Ok(()),
-        },
-        None => riftpipe::sync::tree::connect(&signal, target, dir, counters.clone()).await,
-    };
-    eprintln!(
-        "[riftpipe] session ended — ↑{}B ↓{}B",
-        counters.sent.load(std::sync::atomic::Ordering::Relaxed),
-        counters.recv.load(std::sync::atomic::Ordering::Relaxed),
-    );
-    res
+    let connect_opts = to_connect_options(opts, discovery);
+    riftpipe::sync::connect::run_connect_dial(
+        target,
+        std::path::Path::new(dir),
+        &connect_opts,
+        shutdown,
+        telemetry_tx,
+    )
+    .await
 }
 
 /// Parse 64 hex chars into a 32-byte array (a device id or a seed).
@@ -1233,209 +1106,21 @@ fn hex_to_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Which side configures auth: the board's host (founder) or a joiner.
-#[derive(Clone, Copy)]
-enum AuthRole {
-    /// `connect --accept`; `resuming` = an existing `<dir>/.riftpipe-host` is resumed.
-    Host { resuming: bool },
-    /// `connect <ticket> <dir>`.
-    Joiner,
-}
-
-/// Configure device-linking auth on a mesh `TreePeer` bound to `board` when
-/// `--restricted` or `--access <mode>` is set: load/persist this device's identity, turn on signing +
-/// enforcement, and restore the board's persisted trust log + epoch announces
-/// (`<dir>/.riftpipe-sync/<board>/auth.state`). A host then checks it may resume
-/// (`mesh::check_restricted_resume`), self-signs the genesis, and grants each
-/// `--grant <hex>` device id as a Member unless the log already knows it, and moves
-/// the general-access dial to `--access <mode>` if it differs. Prints
-/// this device's id (share it to be granted). No-op otherwise.
-fn apply_auth(
-    peer: &mut riftpipe::sync::tree::TreePeer,
-    dir: &std::path::Path,
-    opts: &Opts,
-    role: AuthRole,
-    binding: riftpipe_core::security::identity::BoardBinding,
-) -> riftpipe::net::Result<()> {
-    use riftpipe::sync::tree::{AuthRestore, StartupGrant};
-    peer.set_board(binding);
-    peer.lock_recovery_namespace(dir)?;
-    let access = match opts.access.as_deref() {
-        None => None,
-        Some(s) => Some(
-            riftpipe_core::security::epoch::AccessMode::parse(s)
-                .ok_or_else(|| anyerr(format!("--access must be restricted, viewer or editor (got {s:?})")))?,
-        ),
-    };
-    if !opts.restricted && access.is_none() {
-        if opts.name.is_some() {
-            eprintln!("[auth] --name only applies with --restricted (ignored)");
-        }
-        if matches!(role, AuthRole::Host { .. }) && binding.creator.is_some() {
-            let key = riftpipe::sync::mesh::load_or_create_device(dir)
-                .map_err(|e| anyerr(format!("{}/.device: {e}", dir.display())))?;
-            peer.set_identity(key, false);
-            let _ = peer.restore_auth(dir);
-        }
-        return Ok(());
-    }
-    let key = riftpipe::sync::mesh::load_or_create_device(dir).map_err(|e| anyerr(format!("{}/.device: {e}", dir.display())))?;
-    let id_hex: String = key.id().iter().map(|b| format!("{b:02x}")).collect();
-    peer.set_identity(key, true);
-    let genesis = peer.make_genesis(None).ok_or_else(|| anyerr("missing identity or board binding"))?;
-    let restore = peer.restore_auth(dir);
-    if access.is_some() && matches!(role, AuthRole::Joiner) {
-        eprintln!("[auth] --access only applies to the host (connect --accept); a joiner follows the board's setting — an Admin changes it with `riftpipe access <dir> <mode>`");
-    }
-    match (&restore, role) {
-        (AuthRestore::Restored { trust, epochs }, _) => {
-            eprintln!("[auth] restored {trust} trust entries and {epochs} epoch announces for this board")
-        }
-        (AuthRestore::Rejected(why), AuthRole::Joiner) => {
-            eprintln!("[auth] ignoring the persisted trust log/epochs ({why}) — relearning them from the board")
-        }
-        _ => {}
-    }
-    if let AuthRole::Host { resuming } = role {
-        let mark = riftpipe::sync::mesh::read_auth_mark(dir);
-        riftpipe::sync::mesh::check_restricted_resume(dir, resuming, &restore, peer.founder(), peer.device_id(), mark)?;
-        peer.track_auth_mark();
-    }
-    peer.recover_auth(dir)?;
-    if let AuthRole::Host { .. } = role {
-        peer.add_trust(genesis);
-        for g in &opts.grant {
-            let Some(gid) = hex_to_32(g) else {
-                eprintln!("[auth] ignoring malformed --grant {g}");
-                continue;
-            };
-            match peer.grant_at_startup(gid) {
-                StartupGrant::Granted => eprintln!("[auth] granted device {g} (Member)"),
-                StartupGrant::AlreadyAuthorized => {
-                    eprintln!("[auth] --grant {g} skipped: already authorized on this board")
-                }
-                StartupGrant::Revoked => eprintln!(
-                    "[auth] --grant {g} skipped: this device was revoked on this board — re-authorize it on the running board with: riftpipe grant {} {g}",
-                    dir.display()
-                ),
-                StartupGrant::NoIdentity => {}
-            }
-        }
-        if let Some(mode) = access {
-            if let riftpipe::sync::tree::StartupAccess::Kept(stored) = peer.access_at_startup(mode, dir) {
-                eprintln!(
-                    "[access] --access {} ignored: this board's stored setting is {} (it was changed on the running board) — change it with: riftpipe access {} {}",
-                    mode.as_str(),
-                    stored.as_str(),
-                    dir.display(),
-                    mode.as_str()
-                );
-            }
-        }
-        // Persist the genesis + grants now, not first in the mesh loop: a first run
-        // that dies while going online must still be resumable (its .riftpipe-host
-        // already exists). Epoch 1 is minted and saved by the loop's startup.
-        peer.save_auth(dir);
-    }
-    if let Some(n) = &opts.name {
-        peer.set_request_name(n);
-    }
-    eprintln!("[auth] restricted mode — this device id: {id_hex}");
-    eprintln!("[access] general access: {} ({})", peer.mode().as_str(), peer.mode().describe());
-    if matches!(role, AuthRole::Joiner) {
-        if let Some(req) = peer.my_request() {
-            let name_json = serde_json::to_string(&req.name).unwrap_or_default();
-            let safety = req.safety_code();
-            let safety_nospace = safety.replace(' ', "");
-            eprintln!(
-                "[auth] join request name={name_json} safety={safety} — the board owner approves it with: riftpipe approve <their-dir> {safety_nospace}"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// `riftpipe connect --accept <dir>`: the hosting side of tree sync — it
-/// **hosts a gossip-mesh swarm** for `dir` and writes a mesh ticket to the
-/// `<dir>.ticket` sidecar (printed only with `--print-ticket`: it holds the board secret). This is the exact protocol a browser host
-/// speaks, so browsers and CLI peers join with the same `connect <ticket>` —
-/// one mesh, no signaling, no native-only transport. Edits on any peer
-/// converge. `_opts` (e.g. `--metrics`) is unused: the metrics side-car reports
-/// a single link's `connection_kind`, which a swarm doesn't have. The same
-/// `dir` is the same board across restarts (identity + board secret persist
-/// in `<dir>/.riftpipe-host`); `--new-board` mints a new one. A `--restricted`
-/// host also resumes its trust log + epochs from
-/// `<dir>/.riftpipe-sync/<board>/auth.state`.
 async fn connect_accept(
     dir: &str,
     opts: &Opts,
     discovery: riftpipe::net::rendezvous::DiscoveryConfig,
-    mut shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
     telemetry_tx: Option<tokio::sync::watch::Sender<riftpipe_core::sync::telemetry::SyncTelemetrySnapshot>>,
 ) -> riftpipe::net::Result<()> {
-    use riftpipe::sync::{mesh, tree};
-    use std::time::Duration;
-
-    let layout = resolve_cli_layout(dir, opts)?;
-    let content_root = layout.content_root().to_path_buf();
-    let state_dir = layout.state_dir().to_path_buf();
-    let path_filter = build_path_filter(&content_root, opts);
-    let mut peer = tree::TreePeer::new();
-    peer.set_path_filter(path_filter.clone());
-    if layout.is_external() || matches!(layout.target(), riftpipe::sync::layout::ContentTarget::File(_)) {
-        peer.set_layout(layout.clone());
-    }
-    peer.lock_mesh_tree(&content_root)?;
-    // Host role: load (or mint) a persisted identity + board secret, so a
-    // restart resumes the SAME board (same topic, same EndpointId) instead of
-    // a different one.
-    let resuming = mesh::host_resumes(&state_dir, opts.new_board);
-    let host = mesh::load_or_create_host(&state_dir, opts.new_board)?;
-    let binding = riftpipe_core::security::identity::BoardBinding::from_secret(&host.board);
-    apply_auth(&mut peer, &state_dir, opts, AuthRole::Host { resuming }, binding)?; // founder: genesis + any --grant ids
-    let (watcher, rx) = tree::watch_target_filtered(layout.target(), path_filter.clone());
-
-    // Go online (best-effort relay home) so the ticket dials cross-network.
-    let Some(session) = (match shutdown.as_mut() {
-        Some(stop) => tokio::select! {
-            r = mesh::open_host(&state_dir, host, discovery, Duration::from_secs(5)) => Some(r?),
-            _ = stop => None,
-        },
-        None => Some(mesh::open_host(&state_dir, host, discovery, Duration::from_secs(5)).await?),
-    }) else {
-        return Ok(());
-    };
-    let sidecar = write_ticket_sidecar(&state_dir, &session.ticket);
-    announce_ticket(
-        &session.ticket,
-        &sidecar,
-        opts.print_ticket,
-        "share this ticket — a browser or CLI joins the same sealed board with `connect`",
-    );
-    let host_file_name = if session.host.version == 2 { mesh::HOST_FILE_V2 } else { mesh::HOST_FILE };
-    eprintln!(
-        "[mesh] host id {} (board {}) — identity + board secret persist in {}/{} (restart = same board; --new-board mints a new link)",
-        session.conn.endpoint().id(),
-        mesh::board_fingerprint(&session.host.board),
-        state_dir.display(),
-        host_file_name
-    );
-    eprintln!("hosting {} on the gossip mesh (sealed); waiting for peers...", dir);
-
-    let mut run_opts = mesh::RunOpts::new()
-        .with_watch(rx)
-        .with_poll(watcher.is_none())
-        .with_path_filter(path_filter);
-    if layout.is_external() {
-        run_opts = run_opts.with_state_dir(state_dir);
-    }
-    if let Some(stop) = shutdown {
-        run_opts = run_opts.with_shutdown(stop);
-    }
-    if let Some(tx) = telemetry_tx {
-        run_opts = run_opts.with_telemetry(tx);
-    }
-    mesh::run_with(session.conn, &content_root, &mut peer, run_opts).await
+    let connect_opts = to_connect_options(opts, discovery);
+    riftpipe::sync::connect::run_connect_accept(
+        std::path::Path::new(dir),
+        &connect_opts,
+        shutdown,
+        telemetry_tx,
+    )
+    .await
 }
 
 /// Extract `--state-dir <path>` from a slice of CLI arguments, returning the optional state dir
@@ -1458,61 +1143,6 @@ fn split_state_dir_flag(args: &[String]) -> (Option<std::path::PathBuf>, Vec<&st
     (state_dir, rest)
 }
 
-/// Resolve a CLI `<file|dir>` + optional `--state-dir` / `--file` into a prepared [`StateLayout`].
-fn resolve_cli_layout(raw_path: &str, opts: &Opts) -> riftpipe::net::Result<riftpipe::sync::layout::StateLayout> {
-    use riftpipe::sync::layout::{ContentTarget, StateLayout};
-    let p = std::path::Path::new(raw_path);
-    let is_file = opts.file || p.is_file();
-    if is_file {
-        let target = ContentTarget::File(p.to_path_buf()).validate_and_prepare()?;
-        let state_dir = match opts.state_dir.as_deref() {
-            Some(sd) => std::path::PathBuf::from(sd),
-            None => StateLayout::default_state_dir(&StateLayout::derive_share_id(&target)).map_err(anyerr)?,
-        };
-        let layout = StateLayout::external(target, state_dir);
-        layout.ensure_state_dir().map_err(anyerr)?;
-        Ok(layout)
-    } else if let Some(sd) = opts.state_dir.as_deref() {
-        let target = ContentTarget::Dir(p.to_path_buf()).validate_and_prepare()?;
-        let layout = StateLayout::external(target, sd);
-        layout.ensure_state_dir().map_err(anyerr)?;
-        Ok(layout)
-    } else {
-        let canon = riftpipe::sync::tree::prepare_dir(p)?;
-        Ok(StateLayout::in_tree(canon))
-    }
-}
-
-/// The `<dir>.ticket` sidecar for scripts: owner-only, sealed when `dir` holds the
-/// `secrets::MARKER_FILE` (a board `riftpipe boards` manages). Best effort: the path if written.
-fn write_ticket_sidecar(dir: &std::path::Path, ticket: &str) -> Option<std::path::PathBuf> {
-    use riftpipe::security::secrets::{is_sealed_dir, write_secret_file};
-    let path = std::path::PathBuf::from(format!("{}.ticket", dir.display()));
-    match write_secret_file(&path, ticket.as_bytes(), is_sealed_dir(dir)) {
-        Ok(()) => Some(path),
-        Err(e) => {
-            eprintln!("[riftpipe] couldn't write the ticket sidecar {}: {e}", path.display());
-            None
-        }
-    }
-}
-
-/// Tell the user where the ticket is without logging it: the ticket holds the board secret,
-/// and a host's stderr is a log (a pod log, a launchd/systemd journal). `--print-ticket`
-/// (`print`) prints it after `headline` as before; else only where to get it.
-fn announce_ticket(ticket: &str, sidecar: &Option<std::path::PathBuf>, print: bool, headline: &str) {
-    if print {
-        eprintln!("{headline}:\n\n{ticket}\n");
-        return;
-    }
-    match sidecar {
-        Some(path) => eprintln!(
-            "the ticket (it holds the board secret) is in {} — or `riftpipe boards link <slug>` for a managed board; --print-ticket prints it here",
-            path.display()
-        ),
-        None => eprintln!("the ticket (it holds the board secret) isn't printed — rerun with --print-ticket to print it here"),
-    }
-}
 
 fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -2073,90 +1703,6 @@ fn validate_connect_opts(opts: &Opts) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn build_path_filter(content_root: &std::path::Path, opts: &Opts) -> riftpipe_core::sync::PathFilter {
-    let filter_cfg = riftpipe_core::sync::filter::PathFilterConfig {
-        no_default_ignore: opts.no_default_ignore,
-        ignore_file_rules: Vec::new(),
-        exclude_patterns: opts.exclude.clone(),
-        include_patterns: opts.include.clone(),
-    };
-    riftpipe::sync::tree::filter::load_path_filter(content_root, &filter_cfg)
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.1} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn format_progress_line(snap: &riftpipe_core::sync::SyncProgressSnapshot) -> Option<String> {
-    use riftpipe_core::sync::progress::TransferDirection;
-    use riftpipe_core::sync::telemetry::ConnKind;
-    if snap.files_sent == 0
-        && snap.files_received == 0
-        && snap.bytes_sent == 0
-        && snap.bytes_received == 0
-        && snap.in_flight.is_empty()
-    {
-        return None;
-    }
-    let mut parts = Vec::new();
-    if snap.files_received > 0 || snap.bytes_received > 0 {
-        parts.push(format!(
-            "↓{} files ({})",
-            snap.files_received,
-            format_bytes(snap.bytes_received)
-        ));
-    }
-    if snap.files_sent > 0 || snap.bytes_sent > 0 {
-        parts.push(format!(
-            "↑{} files ({})",
-            snap.files_sent,
-            format_bytes(snap.bytes_sent)
-        ));
-    }
-    if let Some(first) = snap.in_flight.first() {
-        let pct = if first.total_bytes > 0 {
-            ((first.transferred_bytes as u128 * 100) / first.total_bytes as u128).min(100)
-        } else {
-            100
-        };
-        let arrow = match first.direction {
-            TransferDirection::Receiving => "↓",
-            TransferDirection::Sending => "↑",
-        };
-        parts.push(format!(
-            "{arrow}{} {pct}% ({}/{} chunks)",
-            first.path, first.chunks_done, first.chunks_total
-        ));
-    }
-    if !snap.peers.is_empty() {
-        let kind_label = if snap.peers.iter().any(|p| p.conn_kind == ConnKind::Direct) {
-            "direct"
-        } else if snap.peers.iter().any(|p| p.conn_kind == ConnKind::Relay) {
-            "relay"
-        } else {
-            "unknown"
-        };
-        let noun = if snap.peers.len() == 1 { "peer" } else { "peers" };
-        parts.push(format!("{} {noun} ({kind_label})", snap.peers.len()));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(format!("[riftpipe] {}", parts.join(" | ")))
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -2215,7 +1761,7 @@ mod tests {
 
     #[test]
     fn format_progress_line_renders_in_flight_and_peer_kind() {
-        assert_eq!(format_progress_line(&SyncProgressSnapshot::default()), None);
+        assert_eq!(riftpipe::sync::connect::format_progress_line(&SyncProgressSnapshot::default()), None);
         let snap = SyncProgressSnapshot {
             files_received: 2,
             bytes_received: 18 * 1024 * 1024,
@@ -2236,7 +1782,7 @@ mod tests {
             }],
             ..SyncProgressSnapshot::default()
         };
-        let line = format_progress_line(&snap).expect("progress line");
+        let line = riftpipe::sync::connect::format_progress_line(&snap).expect("progress line");
         assert!(line.contains("↓2 files (18.0 MiB)"), "line was {line}");
         assert!(line.contains("assets/model.bin 34% (37/104 chunks)"), "line was {line}");
         assert!(line.contains("1 peer (direct)"), "line was {line}");
