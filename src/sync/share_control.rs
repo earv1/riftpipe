@@ -334,6 +334,8 @@ pub fn add_share_invite(
             by_name: entry.name.as_deref(),
             max_uses,
             approval,
+            grant_role: riftpipe_core::security::identity::Role::Member,
+            drop_prefix: None,
         },
         now_ms(),
     )?;

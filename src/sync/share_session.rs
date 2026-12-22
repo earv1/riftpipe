@@ -531,6 +531,8 @@ impl ShareHostSession {
                 by_name: Some(&by_name),
                 max_uses: opts.max_uses,
                 approval,
+                grant_role: riftpipe_core::security::identity::Role::Member,
+                drop_prefix: None,
             }) {
                 Ok((link, _rec)) => (link.encode(), hex_bytes(&link.id()), link.expires_ms),
                 Err(e) => {

@@ -276,6 +276,8 @@ fn cmd_create(args: &[String]) -> i32 {
         by_name: (!by_name.is_empty()).then_some(by_name.as_str()),
         max_uses,
         approval,
+        grant_role: riftpipe_core::security::identity::Role::Member,
+        drop_prefix: None,
     };
 
     match create_invite_with_opts(&dir, &host.board, &auth, &key, opts, now_ms()) {

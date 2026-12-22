@@ -354,6 +354,14 @@ impl RestrictedHost {
         Ok(res)
     }
 
+    /// Alias for [`Self::create_invite`] taking explicit [`CreateInviteOpts`].
+    pub fn create_invite_with_opts(
+        &self,
+        opts: CreateInviteOpts<'_>,
+    ) -> std::result::Result<(InviteLink, InviteRecord), String> {
+        self.create_invite(opts)
+    }
+
     /// Ergonomic helper creating a single-use invite (`max_uses = Some(1)`).
     pub fn create_single_use_invite(
         &self,

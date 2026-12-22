@@ -18,7 +18,9 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use riftpipe_core::security::auth_session::{AuthConfig, AuthSession};
 use riftpipe_core::security::crypto::{BoardSecret, MeshCipher};
 use riftpipe_core::security::epoch::AccessMode;
-use riftpipe_core::security::identity::{BoardBinding, DeviceId, DeviceKey, Role};
+use riftpipe_core::security::identity::{
+    default_drop_prefix, is_valid_drop_prefix, BoardBinding, DeviceId, DeviceKey, Role,
+};
 use riftpipe_core::security::invite::{
     board_id_of, check_existing_record, decode_honored_record, is_prunable_record, is_record_filename, record_path,
     seal_board_link, ActivateCheck, ApprovalPolicy, BoardId, InviteHostEffect, InviteHostMachine, InviteId,
@@ -157,46 +159,109 @@ pub fn honors_invite(auth: &AuthSession, maker: DeviceId, revoker: Option<Device
     made && revoked_ok
 }
 
-/// Grant `Role::Member` to `req.device_id` on a claimed/restricted board, record `req` so the
-/// epoch book learns its encryption key and wraps it into the current epoch, and persist
-/// `auth.state` (read-union-write) before returning `Ok(true)`.
+/// Grant `role` (and validated `drop_prefix` when `role == Role::Drop`) to `req.device_id` on a
+/// claimed/restricted board, record `req` so the epoch book learns its encryption key and wraps
+/// it into the current epoch, and persist `auth.state` (read-union-write) before returning
+/// `Ok(Some(GrantNotice))`.
 ///
-/// On an open (unclaimed) board this is a no-op returning `Ok(true)`.
-/// Returns `Ok(false)` if this device is not permitted to answer/grant.
-pub fn grant_and_persist_member(
+/// Fails closed if `role == Role::Admin`, if `drop_prefix` is supplied for a non-`Drop` role,
+/// or if the computed drop prefix is invalid.
+/// On an open (unclaimed) board this is a no-op returning `Ok(Some(notice))`.
+/// Returns `Ok(None)` if this device is not permitted to answer/grant.
+pub fn grant_device_on_disk(
     dir: &Path,
     board: &BoardSecret,
     auth: &mut AuthSession,
     req: JoinRequest,
+    role: Role,
+    drop_prefix: Option<&str>,
     now_ms: u64,
-) -> Result<bool, String> {
+) -> Result<Option<GrantNotice>, String> {
+    if role == Role::Admin {
+        return Err("cannot grant Admin role via invite".to_string());
+    }
+    if role != Role::Drop && drop_prefix.is_some() {
+        return Err("drop_prefix is only valid for Drop role".to_string());
+    }
+    let device = req.device_id;
+    let computed_drop_prefix = if role == Role::Drop {
+        let assigned = match drop_prefix {
+            Some(root) => format!("{root}{}", default_drop_prefix(&device)),
+            None => default_drop_prefix(&device),
+        };
+        if !is_valid_drop_prefix(&assigned) {
+            return Err(format!("invalid drop prefix: {assigned:?}"));
+        }
+        Some(assigned)
+    } else {
+        None
+    };
+
     if !auth.locked() {
-        return Ok(true);
+        return Ok(Some(GrantNotice {
+            device,
+            role,
+            drop_prefix: computed_drop_prefix,
+        }));
     }
     if !may_answer_invite(auth, None) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(key) = auth.identity().map(clone_device_key) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let device = req.device_id;
     let topic = board.topic();
     let path = auth_store::auth_path(dir, &topic);
 
     // Feed the signed JoinRequest so EpochBook learns the requester's encryption key.
     let _ = auth.accept(MeshMsg::Request(req), now_ms);
 
-    if let Some(entry) = auth.prepare_grant(device, Role::Member, rand::random()) {
-        // Durable pre-write before mutating live trust state.
-        let pre_trust: Vec<_> = auth.trust_entries().iter().chain(std::iter::once(&entry)).cloned().collect();
-        let pre_announces = auth.epochs().map(|b| b.announces()).unwrap_or(&[]);
-        auth_store::save(&path, &topic, &key, &pre_trust, pre_announces)
-            .map_err(|e| format!("failed to persist auth.state: {e}"))?;
+    let notice = match role {
+        Role::Admin => unreachable!("rejected above"),
+        Role::Drop => {
+            let assigned = computed_drop_prefix.expect("Drop always has assigned prefix");
+            if let Some(entry) = auth.prepare_grant_drop(device, assigned.clone(), rand::random()) {
+                // Durable pre-write before mutating live trust state.
+                let pre_trust: Vec<_> =
+                    auth.trust_entries().iter().chain(std::iter::once(&entry)).cloned().collect();
+                let pre_announces = auth.epochs().map(|b| b.announces()).unwrap_or(&[]);
+                auth_store::save(&path, &topic, &key, &pre_trust, pre_announces)
+                    .map_err(|e| format!("failed to persist auth.state: {e}"))?;
 
-        let _ = auth.apply_prepared_trust(entry);
-    } else if !auth.trust().is_authorized(&device) {
-        return Ok(false);
-    }
+                let _ = auth.apply_prepared_trust(entry);
+                GrantNotice::drop(device, assigned)
+            } else if auth.trust().role(&device) == Some(Role::Drop) {
+                let existing = auth
+                    .trust()
+                    .drop_prefix(&device)
+                    .map(str::to_string)
+                    .unwrap_or(assigned);
+                GrantNotice::drop(device, existing)
+            } else if !auth.trust().is_authorized(&device) {
+                return Ok(None);
+            } else {
+                return Err(format!(
+                    "device {} is already authorized with a non-Drop role",
+                    hex_encode(&device)
+                ));
+            }
+        }
+        Role::Member | Role::Viewer => {
+            if let Some(entry) = auth.prepare_grant(device, role, rand::random()) {
+                // Durable pre-write before mutating live trust state.
+                let pre_trust: Vec<_> =
+                    auth.trust_entries().iter().chain(std::iter::once(&entry)).cloned().collect();
+                let pre_announces = auth.epochs().map(|b| b.announces()).unwrap_or(&[]);
+                auth_store::save(&path, &topic, &key, &pre_trust, pre_announces)
+                    .map_err(|e| format!("failed to persist auth.state: {e}"))?;
+
+                let _ = auth.apply_prepared_trust(entry);
+            } else if !auth.trust().is_authorized(&device) {
+                return Ok(None);
+            }
+            GrantNotice { device, role, drop_prefix: None }
+        }
+    };
 
     let announces = auth.epochs().map(|b| b.announces()).unwrap_or(&[]);
     let saved = auth_store::save(&path, &topic, &key, auth.trust_entries(), announces)
@@ -210,11 +275,24 @@ pub fn grant_and_persist_member(
     }
 
     // If a mesh peer is currently running on `dir`, notify it so it picks up the grant live.
-    if crate::sync::control::peer_running(dir) {
+    if role == Role::Member && crate::sync::control::peer_running(dir) {
         let _ = crate::sync::control::append(dir, "grant", &hex_encode(&device));
     }
 
-    Ok(true)
+    Ok(Some(notice))
+}
+
+/// Grant `Role::Member` to `req.device_id` on a claimed/restricted board and persist `auth.state`.
+///
+/// Convenience wrapper around [`grant_device_on_disk`].
+pub fn grant_and_persist_member(
+    dir: &Path,
+    board: &BoardSecret,
+    auth: &mut AuthSession,
+    req: JoinRequest,
+    now_ms: u64,
+) -> Result<bool, String> {
+    grant_device_on_disk(dir, board, auth, req, Role::Member, None, now_ms).map(|n| n.is_some())
 }
 
 const INVITE_USES_FILE: &str = "invite-uses.json";
@@ -370,12 +448,25 @@ pub struct CreateInviteOpts<'a> {
     /// Maximum number of approvals (`None` = unlimited).
     pub max_uses: Option<u32>,
     pub approval: ApprovalPolicy,
+    /// Role conferred on approval (`Member`, `Viewer`, or `Drop`; defaults to `Member`).
+    pub grant_role: Role,
+    /// Optional drop-prefix root when `grant_role == Role::Drop`.
+    pub drop_prefix: Option<String>,
 }
 
 impl<'a> CreateInviteOpts<'a> {
     /// Convenience options for a single-use invite (`max_uses = Some(1)`).
     pub fn single_use(ttl_ms: u64, approval: ApprovalPolicy) -> Self {
-        Self { ttl_ms, target: None, title: None, by_name: None, max_uses: Some(1), approval }
+        Self {
+            ttl_ms,
+            target: None,
+            title: None,
+            by_name: None,
+            max_uses: Some(1),
+            approval,
+            grant_role: Role::Member,
+            drop_prefix: None,
+        }
     }
 }
 
@@ -389,16 +480,47 @@ pub fn create_invite_with_opts(
     opts: CreateInviteOpts<'_>,
     now_ms: u64,
 ) -> Result<(InviteLink, InviteRecord), String> {
-    let link = draft_invite(board, auth, opts.ttl_ms, now_ms)?;
-    let mut rec = InviteRecord::create(me, link, now_ms).with_label(
-        me,
-        opts.target,
-        opts.title.unwrap_or(""),
-        opts.by_name.unwrap_or(""),
-    );
-    if opts.max_uses.is_some() || opts.approval != ApprovalPolicy::Manual {
-        rec = rec.with_policy(me, opts.max_uses, opts.approval);
+    if opts.grant_role == Role::Admin {
+        return Err("cannot create an invite granting Admin role".to_string());
     }
+    if opts.grant_role != Role::Drop && opts.drop_prefix.is_some() {
+        return Err("drop_prefix is only valid for Drop role invites".to_string());
+    }
+    if let Some(ref prefix) = opts.drop_prefix {
+        if !is_valid_drop_prefix(prefix) {
+            return Err(format!("invalid drop prefix: {prefix:?}"));
+        }
+    }
+    let link = draft_invite(board, auth, opts.ttl_ms, now_ms)?;
+    let rec = if opts.grant_role == Role::Member && opts.drop_prefix.is_none() {
+        let mut rec = InviteRecord::create(me, link, now_ms).with_label(
+            me,
+            opts.target,
+            opts.title.unwrap_or(""),
+            opts.by_name.unwrap_or(""),
+        );
+        if opts.max_uses.is_some() || opts.approval != ApprovalPolicy::Manual {
+            rec = rec.with_policy(me, opts.max_uses, opts.approval);
+        }
+        rec
+    } else {
+        InviteRecord::create_with_policy_and_grant(
+            me,
+            link,
+            now_ms,
+            opts.max_uses,
+            opts.approval,
+            opts.grant_role,
+            opts.drop_prefix,
+        )
+        .ok_or_else(|| "invalid invite policy or grant".to_string())?
+        .with_label(
+            me,
+            opts.target,
+            opts.title.unwrap_or(""),
+            opts.by_name.unwrap_or(""),
+        )
+    };
     write_record_atomic(state_dir, &rec)?;
     Ok((link, rec))
 }
@@ -1181,6 +1303,13 @@ fn handle_host_answer(
         return Ok(false);
     }
 
+    // Read configured role & drop prefix from the invite record before any revocation.
+    let (grant_role, drop_prefix) = machine
+        .records()
+        .get(&plan.invite)
+        .and_then(|rec| rec.valid_grant())
+        .map_or((Role::Member, None), |g| (g.role, g.drop_prefix.clone()));
+
     // 1. Persist usage increment BEFORE sealing.
     let mut next_uses = machine.uses().clone();
     next_uses.insert(plan.invite, plan.next_uses);
@@ -1199,18 +1328,20 @@ fn handle_host_answer(
         None
     };
 
-    // 3. Grant & persist Role::Member BEFORE sealing.
-    if !grant_and_persist_member(
+    // 3. Grant & persist configured role BEFORE sealing.
+    let Some(notice) = grant_device_on_disk(
         &args.dir,
         &args.board,
         &mut args.auth,
         plan.pending.req.request.clone(),
+        grant_role,
+        drop_prefix.as_deref(),
         now,
-    )? {
+    )? else {
         return Ok(false);
-    }
+    };
     if let Some(tx) = &args.grant_notify {
-        let _ = tx.send(GrantNotice::member(device));
+        let _ = tx.send(notice);
     }
 
     // 4. Seal board link and commit approval in the state machine.
@@ -1767,6 +1898,8 @@ mod tests {
                 by_name: Some("founder"),
                 max_uses: None,
                 approval: ApprovalPolicy::Auto,
+                grant_role: Role::Member,
+                drop_prefix: None,
             },
             now_ms(),
         )
@@ -1900,6 +2033,337 @@ mod tests {
 
         host.shutdown().await;
         node.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn create_invite_with_opts_rejects_admin_and_invalid_prefix() {
+        let dir = temp_dir("invalid-grant-opts");
+        let founder = DeviceKey::from_seed(&[9; 32]);
+        let (board, auth) = restricted_board(&dir, &founder);
+        let t0 = 1_700_000_000_000u64;
+
+        let admin_err = create_invite_with_opts(
+            &dir,
+            &board,
+            &auth,
+            &founder,
+            CreateInviteOpts {
+                ttl_ms: INVITE_TTL_MS,
+                target: None,
+                title: None,
+                by_name: None,
+                max_uses: Some(1),
+                approval: ApprovalPolicy::Manual,
+                grant_role: Role::Admin,
+                drop_prefix: None,
+            },
+            t0,
+        );
+        assert!(admin_err.is_err(), "Role::Admin invites must be rejected");
+
+        let viewer_with_prefix = create_invite_with_opts(
+            &dir,
+            &board,
+            &auth,
+            &founder,
+            CreateInviteOpts {
+                ttl_ms: INVITE_TTL_MS,
+                target: None,
+                title: None,
+                by_name: None,
+                max_uses: Some(1),
+                approval: ApprovalPolicy::Manual,
+                grant_role: Role::Viewer,
+                drop_prefix: Some("inbox/".into()),
+            },
+            t0,
+        );
+        assert!(viewer_with_prefix.is_err(), "drop_prefix on Viewer must be rejected");
+
+        let bad_prefix = create_invite_with_opts(
+            &dir,
+            &board,
+            &auth,
+            &founder,
+            CreateInviteOpts {
+                ttl_ms: INVITE_TTL_MS,
+                target: None,
+                title: None,
+                by_name: None,
+                max_uses: Some(1),
+                approval: ApprovalPolicy::Manual,
+                grant_role: Role::Drop,
+                drop_prefix: Some("../escape/".into()),
+            },
+            t0,
+        );
+        assert!(bad_prefix.is_err(), "invalid drop prefix must be rejected");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn grant_device_on_disk_persists_viewer_and_drop_roles() {
+        let dir = temp_dir("grant-roles");
+        let founder = DeviceKey::from_seed(&[11; 32]);
+        let viewer = DeviceKey::from_seed(&[12; 32]);
+        let dropper = DeviceKey::from_seed(&[13; 32]);
+        let (board, mut auth) = restricted_board(&dir, &founder);
+        let board_id = board_id_of(&board.topic());
+        let t0 = 1_700_000_000_000u64;
+
+        let link = InviteLink::generate(board_id, t0, INVITE_TTL_MS);
+        let viewer_req = InviteRequest::create(&viewer, "Viewer", &link.id(), [0x11; 16], t0);
+        let dropper_req = InviteRequest::create(&dropper, "Dropper", &link.id(), [0x22; 16], t0);
+
+        // Admin role grant is rejected fail-closed.
+        assert!(grant_device_on_disk(
+            &dir,
+            &board,
+            &mut auth,
+            viewer_req.request.clone(),
+            Role::Admin,
+            None,
+            t0,
+        )
+        .is_err());
+
+        // Viewer grant persists Role::Viewer and returns GrantNotice::viewer.
+        let v_notice = grant_device_on_disk(
+            &dir,
+            &board,
+            &mut auth,
+            viewer_req.request.clone(),
+            Role::Viewer,
+            None,
+            t0,
+        )
+        .expect("grant viewer")
+        .expect("viewer notice");
+        assert_eq!(v_notice, GrantNotice::viewer(viewer.id()));
+
+        // Drop grant with root prefix computes `<root><default_drop_prefix>` and persists Role::Drop.
+        let d_notice = grant_device_on_disk(
+            &dir,
+            &board,
+            &mut auth,
+            dropper_req.request.clone(),
+            Role::Drop,
+            Some("inbox/"),
+            t0,
+        )
+        .expect("grant drop")
+        .expect("drop notice");
+        let expected_prefix = format!("inbox/{}", default_drop_prefix(&dropper.id()));
+        assert_eq!(d_notice, GrantNotice::drop(dropper.id(), expected_prefix.clone()));
+
+        let reloaded = load_auth_session(&dir, &board, &founder).expect("reload auth.state");
+        assert_eq!(reloaded.trust().role(&viewer.id()), Some(Role::Viewer));
+        assert_eq!(reloaded.trust().role(&dropper.id()), Some(Role::Drop));
+        assert_eq!(reloaded.trust().drop_prefix(&dropper.id()), Some(expected_prefix.as_str()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "http-server")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invite_host_grants_viewer_and_drop_manual_and_auto() {
+        use crate::net::pkarr_relay::LocalPkarrRelay;
+
+        let (_relay, relay_url) = local_relay().await;
+        let pkarr = LocalPkarrRelay::spawn("127.0.0.1:0").expect("spawn local pkarr relay");
+        let dir = temp_dir("role-grants-host");
+        let founder = DeviceKey::generate();
+        let (board, auth) = restricted_board(&dir, &founder);
+        let (discovery, iroh_net) = hermetic_net(&relay_url, pkarr.url());
+
+        let (link_viewer_auto, _) = create_invite_with_opts(
+            &dir,
+            &board,
+            &auth,
+            &founder,
+            CreateInviteOpts {
+                ttl_ms: INVITE_TTL_MS,
+                target: None,
+                title: Some("viewer-auto"),
+                by_name: Some("founder"),
+                max_uses: Some(1),
+                approval: ApprovalPolicy::Auto,
+                grant_role: Role::Viewer,
+                drop_prefix: None,
+            },
+            now_ms(),
+        )
+        .expect("viewer auto invite");
+
+        let (link_viewer_manual, _) = create_invite_with_opts(
+            &dir,
+            &board,
+            &auth,
+            &founder,
+            CreateInviteOpts {
+                ttl_ms: INVITE_TTL_MS,
+                target: None,
+                title: Some("viewer-manual"),
+                by_name: Some("founder"),
+                max_uses: Some(1),
+                approval: ApprovalPolicy::Manual,
+                grant_role: Role::Viewer,
+                drop_prefix: None,
+            },
+            now_ms(),
+        )
+        .expect("viewer manual invite");
+
+        let (link_drop_auto, _) = create_invite_with_opts(
+            &dir,
+            &board,
+            &auth,
+            &founder,
+            CreateInviteOpts {
+                ttl_ms: INVITE_TTL_MS,
+                target: None,
+                title: Some("drop-auto"),
+                by_name: Some("founder"),
+                max_uses: Some(1),
+                approval: ApprovalPolicy::Auto,
+                grant_role: Role::Drop,
+                drop_prefix: None,
+            },
+            now_ms(),
+        )
+        .expect("drop auto invite");
+
+        let (link_drop_manual, _) = create_invite_with_opts(
+            &dir,
+            &board,
+            &auth,
+            &founder,
+            CreateInviteOpts {
+                ttl_ms: INVITE_TTL_MS,
+                target: None,
+                title: Some("drop-manual"),
+                by_name: Some("founder"),
+                max_uses: Some(1),
+                approval: ApprovalPolicy::Manual,
+                grant_role: Role::Drop,
+                drop_prefix: None,
+            },
+            now_ms(),
+        )
+        .expect("drop manual invite");
+
+        let (grant_tx, mut grant_rx) = mpsc::unbounded_channel();
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let host = InviteHost::start(InviteHostConfig {
+                dir: dir.clone(),
+                board,
+                exts: Vec::new(),
+                discovery: discovery.clone(),
+                iroh_net: Some(iroh_net.clone()),
+                endpoint_key: None,
+                device_key: Some(clone_device_key(&founder)),
+                by_name: "founder".into(),
+                grant_notify: Some(grant_tx),
+            })
+            .await
+            .expect("start InviteHost");
+
+            let mut pending_rx = host.subscribe_requests();
+
+            // 1. Auto-approved Viewer
+            let v_auto_dev = DeviceKey::generate();
+            let v_auto_id = v_auto_dev.id();
+            let j1 = InviteJoiner::start(InviteJoinConfig {
+                link: link_viewer_auto.encode(),
+                name: "v-auto".into(),
+                device_key: v_auto_dev,
+                discovery: discovery.clone(),
+                iroh_net: Some(iroh_net.clone()),
+            })
+            .await
+            .expect("start v_auto");
+            assert!(matches!(j1.wait().await, InviteOutcome::Approved { .. }));
+            assert_eq!(grant_rx.recv().await.unwrap(), GrantNotice::viewer(v_auto_id));
+
+            // 2. Manual-approved Viewer
+            let v_man_dev = DeviceKey::generate();
+            let v_man_id = v_man_dev.id();
+            let j2 = InviteJoiner::start(InviteJoinConfig {
+                link: link_viewer_manual.encode(),
+                name: "v-man".into(),
+                device_key: v_man_dev,
+                discovery: discovery.clone(),
+                iroh_net: Some(iroh_net.clone()),
+            })
+            .await
+            .expect("start v_man");
+            pending_rx
+                .wait_for(|reqs| reqs.iter().any(|r| r.device == v_man_id))
+                .await
+                .expect("pending v_man");
+            assert!(host.approve(v_man_id, Some("founder")).await.expect("approve v_man"));
+            assert!(matches!(j2.wait().await, InviteOutcome::Approved { .. }));
+            assert_eq!(grant_rx.recv().await.unwrap(), GrantNotice::viewer(v_man_id));
+
+            // 3. Auto-approved Drop
+            let d_auto_dev = DeviceKey::generate();
+            let d_auto_id = d_auto_dev.id();
+            let j3 = InviteJoiner::start(InviteJoinConfig {
+                link: link_drop_auto.encode(),
+                name: "d-auto".into(),
+                device_key: d_auto_dev,
+                discovery: discovery.clone(),
+                iroh_net: Some(iroh_net.clone()),
+            })
+            .await
+            .expect("start d_auto");
+            assert!(matches!(j3.wait().await, InviteOutcome::Approved { .. }));
+            let expected_d_auto = default_drop_prefix(&d_auto_id);
+            assert_eq!(
+                grant_rx.recv().await.unwrap(),
+                GrantNotice::drop(d_auto_id, expected_d_auto.clone())
+            );
+
+            // 4. Manual-approved Drop
+            let d_man_dev = DeviceKey::generate();
+            let d_man_id = d_man_dev.id();
+            let j4 = InviteJoiner::start(InviteJoinConfig {
+                link: link_drop_manual.encode(),
+                name: "d-man".into(),
+                device_key: d_man_dev,
+                discovery: discovery.clone(),
+                iroh_net: Some(iroh_net.clone()),
+            })
+            .await
+            .expect("start d_man");
+            pending_rx
+                .wait_for(|reqs| reqs.iter().any(|r| r.device == d_man_id))
+                .await
+                .expect("pending d_man");
+            assert!(host.approve(d_man_id, Some("founder")).await.expect("approve d_man"));
+            assert!(matches!(j4.wait().await, InviteOutcome::Approved { .. }));
+            let expected_d_man = default_drop_prefix(&d_man_id);
+            assert_eq!(
+                grant_rx.recv().await.unwrap(),
+                GrantNotice::drop(d_man_id, expected_d_man.clone())
+            );
+
+            // Verify all four roles persisted in auth.state on disk.
+            let reloaded = load_auth_session(&dir, &board, &founder).expect("reload auth.state");
+            assert_eq!(reloaded.trust().role(&v_auto_id), Some(Role::Viewer));
+            assert_eq!(reloaded.trust().role(&v_man_id), Some(Role::Viewer));
+            assert_eq!(reloaded.trust().role(&d_auto_id), Some(Role::Drop));
+            assert_eq!(reloaded.trust().drop_prefix(&d_auto_id), Some(expected_d_auto.as_str()));
+            assert_eq!(reloaded.trust().role(&d_man_id), Some(Role::Drop));
+            assert_eq!(reloaded.trust().drop_prefix(&d_man_id), Some(expected_d_man.as_str()));
+
+            host.shutdown().await;
+        })
+        .await
+        .expect("role grants host test timed out");
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }
