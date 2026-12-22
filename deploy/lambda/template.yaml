@@ -1,0 +1,227 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  On-demand riftpipe board server on AWS Lambda (container image + AWS Lambda
+  Web Adapter with RESPONSE_STREAM Function URL, concurrency cap = 1, and
+  optional AWS Budgets guard).
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: >
+      ECR image URI produced by deploy/lambda/mirror-to-ecr.sh
+      (e.g. 123456789012.dkr.ecr.us-east-1.amazonaws.com/riftpipe-server:v0.1.23).
+  Architecture:
+    Type: String
+    Default: arm64
+    AllowedValues:
+      - arm64
+      - x86_64
+    Description: Lambda CPU architecture (must match TARGET_ARCH used in mirror-to-ecr.sh).
+  WakeCapSecs:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 120
+    Description: Hard per-wake cap in seconds (WAKE_CAP_SECS).
+  MaxBoards:
+    Type: Number
+    Default: 64
+    MinValue: 1
+    Description: Maximum number of enrolled boards (MAX_BOARDS).
+  S3BucketName:
+    Type: String
+    Description: >
+      S3-compatible bucket name (keep server/*, meta/*, bundles/* private;
+      allow public read-only GetObject on heads/* only).
+  S3Endpoint:
+    Type: String
+    Default: ""
+    Description: >
+      Optional custom S3-compatible endpoint (e.g. Cloudflare R2). Leave empty
+      for AWS S3 in the stack region.
+  S3Region:
+    Type: String
+    Default: ""
+    Description: >
+      Optional S3 signing region override (e.g. "auto" for Cloudflare R2).
+      Leave empty to default to the stack's AWS::Region.
+  HeadBaseUrl:
+    Type: String
+    Default: ""
+    Description: >
+      Optional public read-only URL prefix for 161-byte head objects
+      (e.g. https://<bucket>.s3.<region>.amazonaws.com/heads or CloudFront/R2 URL).
+  ServerStorageKeySecretArn:
+    Type: String
+    Description: Secrets Manager ARN containing the 64-hex-char SERVER_STORAGE_KEY.
+  AdminTokenSecretArn:
+    Type: String
+    Description: Secrets Manager ARN containing ADMIN_TOKEN (>= 32 bytes).
+  S3AccessKeyIdSecretArn:
+    Type: String
+    Description: Secrets Manager ARN containing S3_ACCESS_KEY_ID.
+  S3SecretAccessKeySecretArn:
+    Type: String
+    Description: Secrets Manager ARN containing S3_SECRET_ACCESS_KEY.
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Monthly AWS Budgets alert threshold in USD.
+  BudgetAlertEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Email address for AWS Budgets cost alerts. Leave empty to skip creating
+      the AWS::Budgets::Budget resource.
+
+Conditions:
+  HasCustomS3Endpoint:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: S3Endpoint
+          - ""
+  HasCustomS3Region:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: S3Region
+          - ""
+  HasCustomHeadBaseUrl:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: HeadBaseUrl
+          - ""
+  CreateBudgetGuard:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: BudgetAlertEmail
+          - ""
+
+Resources:
+  RiftpipeServerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: "${AWS::StackName}-server"
+      PackageType: Image
+      ImageUri:
+        Ref: ImageUri
+      Architectures:
+        - Ref: Architecture
+      MemorySize: 512
+      # Must exceed WAKE_CAP_SECS (60s) with headroom for cold start + flush.
+      # If you raise WakeCapSecs above 60 (max 120), raise Timeout accordingly (e.g. 150).
+      Timeout: 90
+      # Primary compute budget guard: hard-cap concurrent executions to 1.
+      ReservedConcurrentExecutions: 1
+      FunctionUrlConfig:
+        # Public HTTPS endpoint; riftpipe server enforces Ed25519 / BLAKE3 wake
+        # auth on /wake and Bearer ADMIN_TOKEN auth on /admin/*.
+        AuthType: NONE
+        # Required for held-open POST /wake NDJSON streaming.
+        InvokeMode: RESPONSE_STREAM
+      Environment:
+        Variables:
+          RIFTPIPE_PORTMAPPER: "off"
+          PORT: "8080"
+          AWS_LWA_INVOKE_MODE: "RESPONSE_STREAM"
+          AWS_LWA_READINESS_CHECK_PATH: "/healthz"
+          WAKE_CAP_SECS:
+            Fn::Sub: "${WakeCapSecs}"
+          WAKE_GRACE_SECS: "5"
+          MAX_BOARDS:
+            Fn::Sub: "${MaxBoards}"
+          S3_BUCKET:
+            Ref: S3BucketName
+          S3_REGION:
+            Fn::If:
+              - HasCustomS3Region
+              - Ref: S3Region
+              - Ref: AWS::Region
+          S3_ENDPOINT:
+            Fn::If:
+              - HasCustomS3Endpoint
+              - Ref: S3Endpoint
+              - Fn::Sub: "https://s3.${AWS::Region}.amazonaws.com"
+          HEAD_BASE_URL:
+            Fn::If:
+              - HasCustomHeadBaseUrl
+              - Ref: HeadBaseUrl
+              - Fn::Sub: "https://${S3BucketName}.s3.${AWS::Region}.amazonaws.com/heads"
+          SERVER_STORAGE_KEY:
+            Fn::Sub: "{{resolve:secretsmanager:${ServerStorageKeySecretArn}}}"
+          ADMIN_TOKEN:
+            Fn::Sub: "{{resolve:secretsmanager:${AdminTokenSecretArn}}}"
+          S3_ACCESS_KEY_ID:
+            Fn::Sub: "{{resolve:secretsmanager:${S3AccessKeyIdSecretArn}}}"
+          S3_SECRET_ACCESS_KEY:
+            Fn::Sub: "{{resolve:secretsmanager:${S3SecretAccessKeySecretArn}}}"
+      Policies:
+        - Statement:
+            - Sid: RiftpipeBucketAccess
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+                - s3:ListBucket
+              Resource:
+                - Fn::Sub: "arn:${AWS::Partition}:s3:::${S3BucketName}"
+                - Fn::Sub: "arn:${AWS::Partition}:s3:::${S3BucketName}/*"
+            - Sid: RiftpipeReadSecrets
+              Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource:
+                - Ref: ServerStorageKeySecretArn
+                - Ref: AdminTokenSecretArn
+                - Ref: S3AccessKeyIdSecretArn
+                - Ref: S3SecretAccessKeySecretArn
+
+  RiftpipeBudgetGuard:
+    Type: AWS::Budgets::Budget
+    Condition: CreateBudgetGuard
+    Properties:
+      Budget:
+        BudgetName:
+          Fn::Sub: "${AWS::StackName}-monthly-guard"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount:
+            Ref: MonthlyBudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address:
+                Ref: BudgetAlertEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address:
+                Ref: BudgetAlertEmail
+
+Outputs:
+  WakeUrl:
+    Description: Public HTTPS Function URL for riftpipe server
+    Value:
+      Fn::GetAtt:
+        - RiftpipeServerFunctionUrl
+        - FunctionUrl
+  FunctionArn:
+    Description: ARN of the riftpipe server Lambda function
+    Value:
+      Fn::GetAtt:
+        - RiftpipeServerFunction
+        - Arn

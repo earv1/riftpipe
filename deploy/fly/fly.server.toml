@@ -1,0 +1,65 @@
+# Fly.io Machines config for `riftpipe server` (on-demand board server).
+#
+# Note: This is separate from legacy `deploy/fly.toml`, which hosts the
+# `riftpipe signal` WebSocket signaling server.
+#
+# Single-machine budget guard: deploy with `--ha=false` and `fly scale count 1`
+# so Fly runs at most 1 Machine (auto-stopped to 0 when idle).
+#
+#   fly apps create riftpipe-server-CHANGEME
+#   fly secrets set --app riftpipe-server-CHANGEME \
+#     SERVER_STORAGE_KEY="$(openssl rand -hex 32)" \
+#     ADMIN_TOKEN="$(openssl rand -hex 32)" \
+#     S3_ACCESS_KEY_ID="..." \
+#     S3_SECRET_ACCESS_KEY="..."
+#   fly deploy --config deploy/fly/fly.server.toml --ha=false
+#   fly scale count 1 --app riftpipe-server-CHANGEME --yes
+
+app = "riftpipe-server-CHANGEME"
+primary_region = "iad"
+kill_signal = "SIGTERM"
+# Must exceed WAKE_CAP_SECS (60s) so active wake sessions flush cleanly on stop.
+kill_timeout = "90s"
+
+[build]
+  # Pin to a versioned release tag (e.g. :v0.1.23) in production.
+  image = "ghcr.io/earv1/riftpipe-server:latest"
+
+[env]
+  RIFTPIPE_PORTMAPPER = "off"
+  PORT = "8080"
+  WAKE_CAP_SECS = "60"
+  WAKE_GRACE_SECS = "5"
+  MAX_BOARDS = "64"
+  # Public read-only URL prefix where devices fetch 161-byte head objects
+  # directly from object storage (Tigris / R2 / S3) without waking this machine.
+  HEAD_BASE_URL = "https://YOUR_BUCKET.fly.storage.tigris.dev/heads"
+  # S3-compatible object storage (Fly Tigris, Cloudflare R2, AWS S3, or MinIO).
+  S3_ENDPOINT = "https://fly.storage.tigris.dev"
+  S3_BUCKET = "YOUR_BUCKET"
+  S3_REGION = "auto"
+  S3_PATH_STYLE = "false"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    hard_limit = 32
+    soft_limit = 16
+
+[[http_service.checks]]
+  grace_period = "5s"
+  interval = "30s"
+  method = "GET"
+  timeout = "3s"
+  path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

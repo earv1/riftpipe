@@ -1,0 +1,108 @@
+# Google Cloud Run (Knative v1 / Cloud Run v2-compatible) service manifest for `riftpipe server`.
+#
+# Deploy with:
+#   gcloud run services replace deploy/cloud-run/service.yaml --region us-central1
+#
+# Replace PROJECT_ID and YOUR_BUCKET before deploying, and pin the image to a
+# versioned release tag (e.g. :v0.1.23) in production.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: riftpipe-server
+  labels:
+    app.kubernetes.io/name: riftpipe-server
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        # Scale to zero at idle; hard-cap to 1 instance as the primary compute budget guard.
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+        # Request-based billing: CPU is allocated only while an HTTP request is active
+        # (matches held-open POST /wake NDJSON streaming).
+        run.googleapis.com/cpu-throttling: "true"
+        run.googleapis.com/startup-cpu-boost: "true"
+    spec:
+      serviceAccountName: riftpipe-server@PROJECT_ID.iam.gserviceaccount.com
+      # Coalesce concurrent wakes/info on the single instance without horizontal scaling.
+      containerConcurrency: 16
+      # Must exceed WAKE_CAP_SECS (60s) with headroom for cold start and final flush.
+      # If you raise WAKE_CAP_SECS (max 120s), raise timeoutSeconds accordingly (e.g. 150).
+      timeoutSeconds: 90
+      containers:
+        - name: riftpipe-server
+          # Pin to a versioned tag (e.g. :v0.1.23) in production.
+          image: ghcr.io/earv1/riftpipe-server:latest
+          args:
+            - server
+          ports:
+            # Use HTTP/1.1 for unbuffered NDJSON streaming on held-open POST /wake
+            # (server emits Content-Type: application/x-ndjson and X-Accel-Buffering: no).
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          env:
+            - name: RIFTPIPE_PORTMAPPER
+              value: "off"
+            - name: WAKE_CAP_SECS
+              value: "60"
+            - name: WAKE_GRACE_SECS
+              value: "5"
+            - name: MAX_BOARDS
+              value: "64"
+            # Public read-only URL prefix where devices fetch 161-byte head objects
+            # directly from object storage without waking this service.
+            - name: HEAD_BASE_URL
+              value: "https://storage.googleapis.com/YOUR_BUCKET/heads"
+            # S3-compatible object storage endpoint.
+            # - GCS XML/HMAC interop: https://storage.googleapis.com (S3_PATH_STYLE="true")
+            # - Cloudflare R2: https://<ACCOUNT_ID>.r2.cloudflarestorage.com (S3_PATH_STYLE="false")
+            - name: S3_ENDPOINT
+              value: "https://storage.googleapis.com"
+            - name: S3_BUCKET
+              value: "YOUR_BUCKET"
+            - name: S3_REGION
+              value: "auto"
+            - name: S3_PATH_STYLE
+              value: "true"
+            # Secrets from Google Cloud Secret Manager (never hardcode values here).
+            - name: SERVER_STORAGE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: riftpipe-server-storage-key
+                  key: latest
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: riftpipe-admin-token
+                  key: latest
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: riftpipe-s3-access-key-id
+                  key: latest
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: riftpipe-s3-secret-access-key
+                  key: latest
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 2
+            failureThreshold: 3

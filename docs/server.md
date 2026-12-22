@@ -10,7 +10,12 @@ An on-demand board server keeps a board available when no member device is onlin
 - **Trust model:** the server is a **`Role::Member`** peer (never `Admin`), revocable via `TrustEntry::Revoke` + epoch rotation. All private storage is encrypted at rest under `SERVER_STORAGE_KEY`.
 - **Multi-board:** one deployment serves many boards enrolled via `ADMIN_TOKEN`.
 - **Public head object:** devices fetch a small keyed, fixed-size head blob directly from storage before waking; a matching digest skips the wake.
-- **Kubernetes first** (Flux GitOps, `max = 1` replica), plus Docker Compose; cloud templates follow separately (`tk_47eaa558`).
+- **Deploy templates** (all using `ghcr.io/earv1/riftpipe-server`, zero provider code in Rust):
+  - Kubernetes scale-to-zero (KEDA HTTP Add-on, `max = 1`): [`deploy/k8s/`](../deploy/k8s/README.md)
+  - Docker Compose (plain host / VPS with MinIO): [`deploy/docker-compose.server.yml`](../deploy/docker-compose.server.yml)
+  - Google Cloud Run (`minScale: 0`, `maxScale: 1` + budget guard): [`deploy/cloud-run/`](../deploy/cloud-run/README.md)
+  - AWS Lambda (Lambda Web Adapter `RESPONSE_STREAM`, ECR mirror script, SAM + AWS Budgets guard): [`deploy/lambda/`](../deploy/lambda/README.md)
+  - Fly.io Machines (`auto_stop_machines = "stop"`, single machine + spend guard): [`deploy/fly/`](../deploy/fly/README.md)
 - **Wake timings (all configurable):** `10 s` edit debounce, `5 s` missing-peer delay (returning member), `0 s` host wait on an invite/share link carrying a server hint (head check still runs first), `5 s` settled grace, `60 s` hard wake cap (configurable up to `120 s`), `30 s` minimum client cooldown.
 
 ---

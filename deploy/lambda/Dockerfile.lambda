@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+
+# AWS Lambda container image wrapping the portable `ghcr.io/earv1/riftpipe-server`
+# image with AWS Lambda Web Adapter (LWA) for HTTP response streaming.
+#
+# Preserves the base image's non-root USER (10001:10001), EXPOSE 8080,
+# RIFTPIPE_PORTMAPPER=off, ENTRYPOINT ["/usr/local/bin/riftpipe"], and CMD ["server"].
+#
+# Build and push to Amazon ECR with:
+#   ./deploy/lambda/mirror-to-ecr.sh
+
+ARG RIFTPIPE_IMAGE=ghcr.io/earv1/riftpipe-server:latest
+ARG LWA_IMAGE=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1
+
+FROM ${LWA_IMAGE} AS lwa
+FROM ${RIFTPIPE_IMAGE}
+
+# Install Lambda Web Adapter as an executable extension (readable/executable by UID 10001).
+COPY --from=lwa --chmod=0755 /lambda-adapter /opt/extensions/lambda-adapter
+
+# Configure Lambda Web Adapter for held-open POST /wake NDJSON streaming.
+ENV PORT=8080 \
+    AWS_LWA_INVOKE_MODE=RESPONSE_STREAM \
+    AWS_LWA_READINESS_CHECK_PATH=/healthz
