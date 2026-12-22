@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::header::{self, HeaderValue};
+use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use futures_util::stream;
@@ -37,11 +37,17 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::net::transport::IrohNet;
+use crate::server::blob_store::{ServerBoardBlobStore, DEFAULT_MAX_BOARD_BLOB_BYTES};
 use crate::server::bundle::{
     bundle_key, head_key, meta_key, verify_trust_log, BoardMetaV1, BoardRegistryV1, BoardStore,
     BundleError, EnrolledBoard, ServerIdentityV1, FORMAT_V1, MAX_COMMIT_RETRIES,
     MAX_META_COMPRESSED, MAX_META_DECODED, MAX_REGISTRY_COMPRESSED, MAX_REGISTRY_DECODED,
     REGISTRY_KEY,
+};
+use crate::server::pickup::{
+    CommitPickupInput, PickupBlobDescriptor, PickupLimits, PickupStore, PickupStoreError,
+    DEFAULT_MAX_PICKUPS, DEFAULT_MAX_PICKUP_BLOB_BYTES, DEFAULT_MAX_PICKUP_ENVELOPE_BYTES,
+    DEFAULT_MAX_PICKUP_TTL_SECS, DEFAULT_MAX_TOTAL_PICKUP_BYTES, MAX_PICKUP_CHUNK_CIPHERTEXT_BYTES,
 };
 use crate::server::storage::StorageError;
 
@@ -68,6 +74,9 @@ pub struct ServerConfig {
     admin_token: Zeroizing<String>,
     admin_token_mac_key: [u8; 32],
     admin_token_mac: blake3::Hash,
+    deposit_token: Option<Zeroizing<String>>,
+    deposit_token_mac_key: [u8; 32],
+    deposit_token_mac: Option<blake3::Hash>,
     pub head_base_url: Option<String>,
     pub max_boards: usize,
     pub allowed_relays: Vec<Url>,
@@ -78,6 +87,12 @@ pub struct ServerConfig {
     pub wake_no_peer_secs: u64,
     pub cooldown_member_secs: u64,
     pub cooldown_restricted_secs: u64,
+    pub max_pickups: usize,
+    pub max_pickup_envelope_bytes: usize,
+    pub max_pickup_blob_bytes: u64,
+    pub max_total_pickup_bytes: u64,
+    pub max_pickup_ttl_secs: u64,
+    pub max_board_blob_bytes: u64,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -85,6 +100,10 @@ impl fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("port", &self.port)
             .field("admin_token", &"[REDACTED]")
+            .field(
+                "deposit_token",
+                &self.deposit_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("head_base_url", &self.head_base_url)
             .field("max_boards", &self.max_boards)
             .field("allowed_relays", &self.allowed_relays)
@@ -95,6 +114,12 @@ impl fmt::Debug for ServerConfig {
             .field("wake_no_peer_secs", &self.wake_no_peer_secs)
             .field("cooldown_member_secs", &self.cooldown_member_secs)
             .field("cooldown_restricted_secs", &self.cooldown_restricted_secs)
+            .field("max_pickups", &self.max_pickups)
+            .field("max_pickup_envelope_bytes", &self.max_pickup_envelope_bytes)
+            .field("max_pickup_blob_bytes", &self.max_pickup_blob_bytes)
+            .field("max_total_pickup_bytes", &self.max_total_pickup_bytes)
+            .field("max_pickup_ttl_secs", &self.max_pickup_ttl_secs)
+            .field("max_board_blob_bytes", &self.max_board_blob_bytes)
             .finish()
     }
 }
@@ -114,6 +139,9 @@ impl ServerConfig {
             admin_token: Zeroizing::new(admin_token),
             admin_token_mac_key,
             admin_token_mac,
+            deposit_token: None,
+            deposit_token_mac_key: rand::random(),
+            deposit_token_mac: None,
             head_base_url: None,
             max_boards: DEFAULT_MAX_BOARDS,
             allowed_relays: default_allowed_relays(),
@@ -124,7 +152,37 @@ impl ServerConfig {
             wake_no_peer_secs: DEFAULT_WAKE_NO_PEER_SECS,
             cooldown_member_secs: DEFAULT_COOLDOWN_MEMBER_SECS,
             cooldown_restricted_secs: DEFAULT_COOLDOWN_RESTRICTED_SECS,
+            max_pickups: DEFAULT_MAX_PICKUPS,
+            max_pickup_envelope_bytes: DEFAULT_MAX_PICKUP_ENVELOPE_BYTES,
+            max_pickup_blob_bytes: DEFAULT_MAX_PICKUP_BLOB_BYTES,
+            max_total_pickup_bytes: DEFAULT_MAX_TOTAL_PICKUP_BYTES,
+            max_pickup_ttl_secs: DEFAULT_MAX_PICKUP_TTL_SECS,
+            max_board_blob_bytes: DEFAULT_MAX_BOARD_BLOB_BYTES,
         })
+    }
+
+    /// Configure an optional dedicated `SERVER_DEPOSIT_TOKEN` (≥ 32 bytes when set).
+    pub fn set_deposit_token(&mut self, token: Option<String>) -> Result<(), String> {
+        match token {
+            Some(tok) => {
+                if tok.len() < MIN_ADMIN_TOKEN_LEN {
+                    return Err(format!(
+                        "SERVER_DEPOSIT_TOKEN must be at least {MIN_ADMIN_TOKEN_LEN} bytes"
+                    ));
+                }
+                let key: [u8; 32] = rand::random();
+                let mac = blake3::keyed_hash(&key, tok.as_bytes());
+                self.deposit_token = Some(Zeroizing::new(tok));
+                self.deposit_token_mac_key = key;
+                self.deposit_token_mac = Some(mac);
+                Ok(())
+            }
+            None => {
+                self.deposit_token = None;
+                self.deposit_token_mac = None;
+                Ok(())
+            }
+        }
     }
 
     /// Parse configuration from environment variables.
@@ -132,6 +190,13 @@ impl ServerConfig {
         let admin_token = std::env::var("ADMIN_TOKEN")
             .map_err(|_| "ADMIN_TOKEN environment variable is required".to_string())?;
         let mut cfg = Self::new(admin_token)?;
+
+        if let Ok(raw) = std::env::var("SERVER_DEPOSIT_TOKEN") {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                cfg.set_deposit_token(Some(trimmed))?;
+            }
+        }
 
         cfg.allow_dev_urls = parse_bool_env("ALLOW_DEV_URLS", false)?;
         cfg.port = parse_u16_env("PORT", DEFAULT_PORT)?;
@@ -177,6 +242,31 @@ impl ServerConfig {
         cfg.cooldown_restricted_secs =
             parse_u64_env("COOLDOWN_RESTRICTED_SECS", DEFAULT_COOLDOWN_RESTRICTED_SECS)?;
 
+        cfg.max_pickups = parse_usize_env("SERVER_MAX_PICKUPS", DEFAULT_MAX_PICKUPS)?;
+        if cfg.max_pickups == 0 {
+            return Err("SERVER_MAX_PICKUPS must be at least 1".to_string());
+        }
+        cfg.max_pickup_envelope_bytes = parse_usize_env(
+            "SERVER_MAX_PICKUP_ENVELOPE_BYTES",
+            DEFAULT_MAX_PICKUP_ENVELOPE_BYTES,
+        )?;
+        if cfg.max_pickup_envelope_bytes == 0 {
+            return Err("SERVER_MAX_PICKUP_ENVELOPE_BYTES must be at least 1".to_string());
+        }
+        cfg.max_pickup_blob_bytes =
+            parse_u64_env("SERVER_MAX_PICKUP_BLOB_BYTES", DEFAULT_MAX_PICKUP_BLOB_BYTES)?;
+        cfg.max_total_pickup_bytes = parse_u64_env(
+            "SERVER_MAX_TOTAL_PICKUP_BYTES",
+            DEFAULT_MAX_TOTAL_PICKUP_BYTES,
+        )?;
+        cfg.max_pickup_ttl_secs =
+            parse_u64_env("SERVER_MAX_PICKUP_TTL_SECS", DEFAULT_MAX_PICKUP_TTL_SECS)?;
+        if cfg.max_pickup_ttl_secs == 0 {
+            return Err("SERVER_MAX_PICKUP_TTL_SECS must be at least 1".to_string());
+        }
+        cfg.max_board_blob_bytes =
+            parse_u64_env("SERVER_MAX_BOARD_BLOB_BYTES", DEFAULT_MAX_BOARD_BLOB_BYTES)?;
+
         Ok(cfg)
     }
 
@@ -184,6 +274,28 @@ impl ServerConfig {
     pub fn verify_admin_token(&self, candidate: &str) -> bool {
         let _ = &self.admin_token;
         blake3::keyed_hash(&self.admin_token_mac_key, candidate.as_bytes()) == self.admin_token_mac
+    }
+
+    /// Constant-time comparison against `SERVER_DEPOSIT_TOKEN` (if configured) or `ADMIN_TOKEN`.
+    pub fn verify_deposit_token(&self, candidate: &str) -> bool {
+        if let Some(expected) = self.deposit_token_mac {
+            let _ = &self.deposit_token;
+            if blake3::keyed_hash(&self.deposit_token_mac_key, candidate.as_bytes()) == expected {
+                return true;
+            }
+        }
+        self.verify_admin_token(candidate)
+    }
+
+    /// Construct [`PickupLimits`] derived from this server configuration.
+    pub fn pickup_limits(&self) -> PickupLimits {
+        PickupLimits {
+            max_pickups: self.max_pickups,
+            max_envelope_bytes: self.max_pickup_envelope_bytes,
+            max_blob_bytes: self.max_pickup_blob_bytes,
+            max_total_bytes: self.max_total_pickup_bytes,
+            max_ttl_ms: self.max_pickup_ttl_secs.saturating_mul(1000),
+        }
     }
 
     pub fn head_url_for(&self, head_id: &str) -> Option<String> {
@@ -434,6 +546,8 @@ enum CallerKey {
 pub struct ServerState {
     config: ServerConfig,
     store: Arc<BoardStore>,
+    pickup_store: Arc<PickupStore>,
+    blob_store: Arc<ServerBoardBlobStore>,
     identity: ServerIdentityV1,
     endpoint_id_bytes: [u8; 32],
     admin_lock: AsyncMutex<()>,
@@ -456,9 +570,21 @@ impl ServerState {
     ) -> Result<Self, BundleError> {
         let cached_reg = load_registry_from_store(&store).await?;
         let endpoint_id_bytes = *identity.endpoint_secret_key().public().as_bytes();
+        let pickup_store = Arc::new(PickupStore::new(
+            store.storage_arc(),
+            store.crypto().clone(),
+            config.pickup_limits(),
+        ));
+        let blob_store = Arc::new(ServerBoardBlobStore::new(
+            store.storage_arc(),
+            store.crypto().clone(),
+            config.max_board_blob_bytes,
+        ));
         Ok(Self {
             config,
             store,
+            pickup_store,
+            blob_store,
             identity,
             endpoint_id_bytes,
             admin_lock: AsyncMutex::new(()),
@@ -483,6 +609,14 @@ impl ServerState {
 
     pub fn store(&self) -> &Arc<BoardStore> {
         &self.store
+    }
+
+    pub fn pickup_store(&self) -> &Arc<PickupStore> {
+        &self.pickup_store
+    }
+
+    pub fn board_blob_store(&self) -> &Arc<ServerBoardBlobStore> {
+        &self.blob_store
     }
 
     pub fn identity(&self) -> &ServerIdentityV1 {
@@ -615,13 +749,45 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .layer(axum::middleware::map_response(add_public_cors_headers));
     let info_route = get(handle_info).layer(axum::middleware::map_response(add_public_cors_headers));
 
+    let pickup_blob_route = put(handle_stage_pickup_blob_chunk)
+        .layer(DefaultBodyLimit::max(MAX_PICKUP_CHUNK_CIPHERTEXT_BYTES))
+        .get(handle_get_pickup_blob_chunk)
+        .layer(axum::middleware::map_response(add_pickup_security_headers));
+    let pickup_item_route = put(handle_commit_pickup)
+        .layer(DefaultBodyLimit::max(state.config.max_pickup_envelope_bytes))
+        .delete(handle_revoke_pickup)
+        .layer(axum::middleware::map_response(add_pickup_security_headers));
+    let pickup_claim_route = post(handle_claim_pickup)
+        .layer(DefaultBodyLimit::max(1024))
+        .layer(axum::middleware::map_response(add_pickup_security_headers));
+    let pickup_complete_route = post(handle_complete_pickup_lease)
+        .layer(DefaultBodyLimit::max(1024))
+        .layer(axum::middleware::map_response(add_pickup_security_headers));
+
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/info", info_route)
         .route("/admin/boards", admin_enroll)
         .route("/admin/boards/{topic_hex}", admin_delete)
         .route("/wake", wake_route)
+        .route(
+            "/v1/pickups/{pickup_id}/blobs/{blinded_blob_id}/{chunk_index}",
+            pickup_blob_route,
+        )
+        .route("/v1/pickups/{pickup_id}", pickup_item_route)
+        .route("/v1/pickups/{pickup_id}/claim", pickup_claim_route)
+        .route("/v1/pickups/{pickup_id}/complete", pickup_complete_route)
         .with_state(state)
+}
+
+async fn add_pickup_security_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
 }
 
 async fn add_public_cors_headers(mut resp: Response) -> Response {
@@ -706,6 +872,9 @@ struct InfoResponse {
     enc_pubkey: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     head_base_url: Option<String>,
+    capabilities: Vec<&'static str>,
+    max_pickup_ttl_secs: u64,
+    max_pickup_blob_bytes: u64,
 }
 
 async fn handle_info(State(state): State<Arc<ServerState>>) -> Response {
@@ -715,6 +884,9 @@ async fn handle_info(State(state): State<Arc<ServerState>>) -> Response {
         device_id: HEXLOWER.encode(&state.identity.device_key().id()),
         enc_pubkey: HEXLOWER.encode(&state.identity.enc_key().public()),
         head_base_url: state.config.head_base_url.clone(),
+        capabilities: vec!["wake", "blobs", "pickup-v1"],
+        max_pickup_ttl_secs: state.config.max_pickup_ttl_secs,
+        max_pickup_blob_bytes: state.config.max_pickup_blob_bytes,
     };
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -730,6 +902,19 @@ fn check_admin_auth(headers: &HeaderMap, config: &ServerConfig) -> bool {
         return false;
     };
     config.verify_admin_token(token)
+}
+
+fn check_deposit_auth(headers: &HeaderMap, config: &ServerConfig) -> bool {
+    let Some(raw) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(val) = raw.to_str() else {
+        return false;
+    };
+    let Some(token) = val.strip_prefix("Bearer ") else {
+        return false;
+    };
+    config.verify_deposit_token(token)
 }
 
 #[derive(Deserialize)]
@@ -1036,6 +1221,9 @@ async fn handle_delete_board(
             Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "storage error"),
         }
     }
+    if state.blob_store.delete_board_blobs(&topic).await.is_err() {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+    }
 
     eprintln!("[server] removed board {}", &topic_hex[..8]);
     state.registry_notify.notify_waiters();
@@ -1321,6 +1509,219 @@ pub(crate) fn current_time_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[derive(Serialize, Deserialize)]
+struct PickupCommitMetaHeader {
+    expires_at_ms: u64,
+    #[serde(default)]
+    max_uses: Option<u32>,
+    claim_token_hash: String,
+    revoke_token_hash: String,
+    #[serde(default)]
+    blobs: Vec<PickupBlobDescriptor>,
+}
+
+fn parse_hex_header_32(headers: &HeaderMap, name: &str) -> Option<[u8; 32]> {
+    let raw = headers.get(name)?.to_str().ok()?.trim();
+    decode_hex_array::<32>(raw)
+}
+
+fn pickup_error_response(err: PickupStoreError) -> Response {
+    match err {
+        PickupStoreError::BadRequest(_) => error_json(StatusCode::BAD_REQUEST, "invalid pickup request"),
+        PickupStoreError::Unauthorized => error_json(StatusCode::UNAUTHORIZED, "unauthorized"),
+        PickupStoreError::NotFound => error_json(StatusCode::NOT_FOUND, "not found"),
+        PickupStoreError::Conflict(_) => error_json(StatusCode::CONFLICT, "conflict"),
+        PickupStoreError::Gone(_) => error_json(StatusCode::GONE, "gone"),
+        PickupStoreError::PayloadTooLarge(_) => {
+            error_json(StatusCode::PAYLOAD_TOO_LARGE, "payload too large")
+        }
+        PickupStoreError::TooManyRequests(_) => {
+            error_json(StatusCode::TOO_MANY_REQUESTS, "too many requests")
+        }
+        PickupStoreError::Internal(_) => {
+            error_json(StatusCode::INTERNAL_SERVER_ERROR, "storage error")
+        }
+    }
+}
+
+async fn handle_stage_pickup_blob_chunk(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path((pickup_id, blinded_blob_id, chunk_index)): Path<(String, String, u32)>,
+    body: Bytes,
+) -> Response {
+    if !check_deposit_auth(&headers, &state.config) {
+        return error_json(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state
+        .pickup_store
+        .stage_blob_chunk(&pickup_id, &blinded_blob_id, chunk_index, body.to_vec())
+        .await
+    {
+        Ok(()) => StatusCode::CREATED.into_response(),
+        Err(e) => pickup_error_response(e),
+    }
+}
+
+async fn handle_commit_pickup(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(pickup_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !check_deposit_auth(&headers, &state.config) {
+        return error_json(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(raw_meta_hdr) = headers
+        .get("x-riftpipe-pickup-meta")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return error_json(StatusCode::BAD_REQUEST, "missing pickup metadata header");
+    };
+    let Ok(meta_bytes) = BASE64URL_NOPAD.decode(raw_meta_hdr.trim().as_bytes()) else {
+        return error_json(StatusCode::BAD_REQUEST, "invalid pickup metadata encoding");
+    };
+    let Ok(meta) = serde_json::from_slice::<PickupCommitMetaHeader>(&meta_bytes) else {
+        return error_json(StatusCode::BAD_REQUEST, "invalid pickup metadata JSON");
+    };
+    let Some(claim_token_hash) = decode_hex_array::<32>(&meta.claim_token_hash) else {
+        return error_json(StatusCode::BAD_REQUEST, "invalid claim_token_hash");
+    };
+    let Some(revoke_token_hash) = decode_hex_array::<32>(&meta.revoke_token_hash) else {
+        return error_json(StatusCode::BAD_REQUEST, "invalid revoke_token_hash");
+    };
+
+    let input = CommitPickupInput {
+        pickup_id_hex: pickup_id,
+        claim_token_hash,
+        revoke_token_hash,
+        expires_at_ms: meta.expires_at_ms,
+        max_uses: meta.max_uses,
+        envelope_ciphertext: body.to_vec(),
+        blobs: meta.blobs,
+    };
+    match state.pickup_store.commit_pickup(input, current_time_ms()).await {
+        Ok(()) => StatusCode::CREATED.into_response(),
+        Err(e) => pickup_error_response(e),
+    }
+}
+
+async fn handle_claim_pickup(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(pickup_id): Path<String>,
+) -> Response {
+    // Uniform 404 on missing/malformed or wrong claim token so existence/state is never leaked.
+    let Some(claim_token) = parse_hex_header_32(&headers, "x-riftpipe-claim-token") else {
+        return error_json(StatusCode::NOT_FOUND, "not found");
+    };
+    match state
+        .pickup_store
+        .claim_pickup(&pickup_id, &claim_token, current_time_ms())
+        .await
+    {
+        Ok(mut claimed) => {
+            let mut resp = Response::new(Body::from(std::mem::take(
+                &mut claimed.envelope_ciphertext,
+            )));
+            *resp.status_mut() = StatusCode::OK;
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            let rem_val = match claimed.remaining_uses {
+                Some(n) => n.to_string(),
+                None => "unlimited".to_string(),
+            };
+            if let Ok(v) = HeaderValue::from_str(&rem_val) {
+                h.insert(HeaderName::from_static("x-riftpipe-remaining-uses"), v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&claimed.expires_at_ms.to_string()) {
+                h.insert(HeaderName::from_static("x-riftpipe-expires-at-ms"), v);
+            }
+            if let Some(lease) = claimed.lease_token {
+                let lease_hex = HEXLOWER.encode(&lease);
+                if let Ok(v) = HeaderValue::from_str(&lease_hex) {
+                    h.insert(HeaderName::from_static("x-riftpipe-blob-lease"), v);
+                }
+            }
+            resp
+        }
+        Err(e) => pickup_error_response(e),
+    }
+}
+
+async fn handle_get_pickup_blob_chunk(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path((pickup_id, blinded_blob_id, chunk_index)): Path<(String, String, u32)>,
+) -> Response {
+    let Some(lease_token) = parse_hex_header_32(&headers, "x-riftpipe-blob-lease") else {
+        return error_json(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    match state
+        .pickup_store
+        .get_blob_chunk(
+            &pickup_id,
+            &blinded_blob_id,
+            chunk_index,
+            &lease_token,
+            current_time_ms(),
+        )
+        .await
+    {
+        Ok(bytes) => {
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            resp
+        }
+        Err(e) => pickup_error_response(e),
+    }
+}
+
+async fn handle_complete_pickup_lease(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(pickup_id): Path<String>,
+) -> Response {
+    let Some(lease_token) = parse_hex_header_32(&headers, "x-riftpipe-blob-lease") else {
+        return error_json(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    match state
+        .pickup_store
+        .complete_lease(&pickup_id, &lease_token, current_time_ms())
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => pickup_error_response(e),
+    }
+}
+
+async fn handle_revoke_pickup(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(pickup_id): Path<String>,
+) -> Response {
+    let is_admin = check_admin_auth(&headers, &state.config);
+    let revoke_secret = parse_hex_header_32(&headers, "x-riftpipe-revoke-token");
+    if !is_admin && revoke_secret.is_none() {
+        return error_json(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state
+        .pickup_store
+        .revoke_pickup(&pickup_id, revoke_secret.as_ref(), is_admin)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => pickup_error_response(e),
+    }
 }
 
 #[cfg(test)]
@@ -2268,5 +2669,437 @@ mod tests {
 
         handle.abort();
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn pickup_meta_header(
+        claim_token: &[u8; 32],
+        revoke_token: &[u8; 32],
+        expires_at_ms: u64,
+        max_uses: Option<u32>,
+        blobs: Vec<crate::server::pickup::PickupBlobDescriptor>,
+    ) -> String {
+        let meta = PickupCommitMetaHeader {
+            expires_at_ms,
+            max_uses,
+            claim_token_hash: HEXLOWER
+                .encode(&riftpipe_core::security::pickup::claim_token_hash(claim_token)),
+            revoke_token_hash: HEXLOWER
+                .encode(&riftpipe_core::security::pickup::revoke_token_hash(revoke_token)),
+            blobs,
+        };
+        BASE64URL_NOPAD.encode(&serde_json::to_vec(&meta).unwrap())
+    }
+
+    fn test_config(token: &str) -> ServerConfig {
+        ServerConfig::new(token.to_string()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pickup_atomic_max_uses_race() {
+        let d = temp_dir("pickup-race");
+        let sessions = Arc::new(RecordingWakeManager::new());
+        let (base, _state, handle) =
+            spawn_test_server(&d, test_config(TEST_ADMIN_TOKEN), sessions).await;
+        let client = reqwest::Client::new();
+
+        // /info advertises pickup-v1, blobs, wake capabilities.
+        let info: riftpipe_core::network::wake::ServerInfo = client
+            .get(format!("{base}/info"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(info.capabilities.iter().any(|c| c == "pickup-v1"));
+        assert!(info.capabilities.iter().any(|c| c == "blobs"));
+        assert!(info.capabilities.iter().any(|c| c == "wake"));
+        assert!(info.max_pickup_ttl_secs.is_some());
+        assert!(info.max_pickup_blob_bytes.is_some());
+
+        let pickup_id = HEXLOWER.encode(&[0x71; 32]);
+        let claim_token = [0x81; 32];
+        let revoke_token = [0x91; 32];
+        let expires_at_ms = current_time_ms() + 60_000;
+        let meta_hdr = pickup_meta_header(&claim_token, &revoke_token, expires_at_ms, Some(1), vec![]);
+
+        let put_resp = client
+            .put(format!("{base}/v1/pickups/{pickup_id}"))
+            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .header("x-riftpipe-pickup-meta", meta_hdr)
+            .body(b"secret-envelope-ciphertext".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), 201);
+        assert_eq!(
+            put_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            put_resp
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        let claim_hex = HEXLOWER.encode(&claim_token);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = client.clone();
+            let url = format!("{base}/v1/pickups/{pickup_id}/claim");
+            let tok = claim_hex.clone();
+            tasks.push(tokio::spawn(async move {
+                let r = c
+                    .post(url)
+                    .header("x-riftpipe-claim-token", tok)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = r.status().as_u16();
+                let body = r.bytes().await.unwrap().to_vec();
+                (status, body)
+            }));
+        }
+
+        let mut ok_count = 0usize;
+        let mut gone_count = 0usize;
+        for t in tasks {
+            let (status, body) = t.await.unwrap();
+            match status {
+                200 => {
+                    ok_count += 1;
+                    assert_eq!(body, b"secret-envelope-ciphertext");
+                }
+                410 => gone_count += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(ok_count, 1, "exactly one concurrent claim must succeed");
+        assert_eq!(gone_count, 7, "all other 7 concurrent claims must get 410 Gone");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn pickup_blob_lease_lifecycle() {
+        let d = temp_dir("pickup-lease");
+        let sessions = Arc::new(RecordingWakeManager::new());
+        let (base, _state, handle) =
+            spawn_test_server(&d, test_config(TEST_ADMIN_TOKEN), sessions).await;
+        let client = reqwest::Client::new();
+
+        let pickup_id = HEXLOWER.encode(&[0x72; 32]);
+        let blob_id = HEXLOWER.encode(&[0xa2; 32]);
+        let claim_token = [0x82; 32];
+        let revoke_token = [0x92; 32];
+        let expires_at_ms = current_time_ms() + 60_000;
+
+        // Stage 4 blob chunks.
+        let chunks: Vec<Vec<u8>> = (0..4u32)
+            .map(|i| format!("encrypted-chunk-payload-{i}").into_bytes())
+            .collect();
+        for (i, data) in chunks.iter().enumerate() {
+            let r = client
+                .put(format!("{base}/v1/pickups/{pickup_id}/blobs/{blob_id}/{i}"))
+                .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+                .body(data.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 201);
+        }
+
+        let total_bytes: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        let meta_hdr = pickup_meta_header(
+            &claim_token,
+            &revoke_token,
+            expires_at_ms,
+            Some(1),
+            vec![crate::server::pickup::PickupBlobDescriptor {
+                blinded_blob_id_hex: blob_id.clone(),
+                chunk_count: 4,
+                total_ciphertext_bytes: total_bytes,
+            }],
+        );
+        let put_resp = client
+            .put(format!("{base}/v1/pickups/{pickup_id}"))
+            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .header("x-riftpipe-pickup-meta", meta_hdr)
+            .body(b"envelope-with-blobs".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), 201);
+
+        // Claim #1 succeeds and returns a blob lease.
+        let claim_hex = HEXLOWER.encode(&claim_token);
+        let claim1 = client
+            .post(format!("{base}/v1/pickups/{pickup_id}/claim"))
+            .header("x-riftpipe-claim-token", &claim_hex)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(claim1.status(), 200);
+        let lease_hex = claim1
+            .headers()
+            .get("x-riftpipe-blob-lease")
+            .expect("blob lease header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            claim1
+                .headers()
+                .get("x-riftpipe-remaining-uses")
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert_eq!(claim1.bytes().await.unwrap().as_ref(), b"envelope-with-blobs");
+
+        // Claim #2 immediately gets 410 Gone.
+        let claim2 = client
+            .post(format!("{base}/v1/pickups/{pickup_id}/claim"))
+            .header("x-riftpipe-claim-token", &claim_hex)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(claim2.status(), 410);
+
+        // Missing or wrong lease gets 401.
+        let r_missing = client
+            .get(format!("{base}/v1/pickups/{pickup_id}/blobs/{blob_id}/0"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), 401);
+        let r_wrong = client
+            .get(format!("{base}/v1/pickups/{pickup_id}/blobs/{blob_id}/0"))
+            .header("x-riftpipe-blob-lease", HEXLOWER.encode(&[0xff; 32]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_wrong.status(), 401);
+
+        // Valid lease downloads all 4 chunks cleanly.
+        for (i, expected) in chunks.iter().enumerate() {
+            let r = client
+                .get(format!("{base}/v1/pickups/{pickup_id}/blobs/{blob_id}/{i}"))
+                .header("x-riftpipe-blob-lease", &lease_hex)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            assert_eq!(r.bytes().await.unwrap().as_ref(), expected.as_slice());
+        }
+
+        // POST /complete returns 204 and deletes all pickup objects immediately.
+        let done = client
+            .post(format!("{base}/v1/pickups/{pickup_id}/complete"))
+            .header("x-riftpipe-blob-lease", &lease_hex)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(done.status(), 204);
+
+        let pickup_dir = d.join("pickups").join(&pickup_id);
+        assert!(!pickup_dir.join("meta.enc").exists());
+        assert!(!pickup_dir.join("envelope.enc").exists());
+        for i in 0..4 {
+            assert!(!pickup_dir.join("blobs").join(&blob_id).join(format!("{i}.bin")).exists());
+        }
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn pickup_wrong_claim_token_no_oracle() {
+        let d = temp_dir("pickup-oracle");
+        let sessions = Arc::new(RecordingWakeManager::new());
+        let (base, state, handle) =
+            spawn_test_server(&d, test_config(TEST_ADMIN_TOKEN), sessions).await;
+        let client = reqwest::Client::new();
+
+        let wrong_hex = HEXLOWER.encode(&[0xee; 32]);
+        let now_ms = current_time_ms();
+
+        // 1. Live pickup.
+        let live_id = HEXLOWER.encode(&[0x73; 32]);
+        let claim_tok = [0x83; 32];
+        let revoke_tok = [0x93; 32];
+        let meta_hdr = pickup_meta_header(&claim_tok, &revoke_tok, now_ms + 60_000, Some(2), vec![]);
+        let r = client
+            .put(format!("{base}/v1/pickups/{live_id}"))
+            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .header("x-riftpipe-pickup-meta", meta_hdr)
+            .body(b"live-env".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+
+        let r_live_wrong = client
+            .post(format!("{base}/v1/pickups/{live_id}/claim"))
+            .header("x-riftpipe-claim-token", &wrong_hex)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_live_wrong.status(), 404);
+
+        // 2. Expired pickup (committed via PickupStore with an already-past expires_at_ms relative to wall clock).
+        let exp_id = HEXLOWER.encode(&[0x74; 32]);
+        state
+            .pickup_store()
+            .commit_pickup(
+                crate::server::pickup::CommitPickupInput {
+                    pickup_id_hex: exp_id.clone(),
+                    claim_token_hash: riftpipe_core::security::pickup::claim_token_hash(&claim_tok),
+                    revoke_token_hash: riftpipe_core::security::pickup::revoke_token_hash(&revoke_tok),
+                    expires_at_ms: now_ms.saturating_sub(1_000),
+                    max_uses: Some(1),
+                    envelope_ciphertext: b"expired-env".to_vec(),
+                    blobs: vec![],
+                },
+                now_ms.saturating_sub(10_000),
+            )
+            .await
+            .unwrap();
+
+        let r_exp_wrong = client
+            .post(format!("{base}/v1/pickups/{exp_id}/claim"))
+            .header("x-riftpipe-claim-token", &wrong_hex)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_exp_wrong.status(), 404);
+
+        // 3. Exhausted pickup (max_uses=1 with a blob so meta.enc stays alive while leased).
+        let exh_id = HEXLOWER.encode(&[0x75; 32]);
+        let blob_id = HEXLOWER.encode(&[0xa5; 32]);
+        let _ = client
+            .put(format!("{base}/v1/pickups/{exh_id}/blobs/{blob_id}/0"))
+            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .body(b"blob-0".to_vec())
+            .send()
+            .await
+            .unwrap();
+        let exh_meta = pickup_meta_header(
+            &claim_tok,
+            &revoke_tok,
+            now_ms + 60_000,
+            Some(1),
+            vec![crate::server::pickup::PickupBlobDescriptor {
+                blinded_blob_id_hex: blob_id,
+                chunk_count: 1,
+                total_ciphertext_bytes: 6,
+            }],
+        );
+        let r = client
+            .put(format!("{base}/v1/pickups/{exh_id}"))
+            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .header("x-riftpipe-pickup-meta", exh_meta)
+            .body(b"exh-env".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+        // Consume the single use.
+        let r_ok = client
+            .post(format!("{base}/v1/pickups/{exh_id}/claim"))
+            .header("x-riftpipe-claim-token", HEXLOWER.encode(&claim_tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), 200);
+        // Wrong token on exhausted pickup must still return 404 (not 410).
+        let r_exh_wrong = client
+            .post(format!("{base}/v1/pickups/{exh_id}/claim"))
+            .header("x-riftpipe-claim-token", &wrong_hex)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_exh_wrong.status(), 404);
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn pickup_revoke_capability_and_admin() {
+        let d = temp_dir("pickup-revoke");
+        let sessions = Arc::new(RecordingWakeManager::new());
+        let (base, _state, handle) =
+            spawn_test_server(&d, test_config(TEST_ADMIN_TOKEN), sessions).await;
+        let client = reqwest::Client::new();
+        let now_ms = current_time_ms();
+
+        // Pickup 1: revoked via revoke capability token (no admin token).
+        let pid1 = HEXLOWER.encode(&[0x76; 32]);
+        let claim_tok = [0x86; 32];
+        let revoke_tok = [0x96; 32];
+        let meta1 = pickup_meta_header(&claim_tok, &revoke_tok, now_ms + 60_000, Some(2), vec![]);
+        let r = client
+            .put(format!("{base}/v1/pickups/{pid1}"))
+            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .header("x-riftpipe-pickup-meta", meta1)
+            .body(b"env-1".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+
+        // Wrong revoke token -> 401.
+        let r_bad = client
+            .delete(format!("{base}/v1/pickups/{pid1}"))
+            .header("x-riftpipe-revoke-token", HEXLOWER.encode(&[0x00; 32]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), 401);
+
+        // Valid revoke token -> 204 without admin auth.
+        let r_ok = client
+            .delete(format!("{base}/v1/pickups/{pid1}"))
+            .header("x-riftpipe-revoke-token", HEXLOWER.encode(&revoke_tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), 204);
+
+        // Claiming revoked pickup now returns 404.
+        let r_gone = client
+            .post(format!("{base}/v1/pickups/{pid1}/claim"))
+            .header("x-riftpipe-claim-token", HEXLOWER.encode(&claim_tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_gone.status(), 404);
+
+        // Pickup 2: revoked via admin bearer token.
+        let pid2 = HEXLOWER.encode(&[0x77; 32]);
+        let meta2 = pickup_meta_header(&claim_tok, &revoke_tok, now_ms + 60_000, Some(2), vec![]);
+        let r = client
+            .put(format!("{base}/v1/pickups/{pid2}"))
+            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .header("x-riftpipe-pickup-meta", meta2)
+            .body(b"env-2".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+
+        let r_admin = client
+            .delete(format!("{base}/v1/pickups/{pid2}"))
+            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_admin.status(), 204);
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

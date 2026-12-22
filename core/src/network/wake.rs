@@ -414,6 +414,12 @@ pub struct ServerInfo {
     pub enc_pubkey: String,
     #[serde(default)]
     pub head_base_url: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub max_pickup_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub max_pickup_blob_bytes: Option<u64>,
 }
 
 /// Request JSON sent to `POST /admin/boards`.

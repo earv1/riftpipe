@@ -34,8 +34,9 @@ use riftpipe_core::sync::telemetry::{
 };
 use riftpipe_core::security::crypto::BoardSecret;
 use riftpipe_core::security::epoch::{board_mode, AccessMode};
+use riftpipe_core::sync::blob::{BlobHash, BlobManifest, BLOB_ALPN};
 use riftpipe_core::sync::head::head_id_hex;
-use riftpipe_core::security::identity::{BoardBinding, DeviceId, Role};
+use riftpipe_core::security::identity::{BoardBinding, DeviceId, DeviceKey, Role};
 use riftpipe_core::sync::outqueue::Scope;
 use riftpipe_core::network::reconnect::{rejoin_targets, PeerBook, Rejoin};
 use riftpipe_core::sync::{
@@ -44,6 +45,7 @@ use riftpipe_core::sync::{
 
 use crate::net::Counters;
 use crate::net::mesh_address_lookup::MeshAddressLookup;
+use crate::server::blob_store::ServerBoardBlobStore;
 use crate::server::bundle::{
     BoardBundleV1, BoardMetaV1, BundleError, EnrolledBoard, FORMAT_V1,
 };
@@ -52,6 +54,10 @@ use crate::server::http::{
     WakeSessionManager, MAX_CALLERS_PER_BOARD, MAX_CONCURRENT_SESSIONS,
 };
 use crate::server::storage::StorageError;
+use crate::sync::blob_store::blob_hash_hex;
+use crate::sync::blob_transport::{
+    BlobFetchAuth, BlobRouter, BoardAuthSnapshot, BoardBlobContext,
+};
 use crate::sync::mesh::{
     auth_catchup, auth_complete_answer, is_catchup_hello, neighbor_up_catchup, note_addr,
     peer_max_age_s, sanitize_peer_addr, spawn_drain_with_counters, Out, SHUTDOWN_FLUSH,
@@ -74,6 +80,7 @@ pub(crate) struct ServerNode {
     pub(crate) endpoint: Endpoint,
     router: Router,
     pub(crate) gossip: Gossip,
+    pub(crate) blob_router: BlobRouter,
     pub(crate) lookup: MeshAddressLookup,
     pub(crate) my_id: EndpointId,
 }
@@ -112,13 +119,16 @@ impl ServerNode {
             .map_err(|e| format!("failed to bind server iroh endpoint: {e}"))?;
         let my_id = endpoint.id();
         let gossip = Gossip::builder().spawn(endpoint.clone());
+        let blob_router = BlobRouter::new(my_id);
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(BLOB_ALPN, blob_router.clone())
             .spawn();
         Ok(Self {
             endpoint,
             router,
             gossip,
+            blob_router,
             lookup,
             my_id,
         })
@@ -578,6 +588,14 @@ impl WakeCoordinator {
                 return;
             }
         };
+        let blob_cache = match BlobCacheDir::create(&topic) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[server] board {fp_hex}: {e}");
+                let _ = status_tx.send(format_terminal_line("timeout", &head_hex_default, false));
+                return;
+            }
+        };
 
         // 1. Load bundle (enforcing bundle_gen >= meta.min_bundle_gen) or initialize on first wake.
         let loaded = match load_board_bundle(
@@ -597,13 +615,28 @@ impl WakeCoordinator {
         };
         let (mut bundle, bundle_etag) = loaded;
 
-        // 2. Restore TreePeer + PeerBook from bundle & meta.
-        let mut peer = build_server_peer(
+        // 1b. Hydrate any persisted large-file blobs into the session blob cache dir.
+        let mut hydrated_blobs = match self
+            .state
+            .board_blob_store()
+            .hydrate_board_blobs(&topic, blob_cache.path())
+            .await
+        {
+            Ok(blobs) => blobs,
+            Err(e) => {
+                eprintln!("[server] board {fp_hex}: hydrate board blobs failed: {e}");
+                HashMap::new()
+            }
+        };
+
+        // 2. Restore TreePeer + PeerBook from bundle, hydrated blobs & meta.
+        let mut peer = build_server_peer_with_blobs(
             &board,
             &wake.meta,
             &bundle,
             self.state.identity().device_key(),
             self.state.config().allow_dev_urls,
+            &hydrated_blobs,
         );
         if let Err(e) = peer.materialize_bundle_dir(scratch.path()) {
             eprintln!("[server] board {fp_hex}: materialize bundle dir failed: {e}");
@@ -636,6 +669,8 @@ impl WakeCoordinator {
                 &initial_fp,
                 &mut last_fp,
                 scratch.path(),
+                blob_cache.path(),
+                &mut hydrated_blobs,
                 &status_tx,
                 &mut attach_rx,
                 &mut cancel_rx,
@@ -669,6 +704,8 @@ impl WakeCoordinator {
         initial_fp: &StateFingerprint,
         last_fp: &mut StateFingerprint,
         scratch_dir: &Path,
+        blob_cache_dir: &Path,
+        hydrated_blobs: &mut HashMap<BlobHash, (PathBuf, BlobManifest)>,
         status_tx: &broadcast::Sender<String>,
         attach_rx: &mut mpsc::UnboundedReceiver<AttachCaller>,
         cancel_rx: &mut watch::Receiver<CancelKind>,
@@ -736,6 +773,16 @@ impl WakeCoordinator {
 
         let mut wake_deposits: HashMap<[u8; 32], usize> = HashMap::new();
         let mut total_deposits: usize = 0;
+
+        let board_blob_ctx = Arc::new(BoardBlobContext::new(build_server_board_auth_snapshot(
+            *board,
+            peer,
+            hydrated_blobs,
+        )));
+        let _blob_reg =
+            BoardBlobRegistration::register(&node.blob_router, topic, Arc::clone(&board_blob_ctx));
+        let (blob_done_tx, mut blob_done_rx) = mpsc::unbounded_channel::<ServerBlobFetchResult>();
+        let mut in_flight_blobs: HashSet<BlobHash> = HashSet::new();
 
         let mut assembler = MeshAssembler::new();
         let ae_t0 = Instant::now();
@@ -875,6 +922,21 @@ impl WakeCoordinator {
                             telemetry_counters.hello_sent_total += 1;
                         }
                     }
+                    sync_pending_server_blobs(
+                        peer,
+                        board,
+                        &topic,
+                        &node.endpoint,
+                        &receiver,
+                        &dial_targets,
+                        scratch_dir,
+                        blob_cache_dir,
+                        hydrated_blobs,
+                        &board_blob_ctx,
+                        &mut in_flight_blobs,
+                        &blob_done_tx,
+                        self.state.board_blob_store(),
+                    );
                     self.publish_telemetry(
                         if anomaly { TelemetryKind::Anomaly } else { TelemetryKind::Periodic },
                         &topic,
@@ -887,12 +949,49 @@ impl WakeCoordinator {
                         &net_counters,
                     );
                 }
+                Some(done) = blob_done_rx.recv() => {
+                    in_flight_blobs.remove(&done.manifest.file_hash);
+                    match done.result {
+                        Ok(()) => {
+                            hydrated_blobs.insert(
+                                done.manifest.file_hash,
+                                (done.blob_path, done.manifest.clone()),
+                            );
+                            if peer.complete_blob_materialization(
+                                scratch_dir,
+                                &done.rel,
+                                done.version,
+                                done.manifest,
+                            ) {
+                                board_blob_ctx.update(build_server_board_auth_snapshot(
+                                    *board,
+                                    peer,
+                                    hydrated_blobs,
+                                ));
+                                let fp = StateFingerprint::of(peer);
+                                if fp != *last_fp {
+                                    *last_fp = fp;
+                                    last_quiet_reset = Instant::now();
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[server] board {}: blob fetch/persist failed for {}: {e}",
+                                topic_fingerprint(&topic),
+                                done.rel
+                            );
+                        }
+                    }
+                }
                 _ = settle_tick.tick(), if ever_connected => {
                     let neighbors: Vec<[u8; 32]> =
                         receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                    let blobs_settled =
+                        in_flight_blobs.is_empty() && peer.pending_blobs().is_empty();
                     let quiet = last_quiet_reset.elapsed() >= grace
                         && last_request_msg_at.is_none_or(|t| t.elapsed() >= grace);
-                    if quiet && out.drained() {
+                    if quiet && blobs_settled && out.drained() {
                         let neighbors_ok = if neighbors.is_empty() {
                             true
                         } else {
@@ -1148,7 +1247,27 @@ impl WakeCoordinator {
                             if fp != *last_fp {
                                 *last_fp = fp;
                                 last_quiet_reset = Instant::now();
+                                board_blob_ctx.update(build_server_board_auth_snapshot(
+                                    *board,
+                                    peer,
+                                    hydrated_blobs,
+                                ));
                             }
+                            sync_pending_server_blobs(
+                                peer,
+                                board,
+                                &topic,
+                                &node.endpoint,
+                                &receiver,
+                                &dial_targets,
+                                scratch_dir,
+                                blob_cache_dir,
+                                hydrated_blobs,
+                                &board_blob_ctx,
+                                &mut in_flight_blobs,
+                                &blob_done_tx,
+                                self.state.board_blob_store(),
+                            );
                         }
                         _ => {}
                     }
@@ -1421,13 +1540,33 @@ impl WakeCoordinator {
                 return;
             }
         };
+        let blob_cache = match BlobCacheDir::create(&topic) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[server] always-on board {fp_hex}: {e}");
+                return;
+            }
+        };
+        let mut hydrated_blobs = match self
+            .state
+            .board_blob_store()
+            .hydrate_board_blobs(&topic, blob_cache.path())
+            .await
+        {
+            Ok(blobs) => blobs,
+            Err(e) => {
+                eprintln!("[server] always-on board {fp_hex}: hydrate board blobs failed: {e}");
+                HashMap::new()
+            }
+        };
 
-        let mut peer = build_server_peer(
+        let mut peer = build_server_peer_with_blobs(
             &board,
             &meta,
             &bundle,
             self.state.identity().device_key(),
             self.state.config().allow_dev_urls,
+            &hydrated_blobs,
         );
         if let Err(e) = peer.materialize_bundle_dir(scratch.path()) {
             eprintln!("[server] always-on board {fp_hex}: materialize bundle dir failed: {e}");
@@ -1489,6 +1628,15 @@ impl WakeCoordinator {
         let mut admin_auth_confirmed = false;
         let mut wake_deposits: HashMap<[u8; 32], usize> = HashMap::new();
         let mut total_deposits: usize = 0;
+        let board_blob_ctx = Arc::new(BoardBlobContext::new(build_server_board_auth_snapshot(
+            board,
+            &peer,
+            &hydrated_blobs,
+        )));
+        let _blob_reg =
+            BoardBlobRegistration::register(&node.blob_router, topic, Arc::clone(&board_blob_ctx));
+        let (blob_done_tx, mut blob_done_rx) = mpsc::unbounded_channel::<ServerBlobFetchResult>();
+        let mut in_flight_blobs: HashSet<BlobHash> = HashSet::new();
         let mut attached_wake_waiting = false;
         let mut saw_member_caller = false;
         let mut saw_link_caller = false;
@@ -1608,6 +1756,21 @@ impl WakeCoordinator {
                             telemetry_counters.hello_sent_total += 1;
                         }
                     }
+                    sync_pending_server_blobs(
+                        &mut peer,
+                        &board,
+                        &topic,
+                        &node.endpoint,
+                        &receiver,
+                        &dial_targets,
+                        scratch.path(),
+                        blob_cache.path(),
+                        &hydrated_blobs,
+                        &board_blob_ctx,
+                        &mut in_flight_blobs,
+                        &blob_done_tx,
+                        self.state.board_blob_store(),
+                    );
                     self.publish_telemetry(
                         if anomaly { TelemetryKind::Anomaly } else { TelemetryKind::Periodic },
                         &topic,
@@ -1619,6 +1782,40 @@ impl WakeCoordinator {
                         &telemetry_counters,
                         &net_counters,
                     );
+                }
+                Some(done) = blob_done_rx.recv() => {
+                    in_flight_blobs.remove(&done.manifest.file_hash);
+                    match done.result {
+                        Ok(()) => {
+                            hydrated_blobs.insert(
+                                done.manifest.file_hash,
+                                (done.blob_path, done.manifest.clone()),
+                            );
+                            if peer.complete_blob_materialization(
+                                scratch.path(),
+                                &done.rel,
+                                done.version,
+                                done.manifest,
+                            ) {
+                                board_blob_ctx.update(build_server_board_auth_snapshot(
+                                    board,
+                                    &peer,
+                                    &hydrated_blobs,
+                                ));
+                                let fp = StateFingerprint::of(&peer);
+                                if fp != last_fp {
+                                    last_fp = fp;
+                                    last_quiet_reset = Instant::now();
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[server] always-on board {fp_hex}: blob fetch/persist failed for {}: {e}",
+                                done.rel
+                            );
+                        }
+                    }
                 }
                 _ = flush_tick.tick(), if ever_connected => {
                     let current_fp = StateFingerprint::of(&peer);
@@ -1632,9 +1829,11 @@ impl WakeCoordinator {
                     if !dirty && !attached_wake_waiting {
                         continue;
                     }
+                    let blobs_settled =
+                        in_flight_blobs.is_empty() && peer.pending_blobs().is_empty();
                     let quiet = last_quiet_reset.elapsed() >= grace
                         && last_request_msg_at.is_none_or(|t| t.elapsed() >= grace);
-                    if !quiet || !out.drained() {
+                    if !quiet || !blobs_settled || !out.drained() {
                         continue;
                     }
                     let neighbors: Vec<[u8; 32]> =
@@ -1941,7 +2140,27 @@ impl WakeCoordinator {
                             if fp != last_fp {
                                 last_fp = fp;
                                 last_quiet_reset = Instant::now();
+                                board_blob_ctx.update(build_server_board_auth_snapshot(
+                                    board,
+                                    &peer,
+                                    &hydrated_blobs,
+                                ));
                             }
+                            sync_pending_server_blobs(
+                                &mut peer,
+                                &board,
+                                &topic,
+                                &node.endpoint,
+                                &receiver,
+                                &dial_targets,
+                                scratch.path(),
+                                blob_cache.path(),
+                                &hydrated_blobs,
+                                &board_blob_ctx,
+                                &mut in_flight_blobs,
+                                &blob_done_tx,
+                                self.state.board_blob_store(),
+                            );
                         }
                         _ => {}
                     }
@@ -2217,12 +2436,13 @@ pub(crate) async fn load_board_bundle(
     }
 }
 
-pub(crate) fn build_server_peer(
+pub(crate) fn build_server_peer_with_blobs(
     board: &BoardSecret,
     meta: &BoardMetaV1,
     bundle: &BoardBundleV1,
     device_key: riftpipe_core::security::identity::DeviceKey,
     allow_dev_urls: bool,
+    hydrated_blobs: &HashMap<BlobHash, (PathBuf, BlobManifest)>,
 ) -> TreePeer {
     let claimed = bundle.claimed || meta.claimed;
     let auth_caught_up = bundle.auth_caught_up || meta.auth_caught_up;
@@ -2230,10 +2450,233 @@ pub(crate) fn build_server_peer(
     peer.set_board(BoardBinding::from_secret(board));
     peer.set_allow_dev_urls(allow_dev_urls);
     peer.set_identity(device_key, claimed);
-    peer.restore_bundle_state(bundle);
+    peer.restore_bundle_state_with_blobs(bundle, hydrated_blobs);
     peer.set_claimed_hint(claimed);
     peer.set_auth_caught_up(auth_caught_up);
     peer
+}
+
+struct BlobCacheDir(PathBuf);
+
+impl BlobCacheDir {
+    fn create(topic: &[u8; 32]) -> Result<Self, String> {
+        let n = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "riftpipe-server-blobs-{}-{}-{n}",
+            std::process::id(),
+            topic_fingerprint(topic)
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create blob cache dir {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for BlobCacheDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct BoardBlobRegistration {
+    router: BlobRouter,
+    topic: [u8; 32],
+}
+
+impl BoardBlobRegistration {
+    fn register(router: &BlobRouter, topic: [u8; 32], ctx: Arc<BoardBlobContext>) -> Self {
+        router.register_board(topic, ctx);
+        Self {
+            router: router.clone(),
+            topic,
+        }
+    }
+}
+
+impl Drop for BoardBlobRegistration {
+    fn drop(&mut self) {
+        self.router.unregister_board(&self.topic);
+    }
+}
+
+struct ServerBlobFetchResult {
+    rel: String,
+    version: u64,
+    manifest: BlobManifest,
+    blob_path: PathBuf,
+    result: Result<(), String>,
+}
+
+fn build_server_board_auth_snapshot(
+    board: BoardSecret,
+    peer: &TreePeer,
+    hydrated_blobs: &HashMap<BlobHash, (PathBuf, BlobManifest)>,
+) -> BoardAuthSnapshot {
+    let latest_slot = peer.epochs().and_then(|e| e.latest_known());
+    let is_restricted = peer.mode() == AccessMode::Restricted || latest_slot.is_some();
+    let authorized_devices = peer
+        .trust_log()
+        .devices()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let active_epoch_gen = latest_slot.map(|(seq, _)| seq);
+    let active_epoch_key = latest_slot
+        .and_then(|(_, eid)| peer.epochs().and_then(|e| e.epoch_key(eid).copied()));
+    let mut active_blobs = HashMap::new();
+    for (_ver, manifest) in peer.active_blob_manifests().values() {
+        if let Some((path, _)) = hydrated_blobs.get(&manifest.file_hash) {
+            active_blobs.insert(manifest.file_hash, (path.clone(), manifest.clone()));
+        }
+    }
+    for (hash, entry) in hydrated_blobs {
+        active_blobs.entry(*hash).or_insert_with(|| entry.clone());
+    }
+    BoardAuthSnapshot {
+        board_secret: board,
+        board_binding: BoardBinding::from_secret(&board),
+        cipher: board.mesh_cipher(),
+        is_restricted,
+        authorized_devices,
+        active_epoch_gen,
+        active_epoch_key,
+        active_blobs,
+    }
+}
+
+fn build_server_blob_fetch_auth(board: BoardSecret, peer: &TreePeer) -> Option<BlobFetchAuth> {
+    let latest_slot = peer.epochs().and_then(|e| e.latest_known());
+    let is_restricted = peer.mode() == AccessMode::Restricted || latest_slot.is_some();
+    if is_restricted {
+        let device_key = peer.device_key().map(|k| DeviceKey::from_seed(&k.seed()))?;
+        let (active_epoch_gen, active_epoch_id) = latest_slot?;
+        let active_epoch_key = peer
+            .epochs()
+            .and_then(|e| e.epoch_key(active_epoch_id).copied())?;
+        Some(BlobFetchAuth {
+            board_secret: board,
+            board_binding: BoardBinding::from_secret(&board),
+            cipher: board.mesh_cipher(),
+            is_restricted: true,
+            device_key: Some(device_key),
+            active_epoch_gen: Some(active_epoch_gen),
+            active_epoch_key: Some(active_epoch_key),
+        })
+    } else {
+        let device_key = peer.device_key().map(|k| DeviceKey::from_seed(&k.seed()));
+        Some(BlobFetchAuth {
+            board_secret: board,
+            board_binding: BoardBinding::from_secret(&board),
+            cipher: board.mesh_cipher(),
+            is_restricted: false,
+            device_key,
+            active_epoch_gen: None,
+            active_epoch_key: None,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_pending_server_blobs(
+    peer: &mut TreePeer,
+    board: &BoardSecret,
+    topic: &[u8; 32],
+    endpoint: &Endpoint,
+    receiver: &GossipReceiver,
+    dial_targets: &[EndpointId],
+    scratch_dir: &Path,
+    blob_cache_dir: &Path,
+    hydrated_blobs: &HashMap<BlobHash, (PathBuf, BlobManifest)>,
+    board_blob_ctx: &Arc<BoardBlobContext>,
+    in_flight_blobs: &mut HashSet<BlobHash>,
+    blob_done_tx: &mpsc::UnboundedSender<ServerBlobFetchResult>,
+    board_blob_store: &Arc<ServerBoardBlobStore>,
+) {
+    let pending: Vec<(String, u64, BlobManifest)> = peer
+        .pending_blobs()
+        .iter()
+        .map(|(rel, (ver, m))| (rel.clone(), *ver, m.clone()))
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+
+    let mut candidates: Vec<EndpointId> = receiver.neighbors().collect();
+    for target in dial_targets {
+        if !candidates.contains(target) {
+            candidates.push(*target);
+        }
+    }
+
+    let mut auth_opt: Option<BlobFetchAuth> = None;
+    for (rel, version, manifest) in pending {
+        if hydrated_blobs.contains_key(&manifest.file_hash) {
+            if peer.complete_blob_materialization(scratch_dir, &rel, version, manifest) {
+                board_blob_ctx.update(build_server_board_auth_snapshot(
+                    *board,
+                    peer,
+                    hydrated_blobs,
+                ));
+            }
+            continue;
+        }
+        if in_flight_blobs.contains(&manifest.file_hash) || candidates.is_empty() {
+            continue;
+        }
+        if auth_opt.is_none() {
+            auth_opt = build_server_blob_fetch_auth(*board, peer);
+        }
+        let Some(ref auth) = auth_opt else {
+            break;
+        };
+
+        in_flight_blobs.insert(manifest.file_hash);
+        let endpoint = endpoint.clone();
+        let candidates = candidates.clone();
+        let auth = auth.clone_auth();
+        let staging_dir = blob_cache_dir.to_path_buf();
+        let blob_path = blob_cache_dir.join(format!("{}.blob", blob_hash_hex(&manifest.file_hash)));
+        let local_blobs: Vec<(PathBuf, BlobManifest)> = hydrated_blobs
+            .values()
+            .map(|(p, m)| (p.clone(), m.clone()))
+            .collect();
+        let store = Arc::clone(board_blob_store);
+        let tx = blob_done_tx.clone();
+        let topic_copy = *topic;
+        tokio::spawn(async move {
+            let fetch_res = crate::sync::blob_transport::fetch_blob_staged(
+                &endpoint,
+                &candidates,
+                &auth,
+                &staging_dir,
+                Some(&blob_path),
+                &manifest,
+                &local_blobs,
+                None,
+            )
+            .await;
+            let result = match fetch_res {
+                Ok((staging, _summary)) => match staging.commit_to(&blob_path) {
+                    Ok(()) => store
+                        .put_blob_from_file(&topic_copy, &manifest, &blob_path)
+                        .await,
+                    Err(e) => Err(format!("blob commit_to failed: {e}")),
+                },
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(ServerBlobFetchResult {
+                rel,
+                version,
+                manifest,
+                blob_path,
+                result,
+            });
+        });
+    }
 }
 
 fn seed_sanitized_book(
@@ -2995,5 +3438,351 @@ mod tests {
             "admin_auth_confirmed=true opens the pre-seed gate once the board is unsealed"
         );
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn wake_loop_large_file_blob_roundtrip() {
+        let (_relay, relay_url) = local_relay().await;
+        let dir = temp_dir("blob-roundtrip-srv");
+        let admin_dir = temp_dir("blob-roundtrip-admin");
+        let joiner_dir = temp_dir("blob-roundtrip-joiner");
+
+        let (base, state, coord, server_handle) =
+            make_test_server(&dir, relay_url.clone(), 1, 10, 30, 0).await;
+        let client = reqwest::Client::new();
+
+        let admin = DeviceKey::from_seed(&[0x51; 32]);
+        let joiner = DeviceKey::from_seed(&[0x52; 32]);
+        let board = BoardSecret::CreatorBound {
+            nonce: [0x53; 32],
+            creator: admin.id(),
+        };
+        let binding = BoardBinding::from_secret(&board);
+        let server_dev_id = state.identity().device_key().id();
+
+        // Admin creates claimed Restricted board, grants server + joiner as Members,
+        // wraps epoch 1 for both, and seeds a > 512 KiB file.
+        let mut admin_peer = TreePeer::new();
+        admin_peer.set_board(binding);
+        admin_peer.set_allow_dev_urls(true);
+        admin_peer.set_identity(DeviceKey::from_seed(&[0x51; 32]), true);
+        let genesis = admin.bound_genesis(&board.topic(), None);
+        let grant_server = admin.grant(server_dev_id, Role::Member, [11; 16]);
+        let grant_joiner = admin.grant(joiner.id(), Role::Member, [12; 16]);
+        let _ = admin_peer.authorize_and_apply(MeshMsg::Trust(genesis.clone()), &admin_dir);
+        let _ = admin_peer.authorize_and_apply(MeshMsg::Trust(grant_server.clone()), &admin_dir);
+        let _ = admin_peer.authorize_and_apply(MeshMsg::Trust(grant_joiner.clone()), &admin_dir);
+        let srv_req = JoinRequest::create(&state.identity().device_key(), "server");
+        let joiner_req = JoinRequest::create(&joiner, "joiner");
+        let _ = admin_peer.authorize_and_apply(MeshMsg::Request(srv_req), &admin_dir);
+        let _ = admin_peer.authorize_and_apply(MeshMsg::Request(joiner_req), &admin_dir);
+        let _ = admin_peer.startup();
+
+        let large_bytes: Vec<u8> = (0..(600 * 1024))
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
+        let admin_file = admin_dir.join("big.bin");
+        std::fs::write(&admin_file, &large_bytes).unwrap();
+        admin_peer.seed(&admin_dir);
+        admin_peer.save_auth(&admin_dir);
+
+        let (_, manifest) = admin_peer
+            .active_blob_manifests()
+            .get("big.bin")
+            .cloned()
+            .expect("600 KiB file must be tracked as a blob manifest");
+
+        enroll_claimed_board(&client, &base, &board, &[genesis, grant_server, grant_joiner]).await;
+
+        // Bind admin endpoint with both Gossip and BLOB_ALPN BlobRouter.
+        let relay_map: RelayMap = RelayConfig::new(RelayUrl::from(relay_url.clone()), None).into();
+        let admin_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .transport_config(crate::net::transport::mesh_quic_config())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind()
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), admin_ep.online()).await;
+        let admin_gossip = Gossip::builder().spawn(admin_ep.clone());
+        let admin_blob_router = BlobRouter::new(admin_ep.id());
+        let mut admin_hydrated = HashMap::new();
+        admin_hydrated.insert(manifest.file_hash, (admin_file.clone(), manifest.clone()));
+        let admin_blob_ctx = Arc::new(BoardBlobContext::new(build_server_board_auth_snapshot(
+            board,
+            &admin_peer,
+            &admin_hydrated,
+        )));
+        admin_blob_router.register_board(board.topic(), admin_blob_ctx);
+        let admin_router = Router::builder(admin_ep.clone())
+            .accept(iroh_gossip::ALPN, admin_gossip.clone())
+            .accept(BLOB_ALPN, admin_blob_router.clone())
+            .spawn();
+
+        let (admin_sender, mut admin_receiver) = admin_gossip
+            .subscribe(TopicId::from_bytes(board.topic()), Vec::new())
+            .await
+            .unwrap()
+            .split();
+        let admin_cipher = Arc::new(board.mesh_cipher());
+        let admin_out = Out::new();
+        let _admin_drain = spawn_drain(admin_sender.clone(), admin_cipher.clone(), admin_out.clone());
+        let admin_ep_id = *admin_ep.id().as_bytes();
+        let admin_addr = EndpointAddr::from_parts(
+            admin_ep.id(),
+            vec![iroh::TransportAddr::Relay(RelayUrl::from(relay_url.clone()))],
+        );
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let admin_dir_task = admin_dir.clone();
+        let admin_task = tokio::spawn(async move {
+            let mut assembler = MeshAssembler::new();
+            let start = Instant::now();
+            let ae_now = || start.elapsed().as_millis() as u64;
+            let mut ae = AntiEntropy::new(0, 17);
+            let mut ae_tick = interval(Duration::from_millis(AE_TICK_MS));
+            ae_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = ae_tick.tick() => {
+                        let neighbors: Vec<[u8; 32]> =
+                            admin_receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                        if let Some(scope) = ae.poll(ae_now(), admin_peer.generation(), &neighbors) {
+                            if let Some(mm) = admin_peer.sign_mesh(admin_peer.hello()) {
+                                admin_out.push(scope, None, &mm);
+                            }
+                        }
+                    }
+                    ev = admin_receiver.next() => {
+                        let Some(Ok(ev)) = ev else { break };
+                        match ev {
+                            Event::NeighborUp(id) => {
+                                for (scope, key, msg) in neighbor_up_catchup(&admin_peer, admin_ep_id, true) {
+                                    admin_out.push(scope, key, &msg);
+                                }
+                                ae.on_neighbor_up(ae_now(), *id.as_bytes());
+                            }
+                            Event::Received(m) => {
+                                let from = *m.delivered_from.as_bytes();
+                                let is_direct = m.scope.is_direct();
+                                let Some(plain) = admin_cipher.open(&m.content) else { continue };
+                                let Some(gm) = assembler.feed(&plain) else { continue };
+                                match gm {
+                                    MeshMsg::Presence { .. }
+                                    | MeshMsg::Version { .. }
+                                    | MeshMsg::AuthComplete { .. }
+                                    | MeshMsg::AuthCompleteRequest
+                                    | MeshMsg::ClaimDelegation(_) => {}
+                                    other => {
+                                        let ob = admin_peer.authorize_and_apply(other, &admin_dir_task);
+                                        if let (Some(c), true) = (ob.hello, is_direct) {
+                                            ae.on_hello(ae_now(), from, c);
+                                        }
+                                        for (key, r) in ob.keyed_swarm() {
+                                            admin_out.push(Scope::Swarm, key, &r);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        // Host wakes server #1 -> server fetches big.bin over BLOB_ALPN and persists it.
+        let ep_bytes = state.endpoint_id_bytes();
+        let wake_body = build_device_wake_body(
+            &board.topic(),
+            &ep_bytes,
+            &admin,
+            &admin_addr,
+            WakeReason::Edit,
+        );
+        let (st, text) = post_wake(&client, &base, &wake_body).await;
+        assert_eq!(st, StatusCode::OK, "host wake failed: {text}");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let last = lines.last().unwrap();
+        assert_eq!(last["status"], "settled", "lines: {lines:?}");
+        assert_eq!(last["saved"], true);
+
+        // Shut down host AND server #1 completely.
+        let _ = stop_tx.send(true);
+        let _ = admin_task.await;
+        let _ = admin_router.shutdown().await;
+        admin_ep.close().await;
+        coord.shutdown().await;
+        server_handle.abort();
+
+        // Restart server #2 from the same LocalDirStorage directory (host is offline!).
+        let (base2, state2, coord2, server_handle2) =
+            make_test_server(&dir, relay_url.clone(), 1, 10, 30, 0).await;
+        let ep_bytes2 = state2.endpoint_id_bytes();
+        let server_ep_id2 = EndpointId::from_bytes(&ep_bytes2).unwrap();
+
+        // Offline joiner binds a fresh endpoint and wakes server #2.
+        let relay_map2: RelayMap = RelayConfig::new(RelayUrl::from(relay_url.clone()), None).into();
+        let joiner_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map2))
+            .transport_config(crate::net::transport::mesh_quic_config())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind()
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), joiner_ep.online()).await;
+        let joiner_gossip = Gossip::builder().spawn(joiner_ep.clone());
+        let joiner_router = Router::builder(joiner_ep.clone())
+            .accept(iroh_gossip::ALPN, joiner_gossip.clone())
+            .spawn();
+        let (joiner_sender, mut joiner_receiver) = joiner_gossip
+            .subscribe(TopicId::from_bytes(board.topic()), Vec::new())
+            .await
+            .unwrap()
+            .split();
+        let joiner_cipher = Arc::new(board.mesh_cipher());
+        let joiner_out = Out::new();
+        let _joiner_drain =
+            spawn_drain(joiner_sender.clone(), joiner_cipher.clone(), joiner_out.clone());
+        let joiner_ep_id = *joiner_ep.id().as_bytes();
+        let joiner_addr = EndpointAddr::from_parts(
+            joiner_ep.id(),
+            vec![iroh::TransportAddr::Relay(RelayUrl::from(relay_url.clone()))],
+        );
+
+        let mut joiner_peer = TreePeer::new();
+        joiner_peer.set_board(binding);
+        joiner_peer.set_allow_dev_urls(true);
+        joiner_peer.set_identity(DeviceKey::from_seed(&[0x52; 32]), true);
+        let _ = joiner_peer.startup();
+
+        let (j_stop_tx, mut j_stop_rx) = watch::channel(false);
+        let joiner_dir_task = joiner_dir.clone();
+        let joiner_ep_task = joiner_ep.clone();
+        let (fetched_tx, fetched_rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        let joiner_task = tokio::spawn(async move {
+            let mut fetched_tx = Some(fetched_tx);
+            let mut assembler = MeshAssembler::new();
+            let start = Instant::now();
+            let ae_now = || start.elapsed().as_millis() as u64;
+            let mut ae = AntiEntropy::new(0, 29);
+            let mut ae_tick = interval(Duration::from_millis(AE_TICK_MS));
+            ae_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut fetched = false;
+            loop {
+                tokio::select! {
+                    _ = j_stop_rx.changed() => break,
+                    _ = ae_tick.tick() => {
+                        let neighbors: Vec<[u8; 32]> =
+                            joiner_receiver.neighbors().map(|n| *n.as_bytes()).collect();
+                        if let Some(scope) = ae.poll(ae_now(), joiner_peer.generation(), &neighbors) {
+                            if let Some(mm) = joiner_peer.sign_mesh(joiner_peer.hello()) {
+                                joiner_out.push(scope, None, &mm);
+                            }
+                        }
+                    }
+                    ev = joiner_receiver.next() => {
+                        let Some(Ok(ev)) = ev else { break };
+                        match ev {
+                            Event::NeighborUp(id) => {
+                                for (scope, key, msg) in neighbor_up_catchup(&joiner_peer, joiner_ep_id, true) {
+                                    joiner_out.push(scope, key, &msg);
+                                }
+                                ae.on_neighbor_up(ae_now(), *id.as_bytes());
+                            }
+                            Event::Received(m) => {
+                                let from = *m.delivered_from.as_bytes();
+                                let is_direct = m.scope.is_direct();
+                                let Some(plain) = joiner_cipher.open(&m.content) else { continue };
+                                let Some(gm) = assembler.feed(&plain) else { continue };
+                                match gm {
+                                    MeshMsg::Presence { .. }
+                                    | MeshMsg::Version { .. }
+                                    | MeshMsg::AuthComplete { .. }
+                                    | MeshMsg::AuthCompleteRequest
+                                    | MeshMsg::ClaimDelegation(_) => {}
+                                    other => {
+                                        let ob = joiner_peer.authorize_and_apply(other, &joiner_dir_task);
+                                        if let (Some(c), true) = (ob.hello, is_direct) {
+                                            ae.on_hello(ae_now(), from, c);
+                                        }
+                                        for (key, r) in ob.keyed_swarm() {
+                                            joiner_out.push(Scope::Swarm, key, &r);
+                                        }
+                                    }
+                                }
+                                if !fetched {
+                                    if let Some((ver, mfest)) = joiner_peer.pending_blobs().get("big.bin").cloned() {
+                                        if let Some(auth) = build_server_blob_fetch_auth(board, &joiner_peer) {
+                                            let dst = joiner_dir_task.join("big.bin");
+                                            let res = crate::sync::blob_transport::fetch_blob_staged(
+                                                &joiner_ep_task,
+                                                &[server_ep_id2],
+                                                &auth,
+                                                &joiner_dir_task,
+                                                Some(&dst),
+                                                &mfest,
+                                                &[],
+                                                None,
+                                            )
+                                            .await;
+                                            if let Ok((staging, _)) = res {
+                                                if staging.commit_to(&dst).is_ok() {
+                                                    let _ = joiner_peer.complete_blob_materialization(
+                                                        &joiner_dir_task,
+                                                        "big.bin",
+                                                        ver,
+                                                        mfest,
+                                                    );
+                                                    fetched = true;
+                                                    if let Some(tx) = fetched_tx.take() {
+                                                        let _ = tx.send(dst);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let wake_body2 = build_device_wake_body(
+            &board.topic(),
+            &ep_bytes2,
+            &joiner,
+            &joiner_addr,
+            WakeReason::Catchup,
+        );
+        let (st2, text2) = post_wake(&client, &base2, &wake_body2).await;
+        assert_eq!(st2, StatusCode::OK, "joiner wake failed: {text2}");
+
+        let dst_path = tokio::time::timeout(Duration::from_secs(10), fetched_rx)
+            .await
+            .expect("joiner should receive big.bin before timeout")
+            .expect("fetched channel closed");
+        let received = std::fs::read(&dst_path).unwrap();
+        assert_eq!(received.len(), large_bytes.len());
+        assert_eq!(received, large_bytes, "joiner must receive exact >512 KiB file over BLOB_ALPN");
+
+        let _ = j_stop_tx.send(true);
+        let _ = joiner_task.await;
+        let _ = joiner_router.shutdown().await;
+        joiner_ep.close().await;
+        coord2.shutdown().await;
+        server_handle2.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&admin_dir);
+        let _ = std::fs::remove_dir_all(&joiner_dir);
     }
 }

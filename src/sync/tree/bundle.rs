@@ -57,8 +57,23 @@ impl TreePeer {
     }
 
     /// Restore `Syncer`, `TrustLog`, `EpochBook`, `requests`, and `inbox_overflow` from a
-    /// validated `BoardBundleV1`.
+    /// validated `BoardBundleV1`, preserving large-file `BlobManifest` entries whose bytes
+    /// were hydrated from [`crate::server::blob_store::ServerBoardBlobStore`].
     pub fn restore_bundle_state(&mut self, bundle: &crate::server::bundle::BoardBundleV1) {
+        self.restore_bundle_state_with_blobs(bundle, &HashMap::new());
+    }
+
+    /// Restore `Syncer`, `TrustLog`, `EpochBook`, `requests`, and `inbox_overflow` from a
+    /// validated `BoardBundleV1`, restoring any large-file `Lww`/`LwwReborn` durable records
+    /// present in `hydrated_blobs` via `Syncer::restore_blob_manifest` instead of tombstoning them.
+    pub fn restore_bundle_state_with_blobs(
+        &mut self,
+        bundle: &crate::server::bundle::BoardBundleV1,
+        hydrated_blobs: &HashMap<
+            riftpipe_core::sync::blob::BlobHash,
+            (std::path::PathBuf, riftpipe_core::sync::blob::BlobManifest),
+        >,
+    ) {
         let _ = self.auth.set_claimed_hint(bundle.claimed);
         let _ = self.auth.set_auth_caught_up(bundle.auth_caught_up);
         self.auth.restore_state(AuthState {
@@ -80,6 +95,35 @@ impl TreePeer {
                 let _ = self.syncer.import_committed_text(rec);
             } else {
                 let file = file_map.get(rec.path.as_str()).copied();
+                if file.is_none() {
+                    if let Some((_, manifest)) = hydrated_blobs.get(&rec.disk) {
+                        match &rec.kind {
+                            DurableKind::Lww { version } => {
+                                if self.syncer.restore_blob_manifest(
+                                    &rec.path,
+                                    *version,
+                                    Vec::new(),
+                                    manifest.clone(),
+                                ) {
+                                    continue;
+                                }
+                            }
+                            DurableKind::LwwReborn {
+                                version,
+                                superseded,
+                            } if self.syncer.restore_blob_manifest(
+                                &rec.path,
+                                *version,
+                                superseded.clone(),
+                                manifest.clone(),
+                            ) =>
+                            {
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 self.syncer.restore(rec.clone(), file, ts_now);
             }
         }
