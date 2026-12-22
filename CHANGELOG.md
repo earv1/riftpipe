@@ -6,6 +6,31 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.1.25] - 2026-12-22
+
+### Added
+- **Share 2/7 — Shared `MeshNode`, `RestrictedHost`, signed `InvitePolicy`, & external state dir** (`tk_0bba41f0`, #183, #184):
+  - Added signed `InvitePolicy`, `StateLayout` decoupling, single-file sync, `InviteHost` hot-reload, and shared-endpoint `MeshNode` + `RestrictedHost` runtime.
+- **Share 3/7 — Protocol-enforced directional roles (`Viewer`, `Editor`, `Drop`) & blind drop-boxes** (`tk_fa97de6e`, #205, #207, #208, #209):
+  - Added `Role::Viewer` (read-only) and `Role::Drop` (create/append-only) enforcement across `TrustLog`, `AuthSession`, `Syncer`, `TreePeer`, `BlobAuth`, `riftpipe server`, and `riftpipe-web`, plus V4 `InviteGrant` role binding, per-invite isolated `DropBoxHost`, `--mode ro|drop`, and 7 hermetic E2E + adversarial security tests.
+- **Share 4/7 — File/folder transfer ergonomics & large-file streaming** (`tk_7e94b47f`, #185, #186, #187):
+  - Added atomic file writes, symmetric `PathFilter` / `.riftpipeignore`, chunked `BLOB_ALPN` large-file transfer with staging/auth, `SyncProgressSnapshot`, and `wait_converged()`.
+- **Share 5/7 — `riftpipe share` / `join` / `shares` / `peers` UX & service mode** (`tk_0c9e3c77`, #188–#193):
+  - Moved legacy 1-to-1 commands under `riftpipe pipe`; added `ShareHostSession`, `ShareJoinSession`, share registry, stop IPC, output formatters, service mode, and hermetic CLI E2E coverage.
+- **Share 6/7 — Optional zero-knowledge E2EE offline pickup via `riftpipe server`** (`tk_7edcb9c7`, #194–#198):
+  - Added zero-knowledge E2EE offline pickup crypto and server endpoints/store, user `config.toml` resolution, and `--server` / `--offline` / pickup revocation wiring.
+- **Auto-captured file/record events engine & native/browser shells** (`tk_214fe44b`, #201, #203, #206):
+  - Added pure sans-I/O auto-capture engine (`CaptureFormat::{Record, KvToml, Markdown, Blob}`, `record.*` / `file.*` diffs, `withBatch` / `beginBatch`–`endBatch`) and native/browser (`riftpipe-web`) auto-capture shells.
+- **Reusable `riftpipe::sync::connect` session driver** (`tk_88cacdb7`, #210):
+  - Promoted `ConnectOptions`, `run_connect_accept`, `run_connect_dial`, `write_ticket_sidecar`, `announce_ticket`, and `format_progress_line` from `cli/src/main.rs` into `riftpipe::sync::connect`.
+- **Board server Cloud Run, AWS Lambda, & Fly.io templates** (`tk_47eaa558`, #199).
+
+### Changed
+- **Lean library default features & feature-matrix isolation** (`tk_88cacdb7`, #202, #204):
+  - Trimmed `riftpipe` default features to `["mesh", "tree"]`, fixed feature-gating leaks across optional features, and added CI feature-matrix verification.
+
+### Fixed
+- **Test stability**: waited for pkarr record relay URL propagation in `iroh_net_dials_by_id_over_a_local_relay_and_pkarr` (`tk_eb47ddfc`, #200).
 ## [0.1.24] - 2026-12-21
 
 ### Added
