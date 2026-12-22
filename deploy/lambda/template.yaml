@@ -40,6 +40,12 @@ Parameters:
     Description: >
       Optional custom S3-compatible endpoint (e.g. Cloudflare R2). Leave empty
       for AWS S3 in the stack region.
+  S3Region:
+    Type: String
+    Default: ""
+    Description: >
+      Optional S3 signing region override (e.g. "auto" for Cloudflare R2).
+      Leave empty to default to the stack's AWS::Region.
   HeadBaseUrl:
     Type: String
     Default: ""
@@ -75,6 +81,11 @@ Conditions:
     Fn::Not:
       - Fn::Equals:
           - Ref: S3Endpoint
+          - ""
+  HasCustomS3Region:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: S3Region
           - ""
   HasCustomHeadBaseUrl:
     Fn::Not:
@@ -124,7 +135,10 @@ Resources:
           S3_BUCKET:
             Ref: S3BucketName
           S3_REGION:
-            Ref: AWS::Region
+            Fn::If:
+              - HasCustomS3Region
+              - Ref: S3Region
+              - Ref: AWS::Region
           S3_ENDPOINT:
             Fn::If:
               - HasCustomS3Endpoint

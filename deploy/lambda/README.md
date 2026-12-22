@@ -75,6 +75,7 @@ sam deploy \
 ```
 
 The `WakeUrl` stack output is your `WAKE_URL` (`https://<id>.lambda-url.<region>.on.aws/`).
+For Cloudflare R2 or another S3-compatible store, also pass `S3Endpoint="https://<account>.r2.cloudflarestorage.com"` and `S3Region="auto"` (plus `HeadBaseUrl` for your public R2/CDN heads URL).
 
 ## 4. Budget Guard
 
