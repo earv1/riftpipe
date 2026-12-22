@@ -268,7 +268,12 @@ impl GossipTreeSync {
             .map(|(device, role)| {
                 serde_json::json!({
                     "device": hex32(&device),
-                    "role": match role { Role::Admin => "admin", Role::Member => "member" },
+                    "role": match role {
+                        Role::Admin => "admin",
+                        Role::Member => "member",
+                        Role::Viewer => "viewer",
+                        Role::Drop => "drop",
+                    },
                     "founder": founder == Some(device),
                     "me": device == me,
                 })
