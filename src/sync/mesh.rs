@@ -1110,6 +1110,9 @@ pub struct RunOpts {
     /// acquired `.riftpipe-peer.lock` before spawning [`run_with`] so commands
     /// appended as soon as `control::peer_running` becomes true are never missed.
     pub control: Option<crate::sync::control::Control>,
+    /// Skip the initial `peer.seed(dir)` scan on startup. Used by blind drop-box host channels so
+    /// pre-existing files in `dir` never enter the drop channel's `Syncer` or epoch key.
+    pub skip_seed: bool,
 }
 
 /// Create a reactive watch channel pair for Layer 1 [`SyncConfirmSnapshot`] updates.
@@ -1237,6 +1240,12 @@ impl RunOpts {
         self.control = Some(control);
         self
     }
+    /// Skip the initial `peer.seed(dir)` scan on startup (e.g. blind drop-box host channels).
+    pub fn with_skip_seed(mut self, skip_seed: bool) -> Self {
+        self.skip_seed = skip_seed;
+        self
+    }
+
 
     /// Attach a Layer 1 sync-confirmation watch sender (see [`confirm_channel`]).
     pub fn with_confirm(mut self, tx: tokio::sync::watch::Sender<SyncConfirmSnapshot>) -> Self {
@@ -1759,6 +1768,7 @@ pub async fn run(
         None,
         None,
         None,
+        false,
     )
     .await
 }
@@ -1796,6 +1806,7 @@ pub async fn run_with(
         opts.path_filter,
         opts.large_file_threshold,
         opts.control,
+        opts.skip_seed,
     )
     .await
 }
@@ -2269,6 +2280,7 @@ async fn run_inner(
     path_filter: Option<riftpipe_core::sync::PathFilter>,
     large_file_threshold: Option<u64>,
     control_opt: Option<crate::sync::control::Control>,
+    skip_seed: bool,
 ) -> Result<()> {
     // Keep the endpoint/router/gossip alive for the whole loop: a host must keep
     // its Router listening on iroh_gossip::ALPN to accept joiners (a bare `..` would
@@ -2375,7 +2387,9 @@ async fn run_inner(
     // Files that predate the session must be in the syncer BEFORE any
     // NeighborUp, or the full_state() catch-up broadcasts an empty tree
     // (the browser host primes OPFS the same way).
-    peer.seed(dir);
+    if !skip_seed {
+        peer.seed(dir);
+    }
     publish_confirm(&confirm_tx, peer);
     // A restricted founder mints epoch 1 here. The announces stay in the book
     // and reach peers through the `NeighborUp` catch-up.

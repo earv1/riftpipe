@@ -17,6 +17,41 @@ use super::fs_watch::{
 };
 use super::{SeenFileStat, TreePeer, WalFileState};
 
+/// Verify that `rel` stays strictly inside `dir` and does not traverse any symlink
+/// along any existing prefix component or target path.
+fn safe_drop_target_path(dir: &Path, rel: &str) -> bool {
+    if rel.is_empty() || escapes(rel) || rel.contains('\0') {
+        return false;
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    let mut cur = dir.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(c) => {
+                cur.push(c);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return false;
+                        }
+                        if let Ok(resolved) = std::fs::canonicalize(&cur) {
+                            if !resolved.starts_with(&canonical_root) {
+                                return false;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 impl TreePeer {
     /// The push decision for one local file, shared by every driver (link +
     /// mesh): skip dot-paths, non-files, and content whose hash we've already
@@ -364,7 +399,7 @@ impl TreePeer {
             return;
         };
         let target = msg.path().map(str::to_owned);
-        if target.as_deref().is_some_and(|p| !self.allows_path(p)) {
+        if target.as_deref().is_some_and(|p| !self.allows_path(p) || !safe_drop_target_path(dir, p)) {
             return;
         }
         let Some(msg) = self.publishable(msg) else {
@@ -377,7 +412,7 @@ impl TreePeer {
             Some(Change::Write { path, .. }) if self.undecodable.contains(&path) => {
                 eprintln!("[tree] {path}: not overwriting the undecodable file with a drop write");
             }
-            Some(Change::Write { path, bytes }) if !escapes(&path) && self.allows_path(&path) => {
+            Some(Change::Write { path, bytes }) if !escapes(&path) && self.allows_path(&path) && safe_drop_target_path(dir, &path) => {
                 self.failed_removes.remove(&path);
                 saved_by_change = Some(path.clone());
                 if is_wal_path(&path) {
@@ -388,7 +423,7 @@ impl TreePeer {
                     self.write_merged(dir, path, bytes);
                 }
             }
-            Some(Change::WalAppend { path, bytes }) if !escapes(&path) && self.allows_path(&path) => {
+            Some(Change::WalAppend { path, bytes }) if !escapes(&path) && self.allows_path(&path) && safe_drop_target_path(dir, &path) => {
                 self.failed_removes.remove(&path);
                 saved_by_change = Some(path.clone());
                 let _ = self.append_wal_in_place(dir, path, &bytes);
