@@ -1008,6 +1008,26 @@ impl MeshConn {
     }
 }
 
+/// Live host-side admin commands processed by the mesh loop on the active [`TreePeer`].
+pub enum HostCommand {
+    /// Enroll an on-demand board server into the board's `TrustLog`, wrap the current
+    /// epoch key for `enc_pub`, persist `auth.state`, broadcast the resulting messages,
+    /// and return the current verified `TrustEntry` list.
+    AttachServer {
+        spec: riftpipe_core::security::identity::ServerSpec,
+        enc_pub: [u8; 32],
+        reply: tokio::sync::oneshot::Sender<
+            std::result::Result<Vec<riftpipe_core::security::identity::TrustEntry>, String>,
+        >,
+    },
+    /// Remove the active board server from the board's `TrustLog` (revoking its
+    /// `device_id`, appending `TrustEntry::Server { server: None }`, rotating the
+    /// epoch), persist `auth.state`, and broadcast the resulting messages.
+    RemoveServer {
+        reply: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    },
+}
+
 /// Options for driving a mesh sync session via [`run_with`] or [`join_and_run_with_opts`].
 #[derive(Default)]
 pub struct RunOpts {
@@ -1031,6 +1051,9 @@ pub struct RunOpts {
     /// (for example from [`crate::security::invite::InviteHost`]). Grants are applied and
     /// broadcast immediately without waiting for the 1 s control-file poll tick.
     pub grant_rx: Option<UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
+    /// Optional channel of live host-side admin commands (e.g. [`HostCommand::AttachServer`]
+    /// from [`crate::sync::RestrictedHost::attach_server`]).
+    pub host_cmd_rx: Option<UnboundedReceiver<HostCommand>>,
     /// Optional reactive watch channel updated whenever Layer 1 sync confirmation changes
     /// (on direct `Hello` receipt from a neighbor or when local state advances).
     pub confirm_tx: Option<tokio::sync::watch::Sender<SyncConfirmSnapshot>>,
@@ -1183,6 +1206,12 @@ impl RunOpts {
         rx: UnboundedReceiver<riftpipe_core::security::identity::DeviceId>,
     ) -> Self {
         self.grant_rx = Some(rx);
+        self
+    }
+
+    /// Attach a live host-command channel (e.g. from [`crate::sync::RestrictedHost`]).
+    pub fn with_host_cmd_rx(mut self, rx: UnboundedReceiver<HostCommand>) -> Self {
+        self.host_cmd_rx = Some(rx);
         self
     }
 
@@ -1657,6 +1686,15 @@ async fn recv_grant(
     }
 }
 
+async fn recv_host_cmd(
+    rx: &mut Option<&mut UnboundedReceiver<HostCommand>>,
+) -> Option<HostCommand> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn wait_shutdown_watch(rx: Option<tokio::sync::watch::Receiver<bool>>) {
     let Some(mut rx) = rx else {
         std::future::pending::<()>().await;
@@ -1703,6 +1741,7 @@ pub async fn run(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1736,6 +1775,7 @@ pub async fn run_with(
         opts.state_dir,
         opts.shutdown_watch,
         opts.grant_rx.as_mut(),
+        opts.host_cmd_rx.as_mut(),
         opts.path_filter,
         opts.large_file_threshold,
         opts.control,
@@ -2205,6 +2245,7 @@ async fn run_inner(
     state_dir_opt: Option<PathBuf>,
     shutdown_watch: Option<tokio::sync::watch::Receiver<bool>>,
     mut grant_rx: Option<&mut UnboundedReceiver<riftpipe_core::security::identity::DeviceId>>,
+    mut host_cmd_rx: Option<&mut UnboundedReceiver<HostCommand>>,
     path_filter: Option<riftpipe_core::sync::PathFilter>,
     large_file_threshold: Option<u64>,
     control_opt: Option<crate::sync::control::Control>,
@@ -2488,6 +2529,7 @@ async fn run_inner(
 
     let mut wal_evict_open = wal_evict_rx.is_some();
     let mut grant_open = grant_rx.is_some();
+    let mut host_cmd_open = host_cmd_rx.is_some();
 
     #[cfg(feature = "server")]
     enum WakeTaskResult {
@@ -2744,6 +2786,67 @@ async fn run_inner(
                 sync_state(peer, state_dir, &mut last_state);
                 sync.set_blocked(peer.write_block());
                 sync.save();
+            }
+            // Live host-side admin commands (e.g. RestrictedHost::attach_server).
+            cmd = recv_host_cmd(&mut host_cmd_rx), if host_cmd_open => {
+                let Some(cmd) = cmd else {
+                    host_cmd_open = false;
+                    continue;
+                };
+                match cmd {
+                    HostCommand::AttachServer { spec, enc_pub, reply } => {
+                        if peer.auth_recovery_blocked() {
+                            sync.set_blocked(peer.write_block());
+                            sync.save();
+                            let _ = reply.send(Err("auth recovery is blocked".to_string()));
+                            continue;
+                        }
+                        match peer.add_server(spec, enc_pub, dir) {
+                            Some(msgs) => {
+                                for m in msgs {
+                                    out.swarm(&m);
+                                }
+                                peer.save_auth(dir);
+                                board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
+                                sync_state(peer, state_dir, &mut last_state);
+                                sync.set_blocked(peer.write_block());
+                                sync.save();
+                                let _ = reply.send(Ok(peer.trust_entries().to_vec()));
+                            }
+                            None => {
+                                let _ = reply.send(Err(
+                                    "failed to attach server to TrustLog (not an Admin or invalid server spec)".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    HostCommand::RemoveServer { reply } => {
+                        if peer.auth_recovery_blocked() {
+                            sync.set_blocked(peer.write_block());
+                            sync.save();
+                            let _ = reply.send(Err("auth recovery is blocked".to_string()));
+                            continue;
+                        }
+                        match peer.remove_server(dir) {
+                            Some(msgs) => {
+                                for m in msgs {
+                                    out.swarm(&m);
+                                }
+                                peer.save_auth(dir);
+                                board_blob_ctx.update(build_board_auth_snapshot(board, binding, peer, dir));
+                                sync_state(peer, state_dir, &mut last_state);
+                                sync.set_blocked(peer.write_block());
+                                sync.save();
+                                let _ = reply.send(Ok(()));
+                            }
+                            None => {
+                                let _ = reply.send(Err(
+                                    "failed to remove server from TrustLog (not an Admin or no server attached)".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             // Live admin commands from `riftpipe revoke|grant|approve <dir> <id>` and
             // `riftpipe access <dir> <mode>`.

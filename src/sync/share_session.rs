@@ -21,6 +21,25 @@ use riftpipe_core::sync::share_mode::ShareMode;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use url::Url;
+use zeroize::Zeroizing;
+
+#[cfg(feature = "server")]
+use riftpipe_core::network::wake::{ActiveServer, WakeOutcome, WakeReason};
+#[cfg(feature = "server")]
+use riftpipe_core::security::identity::{validate_server_url, ServerSpec};
+#[cfg(feature = "server")]
+use riftpipe_core::security::pickup::{extract_invite_server_url, PickupTargetKind};
+#[cfg(feature = "server")]
+use riftpipe_core::security::ticket::ServerHint;
+#[cfg(feature = "server")]
+use crate::sync::pickup_client::{
+    self, ClaimedPickupSummary, DepositPickupOpts, PickupClientError,
+};
+#[cfg(feature = "server")]
+use crate::sync::wake_client::{
+    build_safe_http_client, enroll_board_admin, fetch_server_info, send_wake,
+    EnrollBoardRequest,
+};
 
 use crate::net::rendezvous::DiscoveryConfig;
 use crate::net::transport::IrohNet;
@@ -187,7 +206,7 @@ pub fn build_path_filter(
 }
 
 /// Options for starting a [`ShareHostSession`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ShareHostOptions {
     pub target: ContentTarget,
     pub mode: ShareMode,
@@ -205,6 +224,40 @@ pub struct ShareHostOptions {
     pub large_file_threshold: Option<u64>,
     /// Create a fresh invite on startup (`true` by default; `false` for `--resume` daemon restarts).
     pub create_initial_invite: bool,
+    /// Optional `riftpipe server` base URL for async offline sync or `--offline` pickup.
+    pub server_url: Option<String>,
+    /// Optional server admin/deposit bearer token (redacted in `Debug`).
+    pub server_token: Option<Zeroizing<String>>,
+    /// Allow loopback/dev HTTP server URLs (`http://127.0.0.1:...`).
+    pub allow_dev_urls: bool,
+    /// One-shot zero-knowledge E2EE offline pickup mode (must use [`ShareHostSession::deposit_offline`]).
+    pub offline: bool,
+}
+
+impl fmt::Debug for ShareHostOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareHostOptions")
+            .field("target", &self.target)
+            .field("mode", &self.mode)
+            .field("ttl_ms", &self.ttl_ms)
+            .field("max_uses", &self.max_uses)
+            .field("auto_approve", &self.auto_approve)
+            .field("state_dir", &self.state_dir)
+            .field("share_id", &self.share_id)
+            .field("name", &self.name)
+            .field("relay_only", &self.relay_only)
+            .field("allowed_relays", &self.allowed_relays)
+            .field("large_file_threshold", &self.large_file_threshold)
+            .field("create_initial_invite", &self.create_initial_invite)
+            .field("server_url", &self.server_url)
+            .field(
+                "server_token",
+                &self.server_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_dev_urls", &self.allow_dev_urls)
+            .field("offline", &self.offline)
+            .finish()
+    }
 }
 
 impl ShareHostOptions {
@@ -226,6 +279,10 @@ impl ShareHostOptions {
             path_filter: None,
             large_file_threshold: None,
             create_initial_invite: true,
+            server_url: None,
+            server_token: None,
+            allow_dev_urls: false,
+            offline: false,
         }
     }
 }
@@ -245,7 +302,85 @@ impl ShareHostSession {
     /// Fails closed on unsupported [`ShareMode`] variants (`ro`, `drop`) before
     /// creating any state on disk or opening network sockets.
     pub async fn start(opts: ShareHostOptions) -> std::result::Result<Self, String> {
+        if opts.offline {
+            return Err(
+                "offline pickup shares must use ShareHostSession::deposit_offline instead of start"
+                    .to_string(),
+            );
+        }
         opts.mode.ensure_supported().map_err(|e| e.to_string())?;
+
+        #[cfg(not(feature = "server"))]
+        if opts.server_url.is_some() {
+            return Err(
+                "online --server sync requires building riftpipe with the `server` feature"
+                    .to_string(),
+            );
+        }
+
+        #[cfg(feature = "server")]
+        struct OnlineServerAttach {
+            client: reqwest::Client,
+            normalized_url: String,
+            token: Zeroizing<String>,
+            spec: ServerSpec,
+            enc_pub: [u8; 32],
+            hint_ext: (u8, Vec<u8>),
+        }
+
+        #[cfg(feature = "server")]
+        let server_attach: Option<OnlineServerAttach> = if let Some(ref raw_url) = opts.server_url
+        {
+            let normalized_url = raw_url.trim().trim_end_matches('/').to_string();
+            if !validate_server_url(&normalized_url, opts.allow_dev_urls) {
+                return Err(format!(
+                    "invalid or disallowed server URL: {normalized_url:?}"
+                ));
+            }
+            let token = opts
+                .server_token
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| {
+                    "online --server sync requires a server token (--server-token, RIFTPIPE_SERVER_TOKEN, or config.toml)".to_string()
+                })?;
+            let client = build_safe_http_client(opts.allow_dev_urls);
+            let info = fetch_server_info(&client, &normalized_url, opts.allow_dev_urls)
+                .await
+                .map_err(|e| format!("GET /info failed for {normalized_url}: {e}"))?;
+            let endpoint_id = decode_hex32(&info.endpoint_id, "server endpoint_id")?;
+            let device_id = decode_hex32(&info.device_id, "server device_id")?;
+            let enc_pub = decode_hex32(&info.enc_pubkey, "server enc_pubkey")?;
+            let wake_url = if normalized_url.ends_with("/wake") {
+                normalized_url.clone()
+            } else {
+                format!("{normalized_url}/wake")
+            };
+            let hint = ServerHint {
+                wake_url: wake_url.clone(),
+                head_base_url: info.head_base_url.clone(),
+                endpoint_id,
+            };
+            let hint_ext = hint
+                .encode_ext(opts.allow_dev_urls)
+                .map_err(|e| format!("encode ServerHint extension: {e:?}"))?;
+            let spec = ServerSpec {
+                wake_url,
+                head_base_url: info.head_base_url,
+                endpoint_id,
+                device_id,
+            };
+            Some(OnlineServerAttach {
+                client,
+                normalized_url,
+                token,
+                spec,
+                enc_pub,
+                hint_ext,
+            })
+        } else {
+            None
+        };
 
         let target = opts
             .target
@@ -290,6 +425,11 @@ impl ShareHostSession {
         cfg.access_mode = AccessMode::Restricted;
         cfg.sync_mode = SyncMode::ReadWrite;
         cfg.by_name = by_name.clone();
+        cfg.allow_dev_urls = opts.allow_dev_urls;
+        #[cfg(feature = "server")]
+        if let Some(ref attach) = server_attach {
+            cfg.exts.push(attach.hint_ext.clone());
+        }
         cfg.progress_tx = Some(progress_tx);
         cfg.path_filter = opts.path_filter;
         cfg.large_file_threshold = opts.large_file_threshold;
@@ -301,6 +441,81 @@ impl ShareHostSession {
                 return Err(format!("start restricted host: {e}"));
             }
         };
+
+        #[cfg(feature = "server")]
+        let attached_server_url: Option<String> = if let Some(attach) = server_attach {
+            let trust_entries = match host.attach_server(attach.spec.clone(), attach.enc_pub).await
+            {
+                Ok(entries) => entries,
+                Err(e) => {
+                    host.shutdown().await;
+                    node.shutdown().await;
+                    return Err(format!("attach server to TrustLog: {e}"));
+                }
+            };
+
+            let req = EnrollBoardRequest {
+                ticket: host.ticket().to_string(),
+                claimed: true,
+                trust_entries: Some(trust_entries),
+                seed_device_id: Some(hex_bytes(&host.device_id())),
+            };
+            if let Err(e) = enroll_board_admin(
+                &attach.client,
+                &attach.normalized_url,
+                attach.token.as_str(),
+                &req,
+                opts.allow_dev_urls,
+            )
+            .await
+            {
+                let _ = host.remove_server().await;
+                host.shutdown().await;
+                node.shutdown().await;
+                return Err(format!("POST /admin/boards failed: {e}"));
+            }
+
+            let active = ActiveServer {
+                wake_url: attach.spec.wake_url.clone(),
+                head_base_url: attach.spec.head_base_url.clone(),
+                endpoint_id: attach.spec.endpoint_id,
+                device_id: Some(attach.spec.device_id),
+                trusted: true,
+            };
+            match send_wake(
+                &attach.client,
+                &active,
+                &host.board_secret(),
+                Some(host.device_key()),
+                host.endpoint_addr(),
+                WakeReason::Edit,
+                opts.allow_dev_urls,
+            )
+            .await
+            {
+                Ok(WakeOutcome::Settled { .. }) => {}
+                Ok(other) => {
+                    let _ = host.remove_server().await;
+                    host.shutdown().await;
+                    node.shutdown().await;
+                    return Err(format!(
+                        "initial server seed wake did not settle: {other:?}"
+                    ));
+                }
+                Err(e) => {
+                    let _ = host.remove_server().await;
+                    host.shutdown().await;
+                    node.shutdown().await;
+                    return Err(format!("initial server seed wake failed: {e}"));
+                }
+            }
+
+            Some(attach.normalized_url)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "server"))]
+        let attached_server_url: Option<String> = None;
 
         let approval = if opts.auto_approve {
             ApprovalPolicy::Auto
@@ -340,6 +555,11 @@ impl ShareHostSession {
         let service_installed = existing_meta
             .as_ref()
             .is_some_and(|m| m.service_installed);
+        let server_url = attached_server_url.or_else(|| {
+            existing_meta
+                .as_ref()
+                .and_then(|m| m.server_url.clone())
+        });
         let service_label = existing_meta.and_then(|m| m.service_label);
 
         let meta = ShareMetadata {
@@ -355,6 +575,9 @@ impl ShareHostSession {
             sealed_ticket: None,
             service_installed,
             service_label: service_label.clone(),
+            server_url: server_url.clone(),
+            offline_pickup_id: None,
+            sealed_revoke_secret: None,
         };
 
         if let Err(e) = share_registry::register_share(&meta, host.layout().state_dir()) {
@@ -378,6 +601,9 @@ impl ShareHostSession {
             max_uses: opts.max_uses,
             auto_approve: opts.auto_approve,
             service_label,
+            server_url,
+            offline: false,
+            pickup_id: None,
         };
 
         Ok(Self {
@@ -386,6 +612,133 @@ impl ShareHostSession {
             meta,
             progress_rx,
         })
+    }
+
+    /// Snapshot `opts.target`, upload an end-to-end encrypted offline pickup to `opts.server_url`,
+    /// record the locally sealed `revoke_secret` in `share.toml` + `shares.toml`, and return
+    /// [`ShareOutputInfo`] immediately without keeping a live P2P session running.
+    #[cfg(feature = "server")]
+    pub async fn deposit_offline(
+        opts: ShareHostOptions,
+    ) -> std::result::Result<ShareOutputInfo, String> {
+        let server_url = opts
+            .server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "--offline requires a server URL (--server, RIFTPIPE_SERVER, or config.toml)"
+                    .to_string()
+            })?;
+        let deposit_token = opts
+            .server_token
+            .as_ref()
+            .map(|s| s.as_str().trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "--offline requires a server token (--server-token, RIFTPIPE_SERVER_TOKEN, or config.toml)"
+                    .to_string()
+            })?;
+        if opts.mode == ShareMode::Drop {
+            return Err("offline pickup is not supported for --mode drop".to_string());
+        }
+
+        let target = opts
+            .target
+            .validate_and_prepare()
+            .map_err(|e| format!("invalid target: {e}"))?;
+        let share_id = opts
+            .share_id
+            .unwrap_or_else(|| StateLayout::derive_share_id(&target));
+        let state_dir = match opts.state_dir {
+            Some(sd) => sd,
+            None => StateLayout::default_state_dir(&share_id)
+                .map_err(|e| format!("resolve state_dir: {e}"))?,
+        };
+        StateLayout::external(target.clone(), &state_dir)
+            .ensure_state_dir()
+            .map_err(|e| format!("create state_dir {}: {e}", state_dir.display()))?;
+
+        let host_file = mesh::load_or_create_host(&state_dir, false)
+            .map_err(|e| format!("load host identity: {e}"))?;
+        let device_key = mesh::load_or_create_device(&state_dir)
+            .map_err(|e| format!("load device key: {e}"))?;
+        let board_id_bytes = board_id_of(&host_file.board.topic());
+        let now = now_ms();
+        let invite = InviteLink::generate(board_id_bytes, now, opts.ttl_ms);
+        let invite_id = hex_bytes(&invite.id());
+        let large_file_threshold = opts
+            .large_file_threshold
+            .unwrap_or(riftpipe_core::sync::blob::DEFAULT_LARGE_FILE_THRESHOLD);
+
+        let deposited = pickup_client::deposit_offline_pickup(DepositPickupOpts {
+            server_url,
+            deposit_token,
+            allow_dev_urls: opts.allow_dev_urls,
+            invite,
+            host_key: &device_key,
+            share_mode: opts.mode,
+            share_name: opts.name.clone(),
+            target: &target,
+            path_filter: opts.path_filter.as_ref(),
+            large_file_threshold,
+            max_uses: opts.max_uses,
+            now_ms: now,
+        })
+        .await
+        .map_err(|e| format!("deposit offline pickup failed: {e}"))?;
+
+        let sealed_revoke = crate::security::secrets::seal(deposited.revoke_secret.as_slice())
+            .map_err(|e| format!("seal offline pickup revoke secret: {e}"))?;
+        let (target_path, target_kind) = target_path_and_kind(&target);
+        let board_id = hex_bytes(&board_id_bytes);
+
+        let meta = ShareMetadata {
+            version: 1,
+            id: share_id.clone(),
+            name: opts.name.clone(),
+            role: ShareRole::Host,
+            target_path: target_path.clone(),
+            target_kind,
+            mode: opts.mode.as_str().to_string(),
+            board_id: board_id.clone(),
+            created_at_ms: now,
+            sealed_ticket: None,
+            service_installed: false,
+            service_label: None,
+            server_url: Some(deposited.server_url.clone()),
+            offline_pickup_id: Some(deposited.pickup_id_hex.clone()),
+            sealed_revoke_secret: Some(sealed_revoke),
+        };
+        share_registry::register_share(&meta, &state_dir)
+            .map_err(|e| format!("register offline pickup share: {e}"))?;
+
+        Ok(ShareOutputInfo {
+            share_id,
+            name: opts.name,
+            target_path,
+            target_kind,
+            mode: opts.mode,
+            state_dir,
+            board_id,
+            invite_link: deposited.invite_url,
+            invite_id,
+            expires_at_ms: deposited.expires_at_ms,
+            ttl_ms: opts.ttl_ms,
+            max_uses: deposited.max_uses,
+            auto_approve: true,
+            service_label: None,
+            server_url: Some(deposited.server_url),
+            offline: true,
+            pickup_id: Some(deposited.pickup_id_hex),
+        })
+    }
+
+    #[cfg(not(feature = "server"))]
+    pub async fn deposit_offline(
+        _opts: ShareHostOptions,
+    ) -> std::result::Result<ShareOutputInfo, String> {
+        Err("offline pickup requires building riftpipe with the `server` feature".to_string())
     }
 
     /// Initialize host keys, auth state, initial invite, and registry entries, then shut down
@@ -433,6 +786,72 @@ impl ShareHostSession {
     }
 }
 
+/// Revoke an offline pickup associated with `meta` on its server, if present.
+///
+/// Uses the locally sealed `revoke_secret` stored in `meta.sealed_revoke_secret` (and/or an
+/// optional `admin_token`). Returns `Ok(true)` if a pickup was revoked on the server, or
+/// `Ok(false)` if `meta` does not represent an offline pickup.
+pub async fn revoke_offline_share(
+    meta: &ShareMetadata,
+    admin_token: Option<&str>,
+    allow_dev_urls: bool,
+) -> std::result::Result<bool, String> {
+    let (Some(pickup_id), Some(server_url)) = (
+        meta.offline_pickup_id.as_deref(),
+        meta.server_url.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = (pickup_id, server_url, admin_token, allow_dev_urls);
+        return Err(
+            "revoking offline pickups requires building riftpipe with the `server` feature"
+                .to_string(),
+        );
+    }
+
+    #[cfg(feature = "server")]
+    {
+        let revoke_secret: Option<Zeroizing<[u8; 32]>> = match meta.sealed_revoke_secret.as_deref()
+        {
+            Some(sealed) => {
+                let raw = crate::security::secrets::unseal(sealed)
+                    .map_err(|e| format!("unseal offline pickup revoke secret: {e}"))?;
+                let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+                    format!(
+                        "invalid unsealed revoke secret length {} (expected 32)",
+                        raw.len()
+                    )
+                })?;
+                Some(Zeroizing::new(arr))
+            }
+            None => None,
+        };
+        pickup_client::revoke_offline_pickup(
+            server_url,
+            pickup_id,
+            revoke_secret.as_deref(),
+            admin_token,
+            allow_dev_urls,
+        )
+        .await
+        .map_err(|e| format!("revoke offline pickup failed: {e}"))?;
+        Ok(true)
+    }
+}
+
+#[cfg(feature = "server")]
+fn decode_hex32(hex: &str, label: &str) -> std::result::Result<[u8; 32], String> {
+    let bytes = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(hex.trim().as_bytes())
+        .map_err(|e| format!("invalid hex in {label}: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("invalid {label} length (expected 32 bytes)"))
+}
+
 /// Errors returned by [`ShareJoinSession`] operations.
 #[derive(Debug)]
 pub enum ShareJoinError {
@@ -443,6 +862,8 @@ pub enum ShareJoinError {
     Converge(ConvergeError),
     Transport(String),
     Storage(String),
+    #[cfg(feature = "server")]
+    Pickup(PickupClientError),
 }
 
 impl fmt::Display for ShareJoinError {
@@ -455,6 +876,8 @@ impl fmt::Display for ShareJoinError {
             Self::Converge(e) => write!(f, "{e}"),
             Self::Transport(msg) => write!(f, "transport error: {msg}"),
             Self::Storage(msg) => write!(f, "storage error: {msg}"),
+            #[cfg(feature = "server")]
+            Self::Pickup(e) => write!(f, "{e}"),
         }
     }
 }
@@ -463,9 +886,19 @@ impl std::error::Error for ShareJoinError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Converge(e) => Some(e),
+            #[cfg(feature = "server")]
+            Self::Pickup(e) => Some(e),
             _ => None,
         }
     }
+}
+
+/// Result of [`ShareJoinSession::join_auto`]: either a live P2P/server-backed sync session
+/// or a completed one-shot offline E2EE pickup.
+pub enum ShareJoinOutcome {
+    Live(ShareJoinSession),
+    #[cfg(feature = "server")]
+    OfflinePickedUp(ClaimedPickupSummary),
 }
 
 /// Options for joining or resuming a share via [`ShareJoinSession`].
@@ -485,6 +918,10 @@ pub struct ShareJoinOptions {
     pub large_file_threshold: Option<u64>,
     pub once: bool,
     pub converge: ConvergeOpts,
+    /// Optional explicit/configured server URL to check for an offline pickup.
+    pub server_url: Option<String>,
+    /// Allow loopback/dev HTTP server URLs (`http://127.0.0.1:...`).
+    pub allow_dev_urls: bool,
 }
 
 impl ShareJoinOptions {
@@ -503,6 +940,8 @@ impl ShareJoinOptions {
             large_file_threshold: None,
             once: false,
             converge: ConvergeOpts::default(),
+            server_url: None,
+            allow_dev_urls: false,
         }
     }
 }
@@ -625,6 +1064,9 @@ impl ShareJoinSession {
             sealed_ticket: None,
             service_installed,
             service_label,
+            server_url: opts.server_url.clone(),
+            offline_pickup_id: None,
+            sealed_revoke_secret: None,
         };
         meta.set_ticket(&ticket)
             .map_err(|e| ShareJoinError::Storage(format!("seal reconnect ticket: {e}")))?;
@@ -666,6 +1108,7 @@ impl ShareJoinSession {
         if let Some(threshold) = opts.large_file_threshold {
             peer.set_large_file_threshold(threshold);
         }
+        peer.set_allow_dev_urls(opts.allow_dev_urls);
 
         // Open the control tailer BEFORE taking `.riftpipe-peer.lock` so any command
         // (e.g. `stop`) appended as soon as `peer_running` turns true is never missed.
@@ -702,6 +1145,7 @@ impl ShareJoinSession {
         .await
         .map_err(|e| ShareJoinError::Transport(format!("bind joiner node: {e}")))?;
 
+        let server_hint = decoded.server_hint(opts.allow_dev_urls);
         let peers = mesh::load_peer_book(layout.state_dir(), decoded.board.topic());
         let conn = match node
             .join_topic(TopicJoinOpts {
@@ -733,11 +1177,17 @@ impl ShareJoinSession {
         let mut run_opts = RunOpts::new()
             .with_watch(watch_rx)
             .with_poll(poll)
+            .with_allow_dev_urls(opts.allow_dev_urls)
             .with_state_dir(layout.state_dir().to_path_buf())
             .with_shutdown_watch(shutdown_rx)
             .with_control(control)
             .with_confirm(confirm_tx)
             .with_progress(progress_tx);
+        if let Some(hint) = server_hint {
+            run_opts = run_opts
+                .with_server_hint(hint)
+                .with_fresh_invite(opts.invite_link.is_some());
+        }
         if let Some(filter) = opts.path_filter {
             run_opts = run_opts.with_path_filter(filter);
         }
@@ -760,6 +1210,117 @@ impl ShareJoinSession {
             mesh_task: Some(mesh_task),
             _watcher: watcher,
         })
+    }
+
+    /// Automatically join either an offline E2EE pickup (if an embedded or configured server URL
+    /// hosts a pickup for `opts.invite_link`) or fall through to live P2P/server-backed sync via
+    /// [`ShareJoinSession::join_and_sync`].
+    ///
+    /// Security invariants:
+    /// - Malformed or disallowed embedded server URLs fail closed immediately.
+    /// - `404 NotFound` falls through to live P2P `inv1.` join **only** when the server URL was
+    ///   not embedded in the invite link (e.g. a user has a default server in `config.toml` and
+    ///   joins a live host via a bare `inv1.` link). Embedded URLs fail closed on `404`.
+    /// - `Gone`, `Crypto`, `InvalidServerUrl`, `Unauthorized`, and `Io` errors always fail closed.
+    pub async fn join_auto(
+        opts: ShareJoinOptions,
+        on_safety_code: impl FnOnce(&str),
+    ) -> std::result::Result<ShareJoinOutcome, ShareJoinError> {
+        #[cfg(feature = "server")]
+        if let Some(ref raw_link) = opts.invite_link {
+            let embedded_url = extract_invite_server_url(raw_link, opts.allow_dev_urls)
+                .map_err(|e| ShareJoinError::Pickup(PickupClientError::from(e)))?;
+            let url_was_embedded = embedded_url.is_some();
+            let candidate_server_url = opts
+                .server_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(embedded_url);
+
+            if let Some(server_url) = candidate_server_url {
+                if let Some(invite) = InviteLink::parse(raw_link) {
+                    let target = opts
+                        .target
+                        .validate_and_prepare()
+                        .map_err(|e| ShareJoinError::Storage(format!("invalid target: {e}")))?;
+                    let share_id = StateLayout::derive_share_id(&target);
+                    let state_dir = match &opts.state_dir {
+                        Some(sd) => sd.clone(),
+                        None => StateLayout::default_state_dir(&share_id)
+                            .map_err(|e| ShareJoinError::Storage(format!("resolve state_dir: {e}")))?,
+                    };
+                    StateLayout::external(target.clone(), &state_dir)
+                        .ensure_state_dir()
+                        .map_err(|e| {
+                            ShareJoinError::Storage(format!(
+                                "create state_dir {}: {e}",
+                                state_dir.display()
+                            ))
+                        })?;
+
+                    let now = now_ms();
+                    match pickup_client::claim_offline_pickup(
+                        &server_url,
+                        &invite,
+                        &target,
+                        &state_dir,
+                        opts.allow_dev_urls,
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(summary) => {
+                            let target_kind = match summary.target_kind {
+                                PickupTargetKind::Dir => ShareTargetKind::Dir,
+                                PickupTargetKind::File { .. } => ShareTargetKind::File,
+                            };
+                            let meta = ShareMetadata {
+                                version: 1,
+                                id: share_id,
+                                name: opts.name.clone().or_else(|| summary.share_name.clone()),
+                                role: ShareRole::Joiner,
+                                target_path: summary.target_path.clone(),
+                                target_kind,
+                                mode: summary.share_mode.as_str().to_string(),
+                                board_id: hex_bytes(&summary.board_id),
+                                created_at_ms: now,
+                                sealed_ticket: None,
+                                service_installed: false,
+                                service_label: None,
+                                server_url: Some(summary.server_url.clone()),
+                                offline_pickup_id: Some(summary.pickup_id_hex.clone()),
+                                sealed_revoke_secret: None,
+                            };
+                            share_registry::register_share(&meta, &state_dir).map_err(|e| {
+                                ShareJoinError::Storage(format!(
+                                    "register offline pickup share: {e}"
+                                ))
+                            })?;
+                            return Ok(ShareJoinOutcome::OfflinePickedUp(summary));
+                        }
+                        Err(PickupClientError::NotFound) if !url_was_embedded => {
+                            // Bare `inv1.` with a configured default server that does not have
+                            // an offline pickup for this invite: fall through to live P2P join.
+                        }
+                        Err(PickupClientError::NotFound) => {
+                            return Err(ShareJoinError::InvalidInvite(
+                                "offline pickup not found on server (expired, revoked, or already claimed)"
+                                    .to_string(),
+                            ));
+                        }
+                        Err(err) => {
+                            return Err(ShareJoinError::Pickup(err));
+                        }
+                    }
+                }
+            }
+        }
+
+        Self::join_and_sync(opts, on_safety_code)
+            .await
+            .map(ShareJoinOutcome::Live)
     }
 
     /// Join a share (redeeming `opts.invite_link`) or resume an existing joined share
@@ -1007,6 +1568,9 @@ mod tests {
                 sealed_ticket: None,
                 service_installed: false,
                 service_label: None,
+                server_url: None,
+                offline_pickup_id: None,
+                sealed_revoke_secret: None,
             },
             confirm_rx,
             progress_rx,

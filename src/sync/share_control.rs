@@ -739,6 +739,9 @@ mod tests {
             sealed_ticket: None,
             service_installed: false,
             service_label: None,
+            server_url: None,
+            offline_pickup_id: None,
+            sealed_revoke_secret: None,
         };
         let reg_path = root.join("shares.toml");
         register_share_at(&reg_path, &meta, &state_dir).unwrap();
@@ -834,6 +837,9 @@ mod tests {
             sealed_ticket: None,
             service_installed: false,
             service_label: None,
+            server_url: None,
+            offline_pickup_id: None,
+            sealed_revoke_secret: None,
         };
         meta.save(&joiner_state).unwrap();
         let err = revoke_share_peer(
@@ -937,6 +943,9 @@ mod tests {
                 sealed_ticket: None,
                 service_installed: false,
                 service_label: None,
+                server_url: None,
+                offline_pickup_id: None,
+                sealed_revoke_secret: None,
             };
             meta.save(&state_dir).expect("save share.toml");
 
