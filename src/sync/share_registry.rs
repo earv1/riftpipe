@@ -105,6 +105,12 @@ pub struct ShareMetadata {
     pub service_installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_pickup_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_revoke_secret: Option<String>,
 }
 
 impl ShareMetadata {
@@ -614,6 +620,9 @@ mod tests {
             sealed_ticket: None,
             service_installed: false,
             service_label: None,
+            server_url: None,
+            offline_pickup_id: None,
+            sealed_revoke_secret: None,
         }
     }
 

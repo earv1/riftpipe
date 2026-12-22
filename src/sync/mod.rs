@@ -62,6 +62,8 @@ pub mod mesh_node;
 #[cfg(feature = "mesh")]
 pub use mesh_node::{MeshNode, MeshNodeConfig, TopicJoinOpts};
 pub mod mirror;
+#[cfg(feature = "server")]
+pub mod pickup_client;
 pub mod pipe;
 pub mod progress;
 pub use progress::{

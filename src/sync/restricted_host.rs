@@ -9,7 +9,9 @@ use iroh::EndpointAddr;
 use notify::RecommendedWatcher;
 use riftpipe_core::security::crypto::BoardSecret;
 use riftpipe_core::security::epoch::AccessMode;
-use riftpipe_core::security::identity::{BoardBinding, DeviceId, DeviceKey};
+use riftpipe_core::security::identity::{
+    BoardBinding, DeviceId, DeviceKey, ServerSpec, TrustEntry,
+};
 use riftpipe_core::security::invite::{
     board_id_of, ApprovalPolicy, BoardId, InviteId, InviteLink, InviteRecord,
 };
@@ -30,7 +32,7 @@ use crate::sync::blob_transport::BlobRouter;
 use crate::sync::layout::{ContentTarget, StateLayout};
 use crate::sync::mesh::{
     self, check_restricted_resume, encode_ticket, found_restricted_host, load_or_create_device,
-    load_or_create_host, read_auth_mark, HostFile, RunOpts,
+    load_or_create_host, read_auth_mark, HostCommand, HostFile, RunOpts,
 };
 use crate::sync::mesh_node::MeshNode;
 use crate::sync::tree::{watch_target_filtered, TreePeer};
@@ -107,6 +109,7 @@ pub struct RestrictedHost {
     endpoint_addr: EndpointAddr,
     ticket: String,
     invite_host: Option<InviteHost>,
+    host_cmd_tx: mpsc::UnboundedSender<HostCommand>,
     shutdown_tx: watch::Sender<bool>,
     mesh_task: Option<JoinHandle<Result<()>>>,
     _watcher: Option<RecommendedWatcher>,
@@ -190,6 +193,7 @@ impl RestrictedHost {
         let poll = watcher.is_none();
 
         let (grant_tx, grant_rx) = mpsc::unbounded_channel();
+        let (host_cmd_tx, host_cmd_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let invite_cfg = InviteHostConfig {
@@ -214,6 +218,7 @@ impl RestrictedHost {
             .with_state_dir(layout.state_dir().to_path_buf())
             .with_shutdown_watch(shutdown_rx)
             .with_grant_rx(grant_rx)
+            .with_host_cmd_rx(host_cmd_rx)
             .with_control(control);
         if let Some(tx) = cfg.confirm_tx {
             run_opts = run_opts.with_confirm(tx);
@@ -246,6 +251,7 @@ impl RestrictedHost {
             endpoint_addr,
             ticket,
             invite_host: Some(invite_host),
+            host_cmd_tx,
             shutdown_tx,
             mesh_task: Some(mesh_task),
             _watcher: watcher,
@@ -274,6 +280,32 @@ impl RestrictedHost {
 
     pub fn device_id(&self) -> DeviceId {
         self.device_key.id()
+    }
+
+    pub fn device_key(&self) -> &DeviceKey {
+        &self.device_key
+    }
+
+    /// Attach an on-demand board server to the live `TreePeer`'s `TrustLog`, wrap the
+    /// current epoch key for `enc_pub`, persist `auth.state`, broadcast the updates,
+    /// and return the updated verified `TrustEntry` list for server enrollment.
+    pub async fn attach_server(
+        &self,
+        spec: ServerSpec,
+        enc_pub: [u8; 32],
+    ) -> Result<Vec<TrustEntry>> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.host_cmd_tx
+            .send(HostCommand::AttachServer {
+                spec,
+                enc_pub,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyerr("restricted host mesh loop is not running"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyerr("restricted host mesh loop dropped attach_server reply"))?
+            .map_err(anyerr)
     }
 
     pub fn endpoint_addr(&self) -> &EndpointAddr {

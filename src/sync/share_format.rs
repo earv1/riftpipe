@@ -50,6 +50,9 @@ pub struct ShareOutputInfo {
     pub max_uses: Option<u32>,
     pub auto_approve: bool,
     pub service_label: Option<String>,
+    pub server_url: Option<String>,
+    pub offline: bool,
+    pub pickup_id: Option<String>,
 }
 
 fn format_uses(max_uses: Option<u32>) -> String {
@@ -93,7 +96,14 @@ pub fn format_share_output(info: &ShareOutputInfo, fmt: OutputFormat) -> String 
                 info.target_path.display(),
                 info.target_kind
             );
-            let _ = writeln!(out, "Mode:     {}", info.mode);
+            if info.offline {
+                let _ = writeln!(out, "Mode:     {} (offline pickup)", info.mode);
+            } else {
+                let _ = writeln!(out, "Mode:     {}", info.mode);
+            }
+            if let Some(ref url) = info.server_url {
+                let _ = writeln!(out, "Server:   {url}");
+            }
             let _ = writeln!(out, "Expires:  {expires} ({uses}, {approval})");
             if let Some(ref svc) = info.service_label {
                 let _ = writeln!(out, "Service:  {svc}");
@@ -116,7 +126,14 @@ pub fn format_share_output(info: &ShareOutputInfo, fmt: OutputFormat) -> String 
                 info.target_path.display(),
                 info.target_kind
             );
-            let _ = writeln!(out, "- **Mode**: `{}`", info.mode);
+            if info.offline {
+                let _ = writeln!(out, "- **Mode**: `{}` (offline pickup)", info.mode);
+            } else {
+                let _ = writeln!(out, "- **Mode**: `{}`", info.mode);
+            }
+            if let Some(ref url) = info.server_url {
+                let _ = writeln!(out, "- **Server**: `{url}`");
+            }
             let _ = writeln!(out, "- **Expires**: {expires}");
             let _ = writeln!(out, "- **Uses**: {uses} ({approval})");
             let _ = writeln!(out);
@@ -147,6 +164,9 @@ pub fn format_share_output(info: &ShareOutputInfo, fmt: OutputFormat) -> String 
                 "autoApprove": info.auto_approve,
                 "joinCommand": cmd,
                 "serviceLabel": info.service_label,
+                "serverUrl": info.server_url,
+                "offline": info.offline,
+                "pickupId": info.pickup_id,
             });
             serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
         }
@@ -518,6 +538,9 @@ mod tests {
             max_uses: Some(1),
             auto_approve: true,
             service_label: None,
+            server_url: None,
+            offline: false,
+            pickup_id: None,
         }
     }
 
