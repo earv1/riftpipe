@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::security::identity::{verify, DeviceId, DeviceKey};
+use crate::security::identity::{is_valid_drop_prefix, verify, DeviceId, DeviceKey, Role};
 use crate::security::keywrap::ClientEncKey;
 use crate::security::onboard::{clean_name, is_canonical_name, AskReannounce, JoinRequest};
 use chacha20poly1305::aead::{Aead, Payload};
@@ -56,6 +56,8 @@ const REQUEST_SIG_TAG: &str = "riftpipe-invite-request-v1";
 const ANSWER_SIG_TAG: &str = "riftpipe-invite-answer-v1";
 const LABEL_SIG_TAG: &str = "riftpipe-invite-label-v1";
 const POLICY_SIG_TAG: &str = "riftpipe-invite-policy-v1";
+const GRANT_SIG_TAG: &str = "riftpipe-invite-grant-v1";
+const RECORD_GRANT_SIG_TAG: &str = "riftpipe-invite-record-grant-v1";
 /// Longest [`InviteLabel::target`], in bytes.
 pub const TARGET_MAX_BYTES: usize = 64;
 /// The fragment prefix of an invite link (`#inv1.<key>.<board>.<expires_ms>`).
@@ -240,6 +242,24 @@ fn policy_msg(id: &InviteId, by: &DeviceId, max_uses: Option<u32>, approval: App
     postcard::to_allocvec(&(POLICY_SIG_TAG, id, by, max_uses, approval)).expect("encode")
 }
 
+/// Role (and optional drop-prefix override) conferred when an invite is approved,
+/// signed by the record's maker. APPENDED to [`InviteRecord`] (V4): `None` on legacy
+/// V1/V2/V3 records (which default to [`Role::Member`]). Covered fail-closed by [`InviteRecord::verify`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InviteGrant {
+    /// Granted role (`Member`, `Viewer`, or `Drop`; `Admin` is rejected).
+    pub role: Role,
+    /// Optional static prefix root (e.g. `"inbox/"`); when `None` for `Role::Drop`,
+    /// the host derives `default_drop_prefix(&device)` on approval.
+    pub drop_prefix: Option<String>,
+    /// Ed25519 signature by [`InviteRecord::by`] over [`grant_msg`].
+    pub sig: Vec<u8>,
+}
+
+fn grant_msg(id: &InviteId, by: &DeviceId, role: Role, drop_prefix: &Option<String>) -> Vec<u8> {
+    postcard::to_allocvec(&(GRANT_SIG_TAG, id, by, role, drop_prefix)).expect("encode")
+}
+
 /// An invite as the board records it, signed by the device that made it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InviteRecord {
@@ -254,9 +274,13 @@ pub struct InviteRecord {
     /// APPENDED (0.1.25): signed usage limit and approval policy. `None` on legacy V1/V2 records.
     /// Covered fail-closed by [`Self::verify`].
     pub policy: Option<InvitePolicy>,
+    /// APPENDED (V4): signed directional role grant (`Member`, `Viewer`, or `Drop`).
+    /// `None` on legacy V1/V2/V3 records (which default to [`Role::Member`]).
+    /// Covered fail-closed by [`Self::verify`].
+    pub grant: Option<InviteGrant>,
 }
 
-/// An invite record as riftpipe ≤ 0.1.11 writes it (no label, no policy).
+/// An invite record as riftpipe ≤ 0.1.11 writes it (no label, no policy, no grant).
 #[derive(Serialize, Deserialize)]
 struct InviteRecordV1 {
     link: InviteLink,
@@ -268,11 +292,20 @@ struct InviteRecordV1 {
 
 impl From<InviteRecordV1> for InviteRecord {
     fn from(r: InviteRecordV1) -> Self {
-        InviteRecord { link: r.link, by: r.by, created_ms: r.created_ms, sig: r.sig, revoked: r.revoked, label: None, policy: None }
+        InviteRecord {
+            link: r.link,
+            by: r.by,
+            created_ms: r.created_ms,
+            sig: r.sig,
+            revoked: r.revoked,
+            label: None,
+            policy: None,
+            grant: None,
+        }
     }
 }
 
-/// An invite record as riftpipe 0.1.12–0.1.24 writes it (has label, no policy).
+/// An invite record as riftpipe 0.1.12–0.1.24 writes it (has label, no policy, no grant).
 #[derive(Serialize, Deserialize)]
 struct InviteRecordV2 {
     link: InviteLink,
@@ -285,7 +318,43 @@ struct InviteRecordV2 {
 
 impl From<InviteRecordV2> for InviteRecord {
     fn from(r: InviteRecordV2) -> Self {
-        InviteRecord { link: r.link, by: r.by, created_ms: r.created_ms, sig: r.sig, revoked: r.revoked, label: r.label, policy: None }
+        InviteRecord {
+            link: r.link,
+            by: r.by,
+            created_ms: r.created_ms,
+            sig: r.sig,
+            revoked: r.revoked,
+            label: r.label,
+            policy: None,
+            grant: None,
+        }
+    }
+}
+
+/// An invite record as V3 writes it (has label and policy, no grant).
+#[derive(Serialize, Deserialize)]
+struct InviteRecordV3 {
+    link: InviteLink,
+    by: DeviceId,
+    created_ms: u64,
+    sig: Vec<u8>,
+    revoked: Option<Revocation>,
+    label: Option<InviteLabel>,
+    policy: Option<InvitePolicy>,
+}
+
+impl From<InviteRecordV3> for InviteRecord {
+    fn from(r: InviteRecordV3) -> Self {
+        InviteRecord {
+            link: r.link,
+            by: r.by,
+            created_ms: r.created_ms,
+            sig: r.sig,
+            revoked: r.revoked,
+            label: r.label,
+            policy: r.policy,
+            grant: None,
+        }
     }
 }
 
@@ -301,6 +370,26 @@ fn record_msg_with_policy(
     approval: ApprovalPolicy,
 ) -> Vec<u8> {
     postcard::to_allocvec(&(RECORD_POLICY_SIG_TAG, link, by, created_ms, max_uses, approval)).expect("encode")
+}
+
+fn record_msg_with_policy_and_grant(
+    link: &InviteLink,
+    by: &DeviceId,
+    created_ms: u64,
+    policy: Option<(Option<u32>, ApprovalPolicy)>,
+    role: Role,
+    drop_prefix: &Option<String>,
+) -> Vec<u8> {
+    postcard::to_allocvec(&(
+        RECORD_GRANT_SIG_TAG,
+        link,
+        by,
+        created_ms,
+        policy,
+        role,
+        drop_prefix,
+    ))
+    .expect("encode")
 }
 
 fn revoke_msg(id: &InviteId, by: &DeviceId, at_ms: u64) -> Vec<u8> {
@@ -319,13 +408,84 @@ impl InviteRecord {
     /// `by`'s record of `link`, made at `created_ms`.
     pub fn create(by: &DeviceKey, link: InviteLink, created_ms: u64) -> Self {
         let sig = by.sign(&record_msg(&link, &by.id(), created_ms)).to_vec();
-        InviteRecord { link, by: by.id(), created_ms, sig, revoked: None, label: None, policy: None }
+        InviteRecord { link, by: by.id(), created_ms, sig, revoked: None, label: None, policy: None, grant: None }
+    }
+
+    /// Create an invite record with an explicit usage/approval policy and directional role grant.
+    ///
+    /// Returns `None` if `role == Role::Admin`, `max_uses == Some(0)`, or `drop_prefix` is
+    /// invalid or supplied for a non-`Drop` role.
+    /// When `role == Role::Member && drop_prefix.is_none()`, leaves `grant: None` so existing
+    /// read-write invites remain maximally wire-compatible with V3 records.
+    pub fn create_with_policy_and_grant(
+        by: &DeviceKey,
+        link: InviteLink,
+        created_ms: u64,
+        max_uses: Option<u32>,
+        approval: ApprovalPolicy,
+        role: Role,
+        drop_prefix: Option<String>,
+    ) -> Option<Self> {
+        if role == Role::Admin || max_uses == Some(0) {
+            return None;
+        }
+        if let Some(ref p) = drop_prefix {
+            if role != Role::Drop || !is_valid_drop_prefix(p) {
+                return None;
+            }
+        }
+        if role == Role::Member && drop_prefix.is_none() {
+            return Some(Self::create(by, link, created_ms).with_policy(by, max_uses, approval));
+        }
+        let by_id = by.id();
+        let policy_sig = by.sign(&policy_msg(&link.id(), &by_id, max_uses, approval)).to_vec();
+        let policy = InvitePolicy { max_uses, approval, sig: policy_sig };
+        let grant_sig = by.sign(&grant_msg(&link.id(), &by_id, role, &drop_prefix)).to_vec();
+        let grant = InviteGrant { role, drop_prefix, sig: grant_sig };
+        let sig = by
+            .sign(&record_msg_with_policy_and_grant(
+                &link,
+                &by_id,
+                created_ms,
+                Some((max_uses, approval)),
+                grant.role,
+                &grant.drop_prefix,
+            ))
+            .to_vec();
+        Some(InviteRecord {
+            link,
+            by: by_id,
+            created_ms,
+            sig,
+            revoked: None,
+            label: None,
+            policy: Some(policy),
+            grant: Some(grant),
+        })
     }
 
     /// Signed by its maker (and its revocation by the revoker), for board `board`.
     pub fn verify(&self, board: &BoardId) -> bool {
-        let sig_ok = match &self.policy {
-            Some(p) => {
+        let sig_ok = match (&self.policy, &self.grant) {
+            (policy, Some(g)) => {
+                let policy_ok = policy.is_none() || self.valid_policy().is_some();
+                let policy_tuple = policy.as_ref().map(|p| (p.max_uses, p.approval));
+                self.valid_grant().is_some()
+                    && policy_ok
+                    && verify(
+                        &self.by,
+                        &record_msg_with_policy_and_grant(
+                            &self.link,
+                            &self.by,
+                            self.created_ms,
+                            policy_tuple,
+                            g.role,
+                            &g.drop_prefix,
+                        ),
+                        &self.sig,
+                    )
+            }
+            (Some(p), None) => {
                 self.valid_policy().is_some()
                     && verify(
                         &self.by,
@@ -333,7 +493,7 @@ impl InviteRecord {
                         &self.sig,
                     )
             }
-            None => verify(&self.by, &record_msg(&self.link, &self.by, self.created_ms), &self.sig),
+            (None, None) => verify(&self.by, &record_msg(&self.link, &self.by, self.created_ms), &self.sig),
         };
         self.link.board == *board
             && sig_ok
@@ -371,6 +531,7 @@ impl InviteRecord {
         let bytes = parse_hex_vec(lines.next()?.trim())?;
         postcard::from_bytes::<InviteRecord>(&bytes)
             .ok()
+            .or_else(|| postcard::from_bytes::<InviteRecordV3>(&bytes).ok().map(Into::into))
             .or_else(|| postcard::from_bytes::<InviteRecordV2>(&bytes).ok().map(Into::into))
             .or_else(|| postcard::from_bytes::<InviteRecordV1>(&bytes).ok().map(Into::into))
     }
@@ -398,7 +559,21 @@ impl InviteRecord {
     /// `max_uses: Some(0)` is clamped to `Some(1)`.
     pub fn with_policy(mut self, by: &DeviceKey, max_uses: Option<u32>, approval: ApprovalPolicy) -> Self {
         let max_uses = max_uses.map(|n| n.max(1));
-        self.sig = by.sign(&record_msg_with_policy(&self.link, &self.by, self.created_ms, max_uses, approval)).to_vec();
+        self.sig = match &self.grant {
+            Some(g) => by
+                .sign(&record_msg_with_policy_and_grant(
+                    &self.link,
+                    &self.by,
+                    self.created_ms,
+                    Some((max_uses, approval)),
+                    g.role,
+                    &g.drop_prefix,
+                ))
+                .to_vec(),
+            None => by
+                .sign(&record_msg_with_policy(&self.link, &self.by, self.created_ms, max_uses, approval))
+                .to_vec(),
+        };
         let sig = by.sign(&policy_msg(&self.link.id(), &self.by, max_uses, approval)).to_vec();
         self.policy = Some(InvitePolicy { max_uses, approval, sig });
         self
@@ -409,6 +584,27 @@ impl InviteRecord {
         self.policy.as_ref().filter(|p| {
             p.max_uses != Some(0) && verify(&self.by, &policy_msg(&self.link.id(), &self.by, p.max_uses, p.approval), &p.sig)
         })
+    }
+
+    /// The role grant, if present, well-formed (never `Admin`; valid drop prefix only on `Drop`),
+    /// and validly signed by [`Self::by`].
+    pub fn valid_grant(&self) -> Option<&InviteGrant> {
+        self.grant.as_ref().filter(|g| {
+            if g.role == Role::Admin {
+                return false;
+            }
+            if let Some(ref p) = g.drop_prefix {
+                if g.role != Role::Drop || !is_valid_drop_prefix(p) {
+                    return false;
+                }
+            }
+            verify(&self.by, &grant_msg(&self.link.id(), &self.by, g.role, &g.drop_prefix), &g.sig)
+        })
+    }
+
+    /// Effective role granted by this invite (defaults to [`Role::Member`] on legacy V1/V2/V3 records).
+    pub fn effective_role(&self) -> Role {
+        self.valid_grant().map_or(Role::Member, |g| g.role)
     }
 
     /// Maximum number of approvals permitted by this invite, or `None` if unlimited.
@@ -990,6 +1186,10 @@ impl InviteHostMachine {
 
     pub fn records(&self) -> &BTreeMap<InviteId, InviteRecord> {
         &self.records
+    }
+
+    pub fn record_for_invite(&self, id: &InviteId) -> Option<&InviteRecord> {
+        self.records.get(id)
     }
 
     pub fn channels(&self) -> &BTreeSet<InviteId> {
@@ -2275,5 +2475,184 @@ mod tests {
             [InviteHostEffect::Send { msg: InviteMsg::Answer(a), .. }]
                 if a.device == d2.id() && matches!(a.verdict, Verdict::Revoked)
         ));
+    }
+
+    #[test]
+    fn invite_record_v1_v2_v3_v4_roundtrip_and_compat() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[101; 32]);
+        let link = InviteLink { key: [102; 16], board, expires_ms: 999_000 };
+
+        // Legacy V1 decode -> grant: None, effective_role: Member.
+        let base = InviteRecord::create(&owner, link, 1_000);
+        let v1 = InviteRecordV1 {
+            link: base.link,
+            by: base.by,
+            created_ms: base.created_ms,
+            sig: base.sig.clone(),
+            revoked: None,
+        };
+        let v1_text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&v1).unwrap()));
+        let dec_v1 = InviteRecord::decode(&v1_text).expect("decode v1");
+        assert!(dec_v1.verify(&board));
+        assert!(dec_v1.grant.is_none());
+        assert_eq!(dec_v1.effective_role(), Role::Member);
+
+        // Legacy V2 decode -> grant: None, effective_role: Member.
+        let labeled = base.clone().with_label(&owner, Some("doc"), "Doc", "Owner");
+        let v2 = InviteRecordV2 {
+            link: labeled.link,
+            by: labeled.by,
+            created_ms: labeled.created_ms,
+            sig: labeled.sig.clone(),
+            revoked: None,
+            label: labeled.label.clone(),
+        };
+        let v2_text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&v2).unwrap()));
+        let dec_v2 = InviteRecord::decode(&v2_text).expect("decode v2");
+        assert!(dec_v2.verify(&board));
+        assert!(dec_v2.grant.is_none());
+        assert_eq!(dec_v2.effective_role(), Role::Member);
+
+        // Legacy V3 decode -> grant: None, effective_role: Member.
+        let pol = labeled.with_policy(&owner, Some(2), ApprovalPolicy::Auto);
+        let v3 = InviteRecordV3 {
+            link: pol.link,
+            by: pol.by,
+            created_ms: pol.created_ms,
+            sig: pol.sig.clone(),
+            revoked: None,
+            label: pol.label.clone(),
+            policy: pol.policy.clone(),
+        };
+        let v3_text = format!("{RECORD_HEADER}\n{}\n", hex(&postcard::to_allocvec(&v3).unwrap()));
+        let dec_v3 = InviteRecord::decode(&v3_text).expect("decode v3");
+        assert!(dec_v3.verify(&board));
+        assert!(dec_v3.grant.is_none());
+        assert_eq!(dec_v3.effective_role(), Role::Member);
+
+        // V4 Viewer round-trip.
+        let viewer = InviteRecord::create_with_policy_and_grant(
+            &owner,
+            link,
+            2_000,
+            Some(5),
+            ApprovalPolicy::Auto,
+            Role::Viewer,
+            None,
+        )
+        .expect("viewer invite");
+        let dec_viewer = InviteRecord::decode(&viewer.encode()).expect("decode viewer");
+        assert!(dec_viewer.verify(&board));
+        assert_eq!(dec_viewer.effective_role(), Role::Viewer);
+        assert_eq!(dec_viewer.valid_grant().and_then(|g| g.drop_prefix.as_deref()), None);
+
+        // V4 Drop round-trip with prefix root.
+        let drop_rec = InviteRecord::create_with_policy_and_grant(
+            &owner,
+            link,
+            3_000,
+            None,
+            ApprovalPolicy::Manual,
+            Role::Drop,
+            Some("inbox/".into()),
+        )
+        .expect("drop invite");
+        let dec_drop = InviteRecord::decode(&drop_rec.encode()).expect("decode drop");
+        assert!(dec_drop.verify(&board));
+        assert_eq!(dec_drop.effective_role(), Role::Drop);
+        assert_eq!(dec_drop.valid_grant().and_then(|g| g.drop_prefix.as_deref()), Some("inbox/"));
+
+        // InviteHostMachine::record_for_invite exposes the V4 record.
+        let mut host = InviteHostMachine::new(board);
+        host.on_records_loaded(vec![dec_drop], 3_100);
+        let loaded = host.record_for_invite(&link.id()).expect("record_for_invite");
+        assert_eq!(loaded.effective_role(), Role::Drop);
+    }
+
+    #[test]
+    fn invite_grant_tampering_and_invalid_creation_fail_closed() {
+        let board = board_id_of(&topic());
+        let owner = DeviceKey::from_seed(&[103; 32]);
+        let link = InviteLink { key: [104; 16], board, expires_ms: 999_000 };
+
+        // Admin grant is rejected.
+        assert!(InviteRecord::create_with_policy_and_grant(
+            &owner,
+            link,
+            1_000,
+            None,
+            ApprovalPolicy::Manual,
+            Role::Admin,
+            None,
+        )
+        .is_none());
+
+        // Invalid drop prefix or prefix on non-Drop role is rejected.
+        assert!(InviteRecord::create_with_policy_and_grant(
+            &owner,
+            link,
+            1_000,
+            None,
+            ApprovalPolicy::Manual,
+            Role::Drop,
+            Some("../escape/".into()),
+        )
+        .is_none());
+        assert!(InviteRecord::create_with_policy_and_grant(
+            &owner,
+            link,
+            1_000,
+            None,
+            ApprovalPolicy::Manual,
+            Role::Viewer,
+            Some("inbox/".into()),
+        )
+        .is_none());
+        assert!(InviteRecord::create_with_policy_and_grant(
+            &owner,
+            link,
+            1_000,
+            Some(0),
+            ApprovalPolicy::Manual,
+            Role::Viewer,
+            None,
+        )
+        .is_none());
+
+        // Tampering with grant.role (Viewer -> Member) fails verify.
+        let viewer = InviteRecord::create_with_policy_and_grant(
+            &owner,
+            link,
+            1_000,
+            Some(1),
+            ApprovalPolicy::Manual,
+            Role::Viewer,
+            None,
+        )
+        .expect("viewer");
+        let mut escalated = viewer.clone();
+        escalated.grant.as_mut().unwrap().role = Role::Member;
+        assert!(!escalated.verify(&board));
+
+        // Stripping grant to None fails verify (record sig used RECORD_GRANT_SIG_TAG).
+        let mut stripped = viewer.clone();
+        stripped.grant = None;
+        assert!(!stripped.verify(&board));
+
+        // Tampering with drop_prefix fails verify.
+        let drop_rec = InviteRecord::create_with_policy_and_grant(
+            &owner,
+            link,
+            1_000,
+            None,
+            ApprovalPolicy::Manual,
+            Role::Drop,
+            Some("inbox/".into()),
+        )
+        .expect("drop");
+        let mut changed_prefix = drop_rec.clone();
+        changed_prefix.grant.as_mut().unwrap().drop_prefix = Some("other/".into());
+        assert!(!changed_prefix.verify(&board));
     }
 }
