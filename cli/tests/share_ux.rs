@@ -1682,3 +1682,209 @@ async fn share_offline_end_to_end_cli_roundtrip() {
 
     drop(server);
 }
+
+#[tokio::test]
+async fn share_offline_joiner_stop_does_not_revoke_server_pickup() {
+    let tmp = TempTestDir::new("offline-joiner-stop");
+    let host_cfg = tmp.path().join("host-cfg");
+    let join1_cfg = tmp.path().join("join1-cfg");
+    let join2_cfg = tmp.path().join("join2-cfg");
+    let server_data = tmp.path().join("server-data");
+    let src_dir = tmp.path().join("host-files");
+    let dest1 = tmp.path().join("dest1");
+    let dest2 = tmp.path().join("dest2");
+    for d in [
+        &host_cfg,
+        &join1_cfg,
+        &join2_cfg,
+        &server_data,
+        &src_dir,
+        &dest1,
+        &dest2,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let src_file = src_dir.join("multi.txt");
+    let payload = b"shared across two offline joiners\n";
+    std::fs::write(&src_file, payload).unwrap();
+
+    let admin_token = "a".repeat(48);
+    let deposit_token = "d".repeat(48);
+    let storage_key = "5a".repeat(32);
+
+    let mut srv_cmd = isolated_cli_cmd(&host_cfg);
+    srv_cmd
+        .args(["server"])
+        .env("ADMIN_TOKEN", &admin_token)
+        .env("SERVER_DEPOSIT_TOKEN", &deposit_token)
+        .env("SERVER_STORAGE_KEY", &storage_key)
+        .env("DATA_DIR", &server_data)
+        .env("PORT", "0")
+        .env("ALLOW_DEV_URLS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut server = ChildGuard::new(
+        srv_cmd.spawn().expect("spawn riftpipe server"),
+        "riftpipe server".to_string(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let server_url = loop {
+        let stderr = server.stderr_snapshot();
+        if let Some(pos) = stderr.find("[server] listening on http://") {
+            let after = &stderr[pos + "[server] listening on http://".len()..];
+            if let Some(addr_token) = after.split_whitespace().next() {
+                if let Some((_, port_str)) = addr_token.rsplit_once(':') {
+                    let port: u16 = port_str
+                        .parse()
+                        .unwrap_or_else(|e| panic!("invalid server port {port_str:?}: {e}"));
+                    break format!("http://127.0.0.1:{port}");
+                }
+            }
+        }
+        if let Some(status) = server.try_exit_status() {
+            panic!(
+                "riftpipe server exited early ({status}):\nstdout:\n{}\nstderr:\n{stderr}",
+                server.stdout_snapshot()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for riftpipe server to listen:\nstderr:\n{stderr}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // 1. Host deposits a multi-use (--uses 2) offline pickup.
+    let mut host_cmd = isolated_cli_cmd(&host_cfg);
+    host_cmd
+        .env("RIFTPIPE_SERVER_TOKEN", &deposit_token)
+        .env("RIFTPIPE_ALLOW_DEV_SERVER_URLS", "1")
+        .args([
+            "share",
+            src_file.to_str().unwrap(),
+            "--server",
+            &server_url,
+            "--offline",
+            "--uses",
+            "2",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let host_out = ChildGuard::new(
+        host_cmd
+            .spawn()
+            .expect("spawn riftpipe share --offline --uses 2"),
+        "riftpipe share --offline --uses 2".to_string(),
+    )
+    .wait_output(CMD_TIMEOUT)
+    .await;
+    assert_ok(&host_out, "riftpipe share --offline --uses 2");
+    let share_json: serde_json::Value =
+        serde_json::from_slice(&host_out.stdout).expect("parse host share json");
+    let invite = share_json["invite"]
+        .as_str()
+        .expect("invite field")
+        .to_string();
+
+    // 2. Joiner 1 claims the pickup.
+    let mut join1_cmd = isolated_cli_cmd(&join1_cfg);
+    join1_cmd
+        .env("RIFTPIPE_ALLOW_DEV_SERVER_URLS", "1")
+        .args(["join", &invite, dest1.to_str().unwrap(), "--once"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let join1_out = ChildGuard::new(
+        join1_cmd.spawn().expect("spawn joiner 1"),
+        "joiner 1".to_string(),
+    )
+    .wait_output(CMD_TIMEOUT)
+    .await;
+    assert_ok(&join1_out, "joiner 1 offline pickup");
+    assert_eq!(std::fs::read(dest1.join("multi.txt")).unwrap(), payload);
+
+    // Find joiner 1's registered share ID.
+    let list1_out = isolated_cli_cmd(&join1_cfg)
+        .args(["shares", "list", "--json"])
+        .output()
+        .expect("joiner 1 shares list");
+    assert_ok(&list1_out, "joiner 1 shares list");
+    let list1_json: serde_json::Value =
+        serde_json::from_slice(&list1_out.stdout).expect("parse joiner 1 shares list");
+    let joiner_share_id = list1_json
+        .as_array()
+        .expect("shares list array")
+        .iter()
+        .find(|e| e["role"].as_str() == Some("joiner"))
+        .and_then(|e| e["id"].as_str())
+        .expect("joiner offline share entry")
+        .to_string();
+
+    // 3. Joiner 1 runs `riftpipe shares stop <id>` WITH admin RIFTPIPE_SERVER_TOKEN set.
+    //    Must remove only joiner 1's local record and NOT revoke the host's pickup on the server.
+    let mut stop_cmd = isolated_cli_cmd(&join1_cfg);
+    stop_cmd
+        .env("RIFTPIPE_SERVER_TOKEN", &admin_token)
+        .env("RIFTPIPE_ALLOW_DEV_SERVER_URLS", "1")
+        .args(["shares", "stop", &joiner_share_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let stop_out = ChildGuard::new(
+        stop_cmd.spawn().expect("spawn joiner 1 shares stop"),
+        "joiner 1 shares stop".to_string(),
+    )
+    .wait_output(CMD_TIMEOUT)
+    .await;
+    assert_ok(&stop_out, "joiner 1 shares stop");
+    let stop_stdout = String::from_utf8_lossy(&stop_out.stdout);
+    assert!(
+        !stop_stdout.contains("Revoked offline pickup"),
+        "joiner stop must not claim server revocation, got:\n{stop_stdout}"
+    );
+    assert!(
+        stop_stdout.contains("Removed local offline share record"),
+        "expected local-only removal message, got:\n{stop_stdout}"
+    );
+
+    // Joiner 1's local registry entry must be removed.
+    let list1_after = isolated_cli_cmd(&join1_cfg)
+        .args(["shares", "list", "--json"])
+        .output()
+        .expect("joiner 1 shares list after stop");
+    assert_ok(&list1_after, "joiner 1 shares list after stop");
+    let list1_after_json: serde_json::Value =
+        serde_json::from_slice(&list1_after.stdout).expect("parse joiner 1 shares list after stop");
+    assert!(
+        !list1_after_json
+            .as_array()
+            .expect("shares list array")
+            .iter()
+            .any(|e| e["id"].as_str() == Some(joiner_share_id.as_str())),
+        "joiner share entry should be removed locally: {list1_after_json}"
+    );
+
+    // 4. Joiner 2 must STILL be able to claim the second use of the host's pickup!
+    let mut join2_cmd = isolated_cli_cmd(&join2_cfg);
+    join2_cmd
+        .env("RIFTPIPE_ALLOW_DEV_SERVER_URLS", "1")
+        .args(["join", &invite, dest2.to_str().unwrap(), "--once"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let join2_out = ChildGuard::new(
+        join2_cmd.spawn().expect("spawn joiner 2"),
+        "joiner 2".to_string(),
+    )
+    .wait_output(CMD_TIMEOUT)
+    .await;
+    assert_ok(&join2_out, "joiner 2 offline pickup after joiner 1 stop");
+    assert_eq!(std::fs::read(dest2.join("multi.txt")).unwrap(), payload);
+
+    drop(server);
+}

@@ -295,6 +295,36 @@ fn home_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "HOME is not set".to_string())
 }
 
+/// Write a service definition file (launchd `.plist` or systemd `.service`) with owner-only
+/// `0o600` permissions on Unix, tightening permissions even if the target file already existed.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn write_service_file(path: &Path, contents: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        file.write_all(contents.as_bytes())
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)
+            .map_err(|e| format!("write {}: {e}", path.display()))
+    }
+}
+
+
 #[cfg(target_os = "macos")]
 fn install_launchd_service(spec: &ServiceSpec) -> Result<InstalledService, String> {
     let home = home_dir()?;
@@ -308,8 +338,7 @@ fn install_launchd_service(spec: &ServiceSpec) -> Result<InstalledService, Strin
         .map_err(|e| format!("create {}: {e}", spec.log_dir.display()))?;
 
     let plist = render_launchd_plist(spec);
-    std::fs::write(&plist_path, plist)
-        .map_err(|e| format!("write {}: {e}", plist_path.display()))?;
+    write_service_file(&plist_path, &plist)?;
 
     let uid = current_uid()?;
     let domain = format!("gui/{uid}");
@@ -384,8 +413,7 @@ fn install_systemd_service(spec: &ServiceSpec) -> Result<InstalledService, Strin
         .map_err(|e| format!("create {}: {e}", spec.log_dir.display()))?;
 
     let unit = render_systemd_unit(spec);
-    std::fs::write(&unit_path, unit)
-        .map_err(|e| format!("write {}: {e}", unit_path.display()))?;
+    write_service_file(&unit_path, &unit)?;
 
     let reload = std::process::Command::new("systemctl")
         .args(["--user", "daemon-reload"])
@@ -529,5 +557,32 @@ mod tests {
         assert!(unit.contains("Environment=\"RIFTPIPE_CONFIG_DIR=/tmp/cfg \\\"a\\\" %%i\"\n"));
         assert!(unit.contains("Environment=\"TAG=x<y>&z'w\"\n"));
         assert!(unit.contains("[Install]\nWantedBy=default.target\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_service_file_enforces_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "riftpipe-service-mode-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.service");
+
+        write_service_file(&path, "first").unwrap();
+        let mode1 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode1, 0o600, "new service file must have mode 0o600, got {mode1:o}");
+
+        // Loosen permissions to 0o644 and ensure rewrite tightens back to 0o600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_service_file(&path, "second").unwrap();
+        let mode2 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600, "existing service file must be tightened to 0o600, got {mode2:o}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,7 +36,6 @@ const SERVICE_INHERITED_ENV: &[&str] = &[
     "RIFTPIPE_IROH_PKARR",
     "RIFTPIPE_PORTMAPPER",
     "RIFTPIPE_SERVER",
-    "RIFTPIPE_SERVER_TOKEN",
     "RIFTPIPE_ALLOW_DEV_SERVER_URLS",
 ];
 
@@ -1581,47 +1580,52 @@ pub async fn cmd_shares(args: &[String]) -> i32 {
                 state_dir.as_deref(),
                 cwd.as_deref(),
             ) {
-                if let Some(pickup_id) = meta.offline_pickup_id.clone() {
-                    let user_cfg = match user_config::load_user_config() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            eprintln!("[riftpipe] shares stop: {e}");
-                            return 2;
-                        }
-                    };
-                    let allow_dev = user_config::resolve_allow_dev_urls_from_env(&user_cfg);
-                    let server_token =
-                        match user_config::resolve_server_token_from_env(None, &user_cfg) {
-                            Ok(t) => t,
+                if meta.offline_pickup_id.is_some() {
+                    let (allow_dev, server_token) = if meta.role == share_registry::ShareRole::Host {
+                        let user_cfg = match user_config::load_user_config() {
+                            Ok(c) => c,
                             Err(e) => {
                                 eprintln!("[riftpipe] shares stop: {e}");
                                 return 2;
                             }
                         };
-                    match share_session::revoke_offline_share(
-                        &meta,
+                        let allow_dev = user_config::resolve_allow_dev_urls_from_env(&user_cfg);
+                        let server_token =
+                            match user_config::resolve_server_token_from_env(None, &user_cfg) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    eprintln!("[riftpipe] shares stop: {e}");
+                                    return 2;
+                                }
+                            };
+                        (allow_dev, server_token)
+                    } else {
+                        (false, None)
+                    };
+                    match share_session::stop_offline_share(
+                        &entry,
+                        &mut meta,
                         server_token.as_deref().map(String::as_str),
                         allow_dev,
                     )
                     .await
                     {
-                        Ok(_) => {
-                            meta.offline_pickup_id = None;
-                            meta.sealed_revoke_secret = None;
-                            let _ = meta.save(&entry.state_dir);
-                            let reg_path = share_registry::registry_path();
-                            if let Ok(_lock) = share_registry::ShareRegistryLock::acquire(&reg_path)
-                            {
-                                if let Ok(mut reg) = share_registry::ShareRegistry::load(&reg_path)
-                                {
-                                    if reg.remove(&entry.id).is_some() {
-                                        let _ = reg.save(&reg_path);
-                                    }
-                                }
-                            }
+                        Ok(Some(share_session::OfflineStopOutcome::RevokedOnServer {
+                            pickup_id,
+                        })) => {
                             println!("Revoked offline pickup {pickup_id}");
                             return 0;
                         }
+                        Ok(Some(share_session::OfflineStopOutcome::RemovedLocalOnly {
+                            pickup_id,
+                            reason,
+                        })) => {
+                            println!(
+                                "Removed local offline share record for pickup {pickup_id} ({reason})."
+                            );
+                            return 0;
+                        }
+                        Ok(None) => {}
                         Err(e) => {
                             eprintln!("[riftpipe] shares stop: {e}");
                             return 1;
@@ -2096,5 +2100,14 @@ mod tests {
         };
         assert_eq!(a.server.as_deref(), Some("https://sync.example.com"));
         assert!(parse_join_args(&sv(&["inv1.abc", "--server"])).is_err());
+    }
+    #[test]
+    fn service_inherited_env_excludes_server_token() {
+        assert!(
+            !SERVICE_INHERITED_ENV.contains(&"RIFTPIPE_SERVER_TOKEN"),
+            "SERVICE_INHERITED_ENV must never copy plaintext RIFTPIPE_SERVER_TOKEN into service files"
+        );
+        assert!(SERVICE_INHERITED_ENV.contains(&"RIFTPIPE_SERVER"));
+        assert!(SERVICE_INHERITED_ENV.contains(&"RIFTPIPE_ALLOW_DEV_SERVER_URLS"));
     }
 }

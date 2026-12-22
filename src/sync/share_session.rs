@@ -796,6 +796,9 @@ pub async fn revoke_offline_share(
     admin_token: Option<&str>,
     allow_dev_urls: bool,
 ) -> std::result::Result<bool, String> {
+    if meta.role != ShareRole::Host {
+        return Ok(false);
+    }
     let (Some(pickup_id), Some(server_url)) = (
         meta.offline_pickup_id.as_deref(),
         meta.server_url.as_deref(),
@@ -840,6 +843,68 @@ pub async fn revoke_offline_share(
         .map_err(|e| format!("revoke offline pickup failed: {e}"))?;
         Ok(true)
     }
+}
+
+/// Outcome of stopping an offline pickup share via [`stop_offline_share`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfflineStopOutcome {
+    /// Host revoked the pickup on the server and removed the local share record.
+    RevokedOnServer { pickup_id: String },
+    /// Removed only the local share record without deleting the pickup on the server.
+    RemovedLocalOnly {
+        pickup_id: String,
+        reason: &'static str,
+    },
+}
+
+/// Stop and clean up a registered offline pickup share.
+///
+/// Returns `Ok(None)` if `meta` is not an offline pickup share.
+/// - For [`ShareRole::Host`], revokes the pickup on the server via [`revoke_offline_share`],
+///   distinguishing `Ok(true)` (`RevokedOnServer`) from `Ok(false)` (`RemovedLocalOnly`, e.g.
+///   when `server_url` is absent from metadata).
+/// - For [`ShareRole::Joiner`], never contacts the server or revokes the host's pickup; only
+///   clears local metadata and removes the entry from `shares.toml` under [`share_registry::ShareRegistryLock`].
+pub async fn stop_offline_share(
+    entry: &share_registry::ShareRegistryEntry,
+    meta: &mut ShareMetadata,
+    server_token: Option<&str>,
+    allow_dev_urls: bool,
+) -> std::result::Result<Option<OfflineStopOutcome>, String> {
+    let Some(pickup_id) = meta.offline_pickup_id.clone() else {
+        return Ok(None);
+    };
+
+    let outcome = if meta.role == ShareRole::Host {
+        if revoke_offline_share(meta, server_token, allow_dev_urls).await? {
+            OfflineStopOutcome::RevokedOnServer { pickup_id }
+        } else {
+            OfflineStopOutcome::RemovedLocalOnly {
+                pickup_id,
+                reason: "server URL missing from metadata",
+            }
+        }
+    } else {
+        OfflineStopOutcome::RemovedLocalOnly {
+            pickup_id,
+            reason: "joiner share (server pickup left intact)",
+        }
+    };
+
+    meta.offline_pickup_id = None;
+    meta.sealed_revoke_secret = None;
+    let _ = meta.save(&entry.state_dir);
+
+    let reg_path = share_registry::registry_path();
+    if let Ok(_lock) = share_registry::ShareRegistryLock::acquire(&reg_path) {
+        if let Ok(mut reg) = share_registry::ShareRegistry::load(&reg_path) {
+            if reg.remove(&entry.id).is_some() {
+                let _ = reg.save(&reg_path);
+            }
+        }
+    }
+
+    Ok(Some(outcome))
 }
 
 #[cfg(feature = "server")]
