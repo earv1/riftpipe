@@ -6,6 +6,11 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Changed
+- **Standalone CLI install snippets** (`tk_9460e96d`, #216): updated `share_format.rs` Markdown footers (`format_share_output`, `format_invite_output`) and `README.md` to advertise `brew install earv1/tap/riftpipe`, `curl -fsSL https://raw.githubusercontent.com/earv1/riftpipe-cli/main/install.sh | sh`, static `linux-musl` targets, and `SHA256SUMS.txt`.
+
 ## [0.2.0] - 2026-12-23
 
 ### Changed (Breaking)

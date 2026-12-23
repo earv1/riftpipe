@@ -3664,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "riftpipe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3700,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "riftpipe-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "chacha20poly1305",
