@@ -3780,16 +3780,15 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// The loggable board name is 8 hex chars of the topic, shares nothing with the
-    /// ticket's secret hex, and matches the fallback slug a join without `?b=` gets.
+    /// The loggable board name is 8 hex chars of the topic and shares nothing with the
+    /// ticket's secret hex.
     #[test]
     fn board_fingerprint_is_the_topic_prefix_not_the_secret() {
         let secret = [0xabu8; 32];
         let board = BoardSecret::Legacy(secret);
         let fp = board_fingerprint(&board);
         assert_eq!(fp.len(), 8);
-        #[cfg(feature = "manifest")]
-        assert_eq!(format!("board-{fp}"), crate::boards::list::fallback_slug(&board.topic()));
+        assert_eq!(fp, hex32(&board.topic())[..8]);
         assert!(!hex32(&secret).contains(&fp));
     }
 

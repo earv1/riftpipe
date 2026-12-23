@@ -25,13 +25,7 @@
   between the `riftpipe` CLI and `riftboard` is an indicator that a shared
   primitive is missing from `riftpipe` (`core/`) — add the primitive to `core/`
   rather than copying it into both consumers.
-- **Thin CLI layer (`cli/`).** `cli/` (`riftpipe-cli` → the `riftpipe` binary)
-  owns only CLI argument parsing, stdio/terminal formatting, signal handling,
-  and process wiring. It depends only on the public `riftpipe` and
-  `riftpipe-core` APIs (zero `pub(crate)` backdoors, no protocol/sync/storage
-  logic in `cli/`). Reusable native state/helpers belong in `src/` (`riftpipe`),
-  and platform-independent protocol/policy logic belongs in `core/`
-  (`riftpipe-core`).
+- **Library-first repo split.** This repository holds the reusable libraries: `core/` (`riftpipe-core`, pure Rust, sans-I/O, wasm-safe), `src/` (`riftpipe`, native async sync/transport/server library with default features `["mesh", "tree"]`), and `web/` (`riftpipe-web`, wasm/browser bindings). App-specific and CLI binaries live in separate repositories consuming `earv1/riftpipe` as a Rust dependency: generic CLI (`riftpipe`) and `riftpipe-server` OCI image in `earv1/riftpipe-cli`, board sync/TUI/web app (`riftboard-sync`, `riftboard-tui`) in `earv1/riftboard`, and the TimescaleDB/Postgres telemetry collector (`riftpipe-telemetry`) in `earv1/riftpipe-telemetry`.
 
 ## Repo practicalities
 
@@ -42,13 +36,7 @@
 - Work lands on feature branches and PRs. Agents push, squash-merge on a green gate and CI, tag releases and
   deploy without waiting for the owner (standing rule, 2026-12-04/06). Protocol, crypto or security changes get an
   independent review before merge; production data, secrets, spending and outreach still need the owner's OK.
-- **Pushing a `v*` tag publishes the release**: `.github/workflows/release.yml` builds all four archives, but
-  `release-linux` publishes the release (non-draft) as soon as both Linux archives are attached, without waiting
-  for macOS; `release-macos` attaches the macOS archives and marks the release Latest only once all four are
-  there (docs/ci.md → Release). riftboard's pin bump (its `deploy/riftpipe.sh bin`, Linux-only downloads) needs
-  only the publish, so check that, not the whole run (which stays open until macOS lands, possibly through
-  release-retry.yml's auto-reruns of a macOS runner-acquisition failure): `gh release view <tag> --json
-  isDraft --jq .isDraft` is `false` once it's ready.
+- **Pushing a `v*` tag publishes the library release**: `.github/workflows/release.yml` verifies the library feature matrix and `web/` wasm build, then publishes a GitHub Release with notes from `CHANGELOG.md`. Prebuilt CLI binaries and `ghcr.io/earv1/riftpipe-server` OCI images are built and released separately from `earv1/riftpipe-cli`.
 - `tests/networking.rs::capability_negotiation_over_real_iroh` needs n0's public relays, so it runs only in the periodic tier (`.config/nextest.toml` default-filter), not in the gate.
 - **No n0 from the gate or from test loops**: the gate's rust and smoke lanes run under `deploy/ci/hermetic-net.sh`
   (a local iroh relay + pkarr relay; `RIFTPIPE_IROH_RELAY`/`RIFTPIPE_IROH_PKARR`). Run networking tests by hand,

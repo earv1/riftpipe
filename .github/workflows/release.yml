@@ -1,25 +1,14 @@
 name: Release
 
-# On a v* tag: build riftpipe for four targets and attach riftpipe-<target>.tar.gz (+ .sha256) to a GitHub
-# release. Linux publishes the release — as published but not Latest — the moment both Linux targets are built
-# and attached, so riftboard's and hal's `deploy/riftpipe.sh bin` (which only ever download a Linux archive)
-# never wait on macOS; release-macos then attaches the macOS archives once their build finishes and marks the
-# release Latest only once all four targets are attached. GitHub's hosted macOS runners occasionally fail to
-# provision ("not acquired … even after multiple attempts", the job cancelled); release-retry.yml reruns just
-# this run's failed jobs (expected: build-macos, and release-macos which it skipped) up to twice more.
-# release-linux is created as a draft and published only once both Linux archives are attached, so a failed
-# build or upload publishes nothing (before re-running a failed upload, delete its half-made draft: gh release
-# delete <tag>). publish-server-image builds the multi-arch (amd64/arm64) slim board-server OCI image from
-# those Linux binaries on GitHub-hosted runners and pushes it to GHCR on v* tags. A PR that edits this file
-# or deploy/server.Dockerfile builds the archives and OCI image too (no release/push), so the matrix is
-# proven before tagging.
+# On a v* tag: verify the library feature matrix and web/ wasm build, then publish a GitHub Release
+# with notes from CHANGELOG.md. Prebuilt CLI binaries and the `ghcr.io/earv1/riftpipe-server` OCI image
+# are built and published from https://github.com/earv1/riftpipe-cli.
 on:
   push:
     tags: ['v*']
   pull_request:
     paths:
       - '.github/workflows/release.yml'
-      - 'deploy/server.Dockerfile'
   workflow_dispatch:
 
 permissions:
@@ -29,197 +18,55 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-linux:
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+  verify:
+    name: Verify library & wasm builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CC_wasm32_unknown_unknown: clang
+      AR_wasm32_unknown_unknown: llvm-ar
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build
-        run: cargo build --release --locked --bin riftpipe --target "${{ matrix.target }}"
-      - name: Smoke test
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check feature matrix
         run: |
-          target/${{ matrix.target }}/release/riftpipe text | grep 'converged: YES'
-      - name: Package
-        run: |
-          name="riftpipe-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/riftpipe" "dist/$name/"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: riftpipe-${{ matrix.target }}
-          path: |
-            dist/riftpipe-${{ matrix.target }}.tar.gz
-            dist/riftpipe-${{ matrix.target }}.tar.gz.sha256
+          cargo check --locked -p riftpipe --no-default-features --all-targets
+          cargo check --locked -p riftpipe --all-targets
+          for feats in events tree manifest tree,manifest mesh,tree server; do
+            cargo check --locked -p riftpipe --no-default-features --features "$feats" --all-targets
+          done
+          cargo check --locked -p riftpipe --all-features --all-targets
+          cargo check --locked -p riftpipe-core --no-default-features --all-targets
+          cargo check --locked -p riftpipe-core --all-features --all-targets
+      - name: Install clang and llvm-ar
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
+      - name: Check web/ wasm32 build
+        working-directory: web
+        run: cargo check --target wasm32-unknown-unknown --tests
 
-  build-macos:
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: x86_64-apple-darwin, os: macos-15 }
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - name: Build
-        run: cargo build --release --locked --bin riftpipe --target "${{ matrix.target }}"
-      - name: Smoke test (targets this runner can execute)
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: |
-          target/${{ matrix.target }}/release/riftpipe text | grep 'converged: YES'
-      - name: Package
-        run: |
-          name="riftpipe-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/riftpipe" "dist/$name/"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: riftpipe-${{ matrix.target }}
-          path: |
-            dist/riftpipe-${{ matrix.target }}.tar.gz
-            dist/riftpipe-${{ matrix.target }}.tar.gz.sha256
-
-  release-linux:
-    name: GitHub release (Linux)
+  release:
+    name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-linux
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: riftpipe-*-linux-gnu
-          path: dist
-          merge-multiple: true
       - name: Release notes from CHANGELOG.md
         run: |
           v="${GITHUB_REF_NAME#v}"
           awk -v v="$v" '/^## \[/ { p = index($0, "## [" v "]") == 1; next } p' CHANGELOG.md > notes.md
           test -s notes.md
-      - name: Create the release as a draft, with both Linux archives attached
+          {
+            echo ""
+            echo "---"
+            echo "Prebuilt CLI binaries and \`ghcr.io/earv1/riftpipe-server\` OCI images are published in [earv1/riftpipe-cli](https://github.com/earv1/riftpipe-cli/releases)."
+          } >> notes.md
+      - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "riftpipe $GITHUB_REF_NAME" --notes-file notes.md dist/*
-      - name: Publish once both Linux archives are there, but not as Latest (macOS assets are still pending)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          want="$(find dist -maxdepth 1 -type f | wc -l)"
-          got="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets | length')"
-          test "$got" = "$want"
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest=false
-
-  release-macos:
-    name: Attach macOS assets
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-macos, release-linux]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    # No checkout in this job, so gh can't infer the repo from git: name it.
-    env:
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: riftpipe-*-apple-darwin
-          path: dist
-          merge-multiple: true
-      - name: Upload the macOS archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-      - name: Mark Latest once every archive (Linux + macOS, 4 targets) is attached
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          got="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets | length')"
-          test "$got" = 8  # 4 targets, each an archive plus its .sha256
-          gh release edit "$GITHUB_REF_NAME" --latest
-
-  publish-server-image:
-    name: Build & publish server OCI image
-    needs: build-linux
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: riftpipe-*-linux-gnu
-          path: dist
-          merge-multiple: true
-      - name: Extract Linux binaries
-        run: |
-          for archive in dist/riftpipe-*-linux-gnu.tar.gz; do
-            tar -C dist -xzf "$archive"
-          done
-          test -x dist/riftpipe-x86_64-unknown-linux-gnu/riftpipe
-          test -x dist/riftpipe-aarch64-unknown-linux-gnu/riftpipe
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - name: Smoke test amd64 runtime image
-        run: |
-          docker buildx build \
-            --file deploy/server.Dockerfile \
-            --platform linux/amd64 \
-            --load \
-            --tag riftpipe-server:smoke \
-            .
-          help_out="$(docker run --rm riftpipe-server:smoke server --help)"
-          grep -qF 'riftpipe server' <<< "$help_out"
-          text_out="$(docker run --rm riftpipe-server:smoke text)"
-          grep -qF 'converged: YES' <<< "$text_out"
-          docker run --rm --entrypoint sh riftpipe-server:smoke -c 'test "$(id -u)" = 10001 && test "$RIFTPIPE_PORTMAPPER" = off && test "$PORT" = 8080'
-      - name: Log in to GHCR
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/riftpipe-server
-          flavor: |
-            latest=false
-          tags: |
-            type=ref,event=tag
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
-      - name: Build and push multi-arch OCI image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/server.Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "riftpipe $GITHUB_REF_NAME" --notes-file notes.md

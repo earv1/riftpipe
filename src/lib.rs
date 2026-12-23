@@ -15,7 +15,6 @@
 //!               reconciliation), the file-mirror loop, the tree-sync driver
 //!               (any file tree over the shared core protocol), the folder
 //!               workspace + manifest
-//!   boards/     the local board list, board metadata, and boards-run status primitives
 //!   monitor/    observability helpers: metrics + the in-memory `process` file
 //!   server/     on-demand board server: storage adapter, encrypted bundles, wake loop
 //!   app/        runnable servers on top of the plumbing: generic HTTP hosting
@@ -23,8 +22,6 @@
 
 #[cfg(any(feature = "http-server", feature = "ws"))]
 pub mod app;
-#[cfg(feature = "manifest")]
-pub mod boards;
 pub mod file_types;
 pub mod monitor;
 pub mod net;

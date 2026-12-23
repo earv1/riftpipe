@@ -24,12 +24,10 @@ http-server = ["dep:tiny_http", "dep:iroh-dns"]
 ws = ["dep:tokio-tungstenite"]
 # On-demand encrypted board server (`server::*`: axum HTTP, S3/R2 storage, zstd bundles).
 server = ["mesh", "dep:axum", "dep:reqwest", "dep:zstd", "dep:hmac", "dep:sha2"]
-# TOML manifest, board metadata, folder workspace, user/share TOML config, and typed row queries
+# TOML manifest, folder workspace, user/share TOML config, and typed row queries
 # (`sync::manifest`, `sync::workspace`, `sync::folder`, `sync::share_*`, `security::user_config`,
-# `boards`, `file_types::record::rows`).
+# `file_types::record::rows`).
 manifest = ["dep:toml", "riftpipe-core/manifest"]
-# Optional TimescaleDB/Postgres sink for `sync::telemetry_postgres`.
-telemetry-postgres = ["mesh", "dep:postgres"]
 
 [dependencies]
 async-trait = "0.1.89"
@@ -53,7 +51,6 @@ iroh-gossip = { version = "0.103", default-features = false, features = ["net"],
 # v7 exposes the acknowledged replica count (PutOutcome::stored_at).
 mainline = { version = "7", optional = true }
 notify = { version = "9.0.0", optional = true }
-postgres = { version = "0.19", optional = true }
 postcard = { version = "1.1.3", features = ["alloc"] }
 rand = "0.10.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"], optional = true }
@@ -87,6 +84,14 @@ iroh = { version = "1.5.0", features = ["test-utils"] }
 iroh-relay = { version = "1.5.0", features = ["server"] }
 # `test-util` = paused virtual time for deterministic timeout tests.
 tokio = { version = "1.52.3", features = ["test-util"] }
+
+[[example]]
+name = "pkarr_relay"
+required-features = ["http-server"]
+
+[[example]]
+name = "signal_server"
+required-features = ["ws"]
 
 [[test]]
 name = "dht_real"
@@ -162,6 +167,6 @@ debug = "line-tables-only"
 # different target and is verified separately via `web/test-headless.sh` (headless
 # Chrome). Excluded so it never enters the native build/test.
 [workspace]
-members = ["core", "cli"]
-default-members = [".", "core", "cli"]
+members = ["core"]
+default-members = [".", "core"]
 exclude = ["web"]

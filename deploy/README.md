@@ -7,8 +7,7 @@ Useful to anyone:
 - `ci/hermetic-net.sh`: runs a command with a local iroh relay and a local pkarr relay, so tests never use public
   relays. GitHub Actions runs the test suite through it.
 - `ci/quarantine.sh`, `ci/quarantine.txt`: the tests skipped as flaky.
-- `signal.Dockerfile`, `fly.toml`: host `riftpipe signal` (docs/deploy-pages.md).
-- `server.Dockerfile`, `docker-compose.server.yml`: build and run `riftpipe server` locally or on a VPS ([docs/server.md](../docs/server.md)).
+- `fly.toml`: legacy Fly.io config for `riftpipe signal` (docs/deploy-pages.md). `server.Dockerfile`, `signal.Dockerfile`, and `docker-compose.server.yml` live in [`earv1/riftpipe-cli`](https://github.com/earv1/riftpipe-cli).
 - `k8s/`: Kubernetes scale-to-zero Kustomize package for `riftpipe server` (KEDA HTTP Add-on).
 - `cloud-run/`: Google Cloud Run scale-to-zero template (`minScale: 0`, `maxScale: 1`) with budget guard.
 - `lambda/`: AWS Lambda container image (Lambda Web Adapter + `RESPONSE_STREAM`), ECR mirror script, SAM/CloudFormation template, and AWS Budgets guard.

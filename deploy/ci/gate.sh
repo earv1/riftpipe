@@ -3,7 +3,7 @@
 # root, normally through hal-check (deploy/fastloop.sh does: HAL_SLOT=fastloop deploy/hal-check.sh -- deploy/ci/gate.sh).
 # Two lanes, each logging to $GATE_LOGS/<lane>.log (default /tmp/gate), timings in $GATE_LOGS/timeline:
 #   rust     cargo nextest, profile gate (1 retry, 4 threads), minus deploy/ci/quarantine.txt; compiles first (--no-run); runs under deploy/ci/hermetic-net.sh
-#   release  the native release binary (own target dir, /cache/target-release), `cargo check` of web/ for wasm32, and clippy on web/ and the workspace (-D warnings)
+#   release  the release library build (own target dir, /cache/target-release), `cargo check` of web/ for wasm32, and clippy on web/ and the workspace (-D warnings)
 # rust and release run in parallel. GATE_NICE=1 runs the cargo compiles under `nice -n 10`.
 # GATE_NETLOG=1 also lists the container's off-machine TCP connections for the whole run (deploy/ci/netlog.py) at the end.
 # Progress and results go to stderr. Exit 0 = every lane passed. riftboard's web/e2e gate lives in the riftboard repo.
@@ -19,11 +19,12 @@ lane_rust() {
   filter="$(deploy/ci/quarantine.sh rust-filter)"
   [ -n "$filter" ] && args+=(-E "$filter")
   $NICE cargo nextest run --no-run "${args[@]}"
+  $NICE cargo build --example pkarr_relay --features http-server
   mark rust-built
-  deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run "${args[@]}"
+  deploy/ci/hermetic-net.sh target/debug/examples/pkarr_relay cargo nextest run "${args[@]}"
 }
 lane_release() {
-  CARGO_TARGET_DIR="$RELEASE_TARGET" $NICE cargo build --release --bin riftpipe
+  CARGO_TARGET_DIR="$RELEASE_TARGET" $NICE cargo build --release --workspace --all-features --lib
   ( cd web && $NICE cargo check --target wasm32-unknown-unknown --tests )
   ( cd web && $NICE cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings )
   CARGO_TARGET_DIR="$RELEASE_TARGET" $NICE cargo clippy --workspace --all-features --all-targets -- -D warnings

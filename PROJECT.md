@@ -34,10 +34,9 @@ riftpipe.io/.sh available. "Open a rift, pipe through it.")
 
 ## How to build / run
 ```sh
-cargo test                  # full workspace suite (riftpipe + core), 0 warnings
-cargo run -- text           # offline: eg-walker convergence demo
-./run-local.sh              # two-peer tmux demo: nvim + bridge, live char sync, metrics panes
+cargo test --workspace --all-features   # library suite (riftpipe + core), 0 warnings (under hermetic-net.sh)
 ```
+The standalone `riftpipe` CLI binary lives in [`earv1/riftpipe-cli`](https://github.com/earv1/riftpipe-cli), board-specific sync (`riftboard-sync`) lives in [`earv1/riftboard`](https://github.com/earv1/riftboard), and the TimescaleDB/Postgres telemetry collector (`riftpipe-telemetry`) lives in [`earv1/riftpipe-telemetry`](https://github.com/earv1/riftpipe-telemetry).
 CLI (all generic — no app verbs, see `agent.md`):
 `riftpipe share <file|dir> [--mode rw|ro|drop] [--ttl <dur>] [--uses <n>] [--auto-approve] [--format text|md|json] [--name <label>] [--state-dir <dir>] [--service] [--resume]` ·
 `riftpipe join <inv1...> [dest] [--once] [--timeout <dur>] [--file] [--name <label>] [--state-dir <dir>] [--service] [--resume]` ·
@@ -78,15 +77,12 @@ RIFTPIPE_BIN=./target/debug/riftpipe RIFTPIPE_ARGS="pipe share /path/file --pipe
 ```
 
 ## Module map
-Crates: `core/` (riftpipe-core: pure, wasm-safe — text CRDT, tree sync
-protocol, `record` (the per-field LWW row model shared by folder-mode
-`lww-record` and the tree record channel), wal frames, epoch keys, anti-entropy, outbound queue, reconnect
-backoff, crypto/identity/keywrap/onboard/passkey), `src/`
-(native binary), `web/` (riftpipe-web: app-generic wasm/browser — WebRTC/iroh
+Crates: `core/` (`riftpipe-core`: pure, wasm-safe — text CRDT, tree sync
+protocol, `record`, wal frames, epoch keys, anti-entropy, outbound queue, reconnect
+backoff, crypto/identity/keywrap/onboard/passkey, capture), `src/`
+(`riftpipe`: native library crate, default features `["mesh", "tree"]`), `web/` (`riftpipe-web`: app-generic wasm/browser — WebRTC/iroh
 links, gossip mesh, `opfs`, `tree_sync`, `secrets` (sealed IndexedDB), the
-`file` API, the `events` log; workspace-excluded). riftboard's wasm crate (kanban-wasm: a thin passthrough
-that links riftpipe-web into its app bundle — no kanban Rust; the board domain is TypeScript) now lives in
-the [riftboard repo](https://github.com/earv1/riftboard). See `docs/architecture.md` for the diagram.
+`file` API, the `events` log, auto-capture; workspace-excluded). Standalone binaries live in their own repos consuming `riftpipe` as an external Rust dependency: [`earv1/riftpipe-cli`](https://github.com/earv1/riftpipe-cli) (`riftpipe`), [`earv1/riftboard`](https://github.com/earv1/riftboard) (`riftboard-sync`, `riftboard-tui`, `kanban-wasm`), and [`earv1/riftpipe-telemetry`](https://github.com/earv1/riftpipe-telemetry) (`riftpipe-telemetry`). See `docs/architecture.md` for the diagram.
 
 src/:
 - `net/`   — link (Link trait + mock + counters), transport (iroh), webrtc
@@ -116,10 +112,7 @@ src/:
   and progress/table renderers), service (macOS `launchd` / Linux `systemd --user` lifecycle),
   share_session (`ShareHostSession` / `ShareJoinSession`), share_control (`shares`/`invite`/`peers` control APIs)
   - `manifest`/`workspace` — riftpipe.toml glob→Kind rules; a folder of resources
-- `cli/`   — thin `riftpipe-cli` binary crate (`cli/src/main.rs`, `cli/src/share.rs`, `cli/src/invite.rs`, `cli/src/boards.rs`, `cli/src/server.rs`)
 - `server/` — on-demand board server (`storage.rs`, `bundle.rs`, `http.rs`, `wake_loop.rs`)
-- `boards/` — local board list (`~/.config/riftpipe/boards.toml`), `riftpipe-board.toml`
-  name helper, and `riftpipe boards` CLI + `boards run` multi-board runner
 - `monitor/` — metrics (one-line status to a file for tmux; connection-kind detection), process (the in-memory `process` sidecar: size+hash for all RAM resources, §17.6)
 - `app/`   — generic runnables: host (static dir hosting + SSE change events —
   `riftpipe serve`, also consumable as a library) and signal (WebSocket
