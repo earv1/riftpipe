@@ -8,7 +8,7 @@
 
 ```
 riftpipe/
-  Cargo.toml            root library package (`riftpipe`) + workspace [core, cli], exclude [web]
+  Cargo.toml            root library package (`riftpipe`) + workspace [core], exclude [web]
   core/                 riftpipe-core — pure, wasm-safe, the single source of truth
     src/file_types/     text (eg-walker CRDT), binary/image, record (LWW), wal
     src/security/       crypto, epoch, identity, invite, keywrap, onboard,
@@ -17,8 +17,6 @@ riftpipe/
     src/sync/           the tree sync protocol + antientropy, head, outqueue,
                         progress, recovery, share_mode
   src/                  the native `riftpipe` library crate (transport, storage, drivers):
-    boards/             local board list (`boards.toml`), `riftpipe-board.toml`
-                        name helper, `boards run` state + status report primitives
     security/           auth_store (restricted board's trust log + epochs),
                         secrets (device master key in the OS keychain /
                         `secret-tool` / 0600 file, `rpsealed1:` sealing),
@@ -37,11 +35,10 @@ riftpipe/
     monitor/            metrics + in-memory `process` sidecar
     server/             on-demand board server: storage.rs, bundle.rs, http.rs, wake_loop.rs
     app/                generic runnables: host (static + SSE), signal relay
-  cli/                  `riftpipe-cli` — thin binary crate (`riftpipe`) over public `riftpipe`
-                        and `riftpipe-core` APIs; generic verbs only:
-                        share · join · shares · invite · peers · pipe · connect · serve · signal · query · boards · server
-    src/                CLI entrypoint + `share.rs`, `invite.rs`, `boards.rs`, `server.rs`
-    tests/              CLI-binary integration tests (`CARGO_BIN_EXE_riftpipe`, including `share_ux.rs`)
+  # External consumer repos (depend on `riftpipe` + `riftpipe-core` as Rust dependencies):
+  # - https://github.com/earv1/riftpipe-cli       — standalone `riftpipe` CLI & `riftpipe-server` image
+  # - https://github.com/earv1/riftboard          — SolidJS UI, `kanban-wasm`, `riftboard-sync`, `riftboard-tui`
+  # - https://github.com/earv1/riftpipe-telemetry — standalone Postgres/TimescaleDB telemetry collector
   web/                  riftpipe-web — app-generic wasm crate (workspace-excluded,
                         own lockfile): links, gossip mesh, OPFS, tree sync,
                         auth, sealed IndexedDB (`secrets.rs`), the file API
@@ -68,9 +65,9 @@ flowchart LR
     ED["editors & scripts<br/>(stdio JSON)"] --> CLI
     UI["SolidJS board UI + board.ts<br/>(static bundle — no server;<br/>board domain in TypeScript)"] --> APP
     APP["kanban-wasm (wasm)<br/>riftboard's wasm/ (github.com/earv1/riftboard) — thin passthrough,<br/>links riftpipe-web into one bundle"] --> WEB
-    CLI["riftpipe-cli (binary)<br/>cli/ — thin CLI verbs & formatting<br/>over public riftpipe APIs"] --> LIB
+    CLI["riftpipe-cli (separate repo)<br/>earv1/riftpipe-cli — thin CLI verbs & formatting<br/>over public riftpipe APIs"] --> LIB
     CLI --> CORE
-    LIB["riftpipe (native lib)<br/>src/ — iroh/WebRTC, folder & tree sync,<br/>boards state, server, host/signal"]
+    LIB["riftpipe (native lib)<br/>src/ — iroh/WebRTC, folder & tree sync,<br/>server, telemetry, host/signal"]
     WEB["riftpipe-web (wasm)<br/>web/ — file API, OPFS, iroh relay,<br/>gossip mesh, per-file tree sync, event log"]
     LIB <-. "iroh QUIC · WebRTC" .-> WEB
     LIB --> CORE
@@ -382,10 +379,10 @@ and a key store that seals board and device secrets at rest:
   AES-GCM key; OPFS holds each board under `.boards/<topic>/`. One tab runs one
   live gossip session at a time (the switcher reconnects); the All view reads
   the other boards' OPFS copies read-only.
-- **Native:** `riftpipe boards` (`src/boards/`) manages
+- **Native:** `riftboard-sync boards` (in [`earv1/riftboard`](https://github.com/earv1/riftboard)) manages
   `~/.config/riftpipe/boards.toml` (0600) and syncs every listed board in one
-  `riftpipe boards run` process (one OS thread per board). Secrets in
-  `boards`-managed dirs are sealed at rest (`rpsealed1:`, `src/security/secrets.rs`)
+  `riftboard-sync boards run` process (one OS thread per board). Secrets in
+  managed dirs are sealed at rest (`rpsealed1:`, `src/security/secrets.rs`)
   under a device master key in the OS keychain, `secret-tool`, or
   `<config>/keys/master`.
 

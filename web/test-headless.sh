@@ -75,9 +75,9 @@ fi
 [ -n "$RUNNER" ] && [ -x "$RUNNER" ] || { echo "could not locate wasm-bindgen-test-runner $WBG_VER"; exit 1; }
 
 # 4. Start the native signaling server on :9011 for the end-to-end signaling test.
-echo "starting signaling server (riftpipe signal) on :9011..."
-( cd .. && cargo build --quiet --bin riftpipe ) || { echo "native build failed"; exit 1; }
-../target/debug/riftpipe signal --port 9011 >/tmp/riftpipe-signal.log 2>&1 &
+echo "starting signaling server (signal_server example) on :9011..."
+( cd .. && cargo build --quiet --example signal_server --features ws ) || { echo "native signaling build failed"; exit 1; }
+../target/debug/examples/signal_server --port 9011 >/tmp/riftpipe-signal.log 2>&1 &
 SIGNAL_PID=$!
 trap 'kill $SIGNAL_PID 2>/dev/null' EXIT
 sleep 0.5

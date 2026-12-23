@@ -44,7 +44,9 @@ jobs:
         run: cargo install iroh-relay --version "$IROH_RELAY_VERSION" --features server --locked --root "$HOME/.local/iroh-relay"
       - run: echo "$HOME/.local/iroh-relay/bin" >> "$GITHUB_PATH"
       - name: Build the tests
-        run: cargo nextest run --workspace --all-features --profile gate --no-run
+        run: |
+          cargo nextest run --workspace --all-features --profile gate --no-run
+          cargo build --example pkarr_relay --features http-server
       - name: Check feature matrix
         run: |
           cargo check --locked -p riftpipe --no-default-features --all-targets
@@ -60,7 +62,7 @@ jobs:
           args=(--workspace --all-features --profile gate)
           filter="$(deploy/ci/quarantine.sh rust-filter)"
           if [ -n "$filter" ]; then args+=(-E "$filter"); fi
-          deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run "${args[@]}"
+          deploy/ci/hermetic-net.sh target/debug/examples/pkarr_relay cargo nextest run "${args[@]}"
 
   web:
     name: web/ wasm check

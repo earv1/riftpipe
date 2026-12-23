@@ -16,28 +16,7 @@ no live deploy of its own.
 
 ## The release workflow
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`: `build-linux`/`build-macos` build
-`riftpipe-<target>.tar.gz` (+ `.sha256`) for `x86_64-`/`aarch64-unknown-linux-gnu` and
-`x86_64-`/`aarch64-apple-darwin`, then two release jobs attach them:
-
-- `release-linux` (needs only `build-linux`) creates the release as a draft, attaches both Linux archives, and
-  publishes it (draft=false) as soon as they're both there — explicitly **not** Latest, since the macOS archives
-  are still pending. riftboard's and hal's `deploy/riftpipe.sh bin` only ever download a Linux archive, so the
-  pin bump unblocks here; it doesn't wait on macOS.
-- `release-macos` (needs `build-macos` and `release-linux`) uploads the two macOS archives to the same release
-  and marks it Latest once all four targets (8 files: an archive and a `.sha256` each) are attached.
-
-This exists because GitHub's hosted macOS runners occasionally fail to provision ("not acquired … even after
-multiple attempts"), which used to stall every asset — Linux included — behind a cancelled macOS job for 30–60
-min (riftpipe tk_4ce0899a). `.github/workflows/release-retry.yml` (`workflow_run`, triggered when a `Release` run
-completes) reruns that run's failed/cancelled jobs — in practice `build-macos` and whatever it skipped — up to
-twice more (`gh run rerun <id> --failed`); it never touches the Linux jobs, which run on ubuntu runners and don't
-hit this failure mode.
-
-A failed build or upload in either release job publishes nothing beyond what was already published: before
-re-running a failed upload, delete its half-made draft (`gh release delete <tag>`, Linux side only — once
-`release-linux` has published, the release is no longer a draft and `release-macos` just retries the upload). A
-PR that edits `release.yml` builds the archives too (no release), so the matrix is proven before tagging.
+Pushing a `v*` tag runs `.github/workflows/release.yml`: it verifies the library feature matrix and `web/` wasm32 build, then publishes a GitHub Release with notes extracted from `CHANGELOG.md`. Prebuilt CLI binaries (`riftpipe-<target>.tar.gz`) and the multi-arch `ghcr.io/earv1/riftpipe-server` OCI image are built and published from [`earv1/riftpipe-cli`](https://github.com/earv1/riftpipe-cli).
 
 ## The gate
 
@@ -53,13 +32,7 @@ Two lanes, each logging to `$GATE_LOGS/<lane>.log` (default `/tmp/gate`), with s
 - **rust** — `cargo nextest run --workspace --profile gate` (1 retry, 4 threads), minus
   `deploy/ci/quarantine.txt`, under `deploy/ci/hermetic-net.sh` (below); it compiles first (`--no-run`,
   marked `rust-built` in the timeline).
-- **release** — the release binary (`cargo build --release --bin riftpipe`, its own target dir
-  `/cache/target-release` so it never blocks on the debug target dir's cargo lock), `cargo check`
-  of `web/` for `wasm32-unknown-unknown`, and `cargo clippy --target wasm32-unknown-unknown
-  --all-targets -- -D warnings` on `web/` (tk_59fc7525: warm release lane on nas-worker went from
-  1 s to 6 s after adding the clippy step; cold, ~105 s with it, dominated by the wasm32 build).
-  It also runs `cargo clippy --workspace --all-targets -- -D warnings` against
-  `/cache/target-release` so it never contends on `target/` with the rust lane (tk_3b9e1c4b).
+- **release** — the release library build (`cargo build --release --workspace --all-features --lib`, its own target dir `/cache/target-release` so it never blocks on the debug target dir's cargo lock), `cargo check` of `web/` for `wasm32-unknown-unknown`, and `cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings` on `web/`. It also runs `cargo clippy --workspace --all-features --all-targets -- -D warnings` against `/cache/target-release` so it never contends on `target/` with the rust lane (tk_3b9e1c4b).
 
 Measurement knobs: `GATE_NICE=1` (the cargo compiles under `nice -n 10`).
 
@@ -82,19 +55,12 @@ the riftboard repo.
 
 ### Hermetic network
 
-The gate makes no connection to n0's relays or DNS (riftpipe tk_336cdce2). `deploy/ci/hermetic-net.sh
-<riftpipe binary> <command…>` starts `iroh-relay --dev` (plain HTTP on 127.0.0.1, a free port, no metrics, no
-QUIC address discovery; the binary is in the dev image) and `<riftpipe binary> pkarr-relay`. It exports their URLs
-as `RIFTPIPE_IROH_RELAY` and `RIFTPIPE_IROH_PKARR`, runs the command, and stops both servers.
+The gate makes no connection to n0's relays or DNS (riftpipe tk_336cdce2). `deploy/ci/hermetic-net.sh <pkarr-relay binary> <command…>` starts `iroh-relay --dev` (plain HTTP on 127.0.0.1, a free port, no metrics, no QUIC address discovery; the binary is in the dev image) and either the `pkarr_relay` example binary (`examples/pkarr_relay.rs`) or `<riftpipe binary> pkarr-relay`. It exports their URLs as `RIFTPIPE_IROH_RELAY` and `RIFTPIPE_IROH_PKARR`, runs the command, and stops both servers.
 
-- Native endpoints (`net::transport::IrohNet`) then use that relay only, and publish and resolve EndpointIds
-  at that pkarr relay instead of n0's DNS. Every test in the process and every `riftpipe` it spawns inherits
-  this. A relay set without a pkarr relay turns EndpointId lookup off, rather than falling back to n0.
-- The rust lane runs nextest under it with `target/debug/riftpipe`.
-- riftboard's own smoke/e2e lanes run under the same hermetic net; see its deploy/ci docs
-  (github.com/earv1/riftboard).
-- By hand, run networking tests, and above all any loop that repeats them, the same way:
-  `deploy/hal-check.sh -- 'cargo build --bin riftpipe && deploy/ci/hermetic-net.sh target/debug/riftpipe cargo nextest run --test mesh'`.
+- Native endpoints (`net::transport::IrohNet`) then use that relay only, and publish and resolve EndpointIds at that pkarr relay instead of n0's DNS. Every test in the process inherits this. A relay set without a pkarr relay turns EndpointId lookup off, rather than falling back to n0.
+- The rust lane builds `examples/pkarr_relay.rs` (`--features http-server`) and runs nextest under `deploy/ci/hermetic-net.sh target/debug/examples/pkarr_relay`.
+- riftboard's own smoke/e2e lanes run under the same hermetic net; see its deploy/ci docs (github.com/earv1/riftboard).
+- By hand, run networking tests, and above all any loop that repeats them, the same way: `deploy/hal-check.sh -- 'cargo build --example pkarr_relay --features http-server && deploy/ci/hermetic-net.sh target/debug/examples/pkarr_relay cargo nextest run --test mesh'`.
 - Still on n0: the periodic tier (the real-network nextest tests, riftboard's `e2e/run-suite.sh` scripts,
   `web/test-headless.sh`).
 

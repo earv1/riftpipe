@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # deploy/ci/periodic.sh [--rust-only | --e2e-only] [<out dir>] — the periodic tier (docs/ci.md): every test, including
-# the slow, real-network, #[ignore]d (except nvim_bridge_e2e: two nvims) and quarantined ones, with no retries. Runs in
+# the slow, real-network, #[ignore]d and quarantined ones, with no retries. Runs in
 # the riftpipe-dev container from the checkout root — the riftpipe-ci CronJob on hal runs it against the trunk every
 # 6 h; by hand:  deploy/hal-check.sh -- deploy/ci/periodic.sh --rust-only
 # Writes to <out dir> (default /tmp/periodic): junit.xml (nextest) + nextest.log, results.tsv (id<TAB>pass|fail<TAB>seconds
@@ -19,8 +19,7 @@ row() { printf '%s\t%s\t%s\n' "$1" "$([ "$2" = 0 ] && echo pass || echo fail)" "
 
 if [ "$RUST" = 1 ]; then
   t0=$SECONDS
-  cargo nextest run --workspace --all-features --profile periodic --ignore-default-filter --run-ignored all \
-    -E 'not (binary_id(=riftpipe-cli::nvim_bridge) and test(=nvim_bridge_e2e))' >"$OUT/nextest.log" 2>&1 || FAIL=1
+  cargo nextest run --workspace --all-features --profile periodic --ignore-default-filter --run-ignored all >"$OUT/nextest.log" 2>&1 || FAIL=1
   RUST_S=$((SECONDS - t0))
   if [ -f target/nextest/periodic/junit.xml ]; then cp target/nextest/periodic/junit.xml "$OUT/junit.xml"
   else row "rust build" 1 "$RUST_S"; FAIL=1; fi
@@ -29,7 +28,7 @@ fi
 if [ "$E2E" = 1 ]; then
   t0=$SECONDS
   # riftboard's e2e suite against this trunk: RIFTPIPE_SRC makes riftboard's deploy/riftpipe.sh build its wasm
-  # from web/ here and run this checkout's riftpipe. The clone lives in target/ (persists between runs).
+  # from web/ here (and fetch the generic riftpipe CLI from earv1/riftpipe-cli). The clone lives in target/ (persists between runs).
   RB="$PWD/target/riftboard"
   if [ -d "$RB/.git" ]; then git -C "$RB" fetch -q origin && git -C "$RB" reset -q --hard origin/HEAD && git -C "$RB" clean -qfd
   else git clone -q https://github.com/earv1/riftboard "$RB"; fi || { row "riftboard clone" 1 0; FAIL=1; }

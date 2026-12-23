@@ -98,8 +98,6 @@ pub mod share_session;
 pub mod status;
 #[cfg(feature = "mesh")]
 pub mod telemetry_collector;
-#[cfg(feature = "telemetry-postgres")]
-pub mod telemetry_postgres;
 #[cfg(feature = "mesh")]
 pub mod telemetry_producer;
 #[cfg(feature = "tree")]

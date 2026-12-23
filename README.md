@@ -118,15 +118,19 @@ in-memory mode and per-folder access control.
 
 ## Install
 
-Prebuilt binaries for every release are on the [Releases page](https://github.com/earv1/riftpipe/releases), as
-`riftpipe-<target>.tar.gz` with a `.sha256` next to each: `aarch64-apple-darwin` (macOS, Apple silicon),
-`x86_64-apple-darwin` (macOS, Intel), `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (Linux, glibc 2.35
-or newer). The binaries aren't signed.
+Prebuilt CLI binaries and the `ghcr.io/earv1/riftpipe-server` container image live in the standalone CLI repository: [`earv1/riftpipe-cli`](https://github.com/earv1/riftpipe-cli) ([Releases page](https://github.com/earv1/riftpipe-cli/releases)), with `riftpipe-<target>.tar.gz` and `.sha256` checksums for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. The binaries aren't signed.
 
 From source (a recent stable Rust):
 
 ```sh
-cargo install --locked --git https://github.com/earv1/riftpipe --tag v0.1.26 riftpipe-cli
+cargo install --locked --git https://github.com/earv1/riftpipe-cli riftpipe-cli
+```
+
+As a Rust library (`default = ["mesh", "tree"]`; opt in to `events`, `dht`, `webrtc`, `http-server`, `ws`, `server`, `manifest` as needed):
+
+```toml
+[dependencies]
+riftpipe = { git = "https://github.com/earv1/riftpipe", tag = "v0.2.0" }
 ```
 ---
 
@@ -189,11 +193,8 @@ in, deltas out; converge with any peer over the link of your choice.
 Requires a recent Rust toolchain.
 
 ```sh
-cargo build --release          # binary at target/release/riftpipe
-# tests run under a local relay: see CONTRIBUTING.md
-
-# offline demo (no networking)
-cargo run -- text              # eg-walker text convergence
+cargo test --workspace --all-features   # library test suite (run under deploy/ci/hermetic-net.sh; see CONTRIBUTING.md)
+cargo build --release --lib             # lean library build (default features: mesh + tree)
 
 # two-peer tmux demo: nvim + bridge, live char sync, metrics panes
 ./run-local.sh
