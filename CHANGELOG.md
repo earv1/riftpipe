@@ -6,6 +6,15 @@ release may change the wire protocol or the on-disk formats.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+### Changed (Breaking)
+- **Library-only repository split** (`tk_88cacdb7`, #214):
+  - Removed the `cli/` workspace member (`riftpipe-cli`), `deploy/server.Dockerfile`, `deploy/signal.Dockerfile`, and `deploy/docker-compose.server.yml`. The standalone `riftpipe` CLI binary, prebuilt release archives, and `ghcr.io/earv1/riftpipe-server` container image now live in [`earv1/riftpipe-cli`](https://github.com/earv1/riftpipe-cli).
+  - Removed app-specific `src/boards/` (now `crates/riftboard-boards` and `crates/riftboard-sync` in [`earv1/riftboard`](https://github.com/earv1/riftboard)).
+  - Removed `src/sync/telemetry_postgres.rs`, the `telemetry-postgres` Cargo feature, `postgres` dependency, and `deploy/telemetry-collector.Dockerfile` (now [`earv1/riftpipe-telemetry`](https://github.com/earv1/riftpipe-telemetry)). Generic `TelemetryProducer`, `TelemetryCollector`, `TelemetrySink`, and WAL checkpoint primitives remain in `riftpipe`.
+  - Added self-contained `examples/pkarr_relay.rs` (`http-server`) and `examples/signal_server.rs` (`ws`) for hermetic CI and `web/test-headless.sh`, and streamlined `.github/workflows/release.yml` for library releases.
+
 ## [0.1.26] - 2026-12-22
 
 ### Added
