@@ -61,8 +61,9 @@ What it costs:
 ## Quick start
 
 ```sh
-# 1. Install (macOS on Apple silicon shown; other builds are on the Releases page, see Install below)
-curl -fsSL https://github.com/earv1/riftpipe/releases/latest/download/riftpipe-aarch64-apple-darwin.tar.gz | tar -xz && sudo install riftpipe-aarch64-apple-darwin/riftpipe /usr/local/bin/
+# 1. Install (macOS or Linux via Homebrew or POSIX curl|sh; see Install below)
+brew install earv1/tap/riftpipe
+# or: curl -fsSL https://raw.githubusercontent.com/earv1/riftpipe-cli/main/install.sh | sh
 
 # 2. Machine A: share a folder or single file (prints an `inv1.` invite link; zero `.riftpipe*` files in ./project)
 riftpipe share ./project --name project
@@ -118,7 +119,19 @@ in-memory mode and per-folder access control.
 
 ## Install
 
-Prebuilt CLI binaries and the `ghcr.io/earv1/riftpipe-server` container image live in the standalone CLI repository: [`earv1/riftpipe-cli`](https://github.com/earv1/riftpipe-cli) ([Releases page](https://github.com/earv1/riftpipe-cli/releases)), with `riftpipe-<target>.tar.gz` and `.sha256` checksums for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. The binaries aren't signed.
+Prebuilt CLI binaries and the `ghcr.io/earv1/riftpipe-server` container image live in the standalone CLI repository: [`earv1/riftpipe-cli`](https://github.com/earv1/riftpipe-cli) ([Releases page](https://github.com/earv1/riftpipe-cli/releases)), with `riftpipe-<target>.tar.gz`, per-archive `.sha256`, and unified `SHA256SUMS.txt` checksums for `aarch64-apple-darwin`, `x86_64-apple-darwin`, static `x86_64-unknown-linux-musl`, and static `aarch64-unknown-linux-musl`. The binaries aren't signed.
+
+Homebrew (macOS and Linux):
+
+```sh
+brew install earv1/tap/riftpipe
+```
+
+macOS / Linux installer (verifies SHA-256 against `SHA256SUMS.txt`, installs to `~/.local/bin` or `$RIFTPIPE_INSTALL_DIR`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/earv1/riftpipe-cli/main/install.sh | sh
+```
 
 From source (a recent stable Rust):
 
