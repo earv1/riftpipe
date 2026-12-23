@@ -153,7 +153,7 @@ pub fn format_share_output(info: &ShareOutputInfo, fmt: OutputFormat) -> String 
             let _ = writeln!(out);
             let _ = write!(
                 out,
-                "> Need `riftpipe`? Download a release from https://github.com/earv1/riftpipe/releases"
+                "> Need `riftpipe`? Install with `brew install earv1/tap/riftpipe` or `curl -fsSL https://raw.githubusercontent.com/earv1/riftpipe-cli/main/install.sh | sh` ([releases](https://github.com/earv1/riftpipe-cli/releases))"
             );
             out
         }
@@ -223,7 +223,7 @@ pub fn format_invite_output(
             let _ = writeln!(out);
             let _ = write!(
                 out,
-                "> Need `riftpipe`? Download a release from https://github.com/earv1/riftpipe/releases"
+                "> Need `riftpipe`? Install with `brew install earv1/tap/riftpipe` or `curl -fsSL https://raw.githubusercontent.com/earv1/riftpipe-cli/main/install.sh | sh` ([releases](https://github.com/earv1/riftpipe-cli/releases))"
             );
             out
         }
@@ -580,7 +580,15 @@ mod tests {
         let md = format_share_output(&info, OutputFormat::Markdown);
         assert!(md.starts_with("## team-notes"), "{md}");
         assert!(md.contains("```sh\nriftpipe join 'inv1.exampletokenpayload'\n```"), "{md}");
-        assert!(md.contains("https://github.com/earv1/riftpipe/releases"), "{md}");
+        assert!(md.contains("brew install earv1/tap/riftpipe"), "{md}");
+        assert!(
+            md.contains("curl -fsSL https://raw.githubusercontent.com/earv1/riftpipe-cli/main/install.sh | sh"),
+            "{md}"
+        );
+        assert!(
+            md.contains("https://github.com/earv1/riftpipe-cli/releases"),
+            "{md}"
+        );
 
         let json_str = format_share_output(&info, OutputFormat::Json);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
@@ -635,6 +643,15 @@ mod tests {
         assert!(md.contains("5 uses"), "{md}");
         assert!(md.contains("manual approval"), "{md}");
         assert!(md.contains("```sh\nriftpipe join 'inv1.xyz'\n```"), "{md}");
+        assert!(md.contains("brew install earv1/tap/riftpipe"), "{md}");
+        assert!(
+            md.contains("curl -fsSL https://raw.githubusercontent.com/earv1/riftpipe-cli/main/install.sh | sh"),
+            "{md}"
+        );
+        assert!(
+            md.contains("https://github.com/earv1/riftpipe-cli/releases"),
+            "{md}"
+        );
     }
 
     #[test]
