@@ -394,8 +394,12 @@ impl Sim {
         for (to, from, bytes, direct) in inflight {
             let msg: SyncMsg = postcard::from_bytes(&bytes).unwrap();
             let peer = &mut self.peers[to];
-            if let Some(c) = peer.syncer.compare_hello(&msg).filter(|_| direct) {
-                peer.ae.on_hello(now, id(from), c);
+            if let Some(c) = peer.syncer.compare_hello(&msg) {
+                if direct {
+                    peer.ae.on_hello(now, id(from), c);
+                } else {
+                    peer.ae.on_relayed_hello(now, c);
+                }
             }
             let a = peer.syncer.receive(msg);
             self.send(to, Scope::Swarm, &a.replies);

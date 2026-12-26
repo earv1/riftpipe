@@ -230,6 +230,8 @@ pub enum MeshInput {
         cmp: HelloCmp,
         now_ms: u64,
     },
+    /// A relayed `Hello` comparison completed (feeds [`AntiEntropy::on_relayed_hello`]).
+    RelayedHelloObserved { cmp: HelloCmp, now_ms: u64 },
     /// An out-of-band loss occurred (e.g. a released recovery path, a dropped
     /// async lane batch, or a failed Hello publish).
     LossObserved {
@@ -628,6 +630,9 @@ impl MeshSession {
             }
             MeshInput::HelloObserved { from, cmp, now_ms } => {
                 self.ae.on_hello(now_ms, from, cmp);
+            }
+            MeshInput::RelayedHelloObserved { cmp, now_ms } => {
+                self.ae.on_relayed_hello(now_ms, cmp);
             }
             MeshInput::LossObserved {
                 now_ms,
