@@ -3439,14 +3439,19 @@ async fn run_inner(
                                             now_ms: now,
                                         });
                                     }
-                                    if direct {
-                                        if let Some(cmp) = ob.hello {
+                                    if let Some(cmp) = ob.hello {
+                                        if direct {
                                             #[cfg(feature = "server")]
                                             if !cmp.we_ahead {
                                                 wake_edit_due_ms = None;
                                             }
                                             let _ = session.handle(MeshInput::HelloObserved {
                                                 from,
+                                                cmp,
+                                                now_ms: now,
+                                            });
+                                        } else {
+                                            let _ = session.handle(MeshInput::RelayedHelloObserved {
                                                 cmp,
                                                 now_ms: now,
                                             });

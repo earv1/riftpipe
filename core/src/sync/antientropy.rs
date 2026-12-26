@@ -17,6 +17,11 @@ pub const AE_INCONSISTENT_GAP_MIN_MS: u64 = 8_000;
 /// losses keep coming): a peer under sustained loss must not answer every
 /// `Lagged` with a Hello, each of which draws diffs from every neighbor ahead.
 pub const AE_LOSS_GAP_MIN_MS: u64 = 8_000;
+/// Minimum gap before re-acknowledging a consistent `Hello` from an already-confirmed
+/// neighbor (or a relayed consistent `Hello`), doubling up to `AE_IMAX_MS`. Prevents
+/// false re-ACKs from in-flight Hellos while ensuring a peer whose previous
+/// `Scope::Neighbors` ACK was lost or dropped on a lazy edge gets a `Scope::Swarm` ACK.
+pub const AE_REACK_GAP_MIN_MS: u64 = 4_000;
 /// How often drivers call `poll`.
 pub const AE_TICK_MS: u64 = 250;
 /// After this many rounds that an unconfirmed neighbor left unanswered, the next
@@ -53,6 +58,10 @@ pub struct AntiEntropy {
     /// A neighbor just became confirmed: send it one Hello so it can confirm us
     /// too (it only does on a Hello from us), else it keeps probing us.
     ack: bool,
+    /// When set alongside `ack`, the ACK round must go `Scope::Swarm` (e.g. a
+    /// repeat consistent Hello showed our previous `Scope::Neighbors` ACK did not
+    /// reach the peer across a lazy edge or loss).
+    ack_swarm: bool,
     activity_first: Option<u64>,
     activity_last: u64,
     confirmed: std::collections::HashSet<[u8; 32]>,
@@ -66,6 +75,9 @@ pub struct AntiEntropy {
     last_inc_reset: Option<u64>,
     loss_gap: u64,
     last_loss_reset: Option<u64>,
+    reack_seen: std::collections::HashSet<[u8; 32]>,
+    reack_gap: u64,
+    last_reack: Option<u64>,
     rng: u64,
     stats: AeStats,
 }
@@ -80,6 +92,7 @@ impl AntiEntropy {
             generation: 0,
             changed: true,
             ack: false,
+            ack_swarm: false,
             activity_first: None,
             activity_last: now,
             confirmed: std::collections::HashSet::new(),
@@ -89,6 +102,9 @@ impl AntiEntropy {
             last_inc_reset: None,
             loss_gap: AE_LOSS_GAP_MIN_MS,
             last_loss_reset: None,
+            reack_seen: std::collections::HashSet::new(),
+            reack_gap: AE_REACK_GAP_MIN_MS,
+            last_reack: None,
             rng,
             stats: AeStats::default(),
         };
@@ -132,6 +148,8 @@ impl AntiEntropy {
         self.last_sent = Some(now);
         self.changed = false;
         self.ack = false;
+        self.ack_swarm = false;
+        self.reack_seen.clear();
         self.stats.sent += 1;
         self.schedule_next(now);
     }
@@ -144,12 +162,16 @@ impl AntiEntropy {
     pub fn on_neighbor_up(&mut self, now: u64, peer: [u8; 32]) {
         self.confirmed.remove(&peer);
         self.unanswered.remove(&peer);
+        self.reack_seen.remove(&peer);
+        self.reack_gap = AE_REACK_GAP_MIN_MS;
+        self.last_reack = None;
         self.interval = AE_IMIN_MS;
         self.on_sent(now);
     }
 
     pub fn on_loss(&mut self, now: u64) {
         self.confirmed.clear();
+        self.reack_seen.clear();
         self.changed = true;
         self.stats.losses += 1;
         // `changed` alone makes the next scheduled round go out; the immediate
@@ -165,6 +187,36 @@ impl AntiEntropy {
             }
             self.last_loss_reset = Some(now);
             self.reset(now);
+        }
+    }
+
+    fn maybe_reack(&mut self, now: u64) {
+        if self.last_sent.is_some_and(|t| now < t + AE_REACK_GAP_MIN_MS) {
+            return;
+        }
+        if self.last_reack.is_some_and(|t| now < t + self.reack_gap) {
+            return;
+        }
+        if self.last_reack.is_some() {
+            self.reack_gap = (self.reack_gap * 2).min(AE_IMAX_MS);
+        }
+        self.last_reack = Some(now);
+        self.ack = true;
+        self.ack_swarm = true;
+        if self.activity_first.is_none() {
+            let at = now + self.rand_in(AE_IMIN_MS / 4, AE_IMIN_MS / 2);
+            self.next_at = self.next_at.min(at);
+        }
+    }
+
+    /// A consistent `Hello` arrived relayed (`direct == false`, i.e. broadcast
+    /// `Scope::Swarm`). Peers only escalate `Hello` to `Scope::Swarm` when an
+    /// unconfirmed neighbor remains; if we already confirmed that peer earlier
+    /// (before the edge went lazy) and went silent, a rate-limited `Scope::Swarm`
+    /// ACK lets it confirm us too.
+    pub fn on_relayed_hello(&mut self, now: u64, cmp: HelloCmp) {
+        if cmp.consistent() {
+            self.maybe_reack(now);
         }
     }
 
@@ -193,10 +245,19 @@ impl AntiEntropy {
                     let at = now + self.rand_in(AE_IMIN_MS / 4, AE_IMIN_MS / 2);
                     self.next_at = self.next_at.min(at);
                 }
+            } else if self.last_sent.is_none_or(|t| now >= t + AE_REACK_GAP_MIN_MS)
+                && !self.reack_seen.insert(from)
+            {
+                // Already-confirmed neighbor keeps sending consistent Hellos:
+                // a single one can be its own ACK back to us (or a probe for
+                // another neighbor), so wait for a second repeat before
+                // re-ACKing swarm-wide (rate-limited).
+                self.maybe_reack(now);
             }
             return;
         }
         self.confirmed.remove(&from);
+        self.reack_seen.remove(&from);
         // While our own state is still changing, the quiet / max-defer timer in
         // `poll` already schedules the next round; resetting here too would make
         // two editing neighbors (whose Hellos always mismatch while edits are in
@@ -221,16 +282,21 @@ impl AntiEntropy {
         self.confirmed.retain(|n| neighbors.contains(n));
         self.unanswered.retain(|n, _| neighbors.contains(n));
         self.ahead.retain(|n| neighbors.contains(n));
+        self.reack_seen.retain(|n| neighbors.contains(n));
         if generation != self.generation {
             self.generation = generation;
             self.changed = true;
             self.confirmed.clear();
+            self.reack_seen.clear();
             // Something reached us: a neighbor that was ahead may no longer be (its
             // next Hello says), so its rounds stop forcing swarm scope.
             self.ahead.clear();
             // A fresh change restarts the mismatch backoff at its minimum gap, but
             // the gap still runs from the last mismatch reset (not from now).
             self.inc_gap = AE_INCONSISTENT_GAP_MIN_MS;
+            self.reack_gap = AE_REACK_GAP_MIN_MS;
+            self.last_reack = None;
+            self.ack_swarm = false;
             self.activity_first.get_or_insert(now);
             self.activity_last = now;
         }
@@ -253,10 +319,11 @@ impl AntiEntropy {
             self.stats.skipped += 1;
             return None;
         }
-        let escalate = neighbors.iter().any(|n| {
-            !self.confirmed.contains(n)
-                && (self.ahead.contains(n) || self.unanswered.get(n).copied().unwrap_or(0) >= AE_ESCALATE_AFTER)
-        });
+        let escalate = self.ack_swarm
+            || neighbors.iter().any(|n| {
+                !self.confirmed.contains(n)
+                    && (self.ahead.contains(n) || self.unanswered.get(n).copied().unwrap_or(0) >= AE_ESCALATE_AFTER)
+            });
         for n in neighbors {
             if escalate || self.confirmed.contains(n) {
                 self.unanswered.remove(n);
@@ -760,5 +827,78 @@ mod tests {
         // Once quiet expires, we must send one ACK Hello back, then go silent.
         let sends = drive(&mut ae, 750, 30_000, &[N1], 1, |_, _| {});
         assert_eq!(sends.len(), 1, "must send one ACK Hello after activity quiets: {sends:?}");
+    }
+
+    /// Regression: if our initial `Scope::Neighbors` ACK is dropped on a one-way
+    /// lazy edge, the already-confirmed neighbor keeps probing us with consistent
+    /// Hellos. We must reply with a rate-limited `Scope::Swarm` ACK instead of
+    /// staying silent forever.
+    #[test]
+    fn repeated_consistent_hello_reacks_swarm_wide_with_backoff() {
+        let mut ae = AntiEntropy::new(0, 7);
+        let first = drive(&mut ae, 0, AE_IMIN_MS + AE_TICK_MS, &[N1], 0, |_, _| {});
+        let t0 = *first.last().unwrap();
+        // Neighbor confirms us -> one Neighbors ACK goes out.
+        ae.on_hello(t0, N1, cmp(true));
+        let mut ack_at = None;
+        let mut now = t0 + AE_TICK_MS;
+        while now <= t0 + AE_IMIN_MS {
+            if let Some(s) = ae.poll(now, 0, &[N1]) {
+                assert_eq!(s, Scope::Neighbors);
+                ack_at = Some(now);
+                break;
+            }
+            now += AE_TICK_MS;
+        }
+        let ack_t = ack_at.expect("initial Neighbors ACK");
+
+        // An in-flight consistent Hello arriving within AE_REACK_GAP_MIN_MS must not trigger a re-ACK.
+        ae.on_hello(ack_t + 1_000, N1, cmp(true));
+        assert!(drive(&mut ae, ack_t + AE_TICK_MS, ack_t + AE_REACK_GAP_MIN_MS, &[N1], 0, |_, _| {}).is_empty());
+
+        // First probe after AE_REACK_GAP_MIN_MS could be the neighbor's own ACK: stay silent.
+        let probe1_t = ack_t + AE_REACK_GAP_MIN_MS + AE_TICK_MS;
+        ae.on_hello(probe1_t, N1, cmp(true));
+        assert!(drive(&mut ae, probe1_t, probe1_t + AE_IMIN_MS, &[N1], 0, |_, _| {}).is_empty());
+
+        // Neighbor still hasn't heard us and probes a second time -> Swarm ACK.
+        let probe2_t = probe1_t + AE_IMIN_MS + AE_TICK_MS;
+        ae.on_hello(probe2_t, N1, cmp(true));
+        let mut reack = None;
+        let mut t = probe2_t;
+        while t <= probe2_t + AE_IMIN_MS {
+            if let Some(s) = ae.poll(t, 0, &[N1]) {
+                reack = Some((t, s));
+                break;
+            }
+            t += AE_TICK_MS;
+        }
+        assert_eq!(reack.map(|(_, s)| s), Some(Scope::Swarm), "must re-ACK swarm-wide");
+    }
+
+    /// Regression: if both directions of an edge go lazy after we confirmed a
+    /// neighbor, its escalated `Scope::Swarm` Hello arrives relayed (`direct == false`).
+    /// `on_relayed_hello` must trigger a rate-limited `Scope::Swarm` ACK.
+    #[test]
+    fn relayed_consistent_hello_reacks_swarm_wide_when_confirmed() {
+        let mut ae = AntiEntropy::new(0, 7);
+        let first = drive(&mut ae, 0, AE_IMIN_MS + AE_TICK_MS, &[N1], 0, |_, _| {});
+        let t0 = *first.last().unwrap();
+        ae.on_hello(t0, N1, cmp(true));
+        let ack_sends = drive(&mut ae, t0 + AE_TICK_MS, t0 + AE_IMIN_MS + AE_TICK_MS, &[N1], 0, |_, _| {});
+        let ack_t = *ack_sends.last().expect("initial ACK");
+
+        let probe_t = ack_t + AE_REACK_GAP_MIN_MS + AE_TICK_MS;
+        ae.on_relayed_hello(probe_t, cmp(true));
+        let mut reack = None;
+        let mut t = probe_t;
+        while t <= probe_t + AE_IMIN_MS {
+            if let Some(s) = ae.poll(t, 0, &[N1]) {
+                reack = Some(s);
+                break;
+            }
+            t += AE_TICK_MS;
+        }
+        assert_eq!(reack, Some(Scope::Swarm), "relayed consistent Hello must draw a Swarm ACK");
     }
 }
