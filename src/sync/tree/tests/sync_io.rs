@@ -1064,3 +1064,75 @@ async fn single_file_target_atomic_rename_triggers_watch_target() {
 
     std::fs::remove_dir_all(&parent).ok();
 }
+
+/// Regression test for the metadata-vs-read TOCTOU race in `local_changes`:
+/// when a non-atomic `std::fs::write` grows a binary file past `large_file_threshold()`
+/// between `std::fs::metadata()` and `std::fs::read()`, `TreePeer` must never emit an
+/// over-threshold inline `SyncMsg::Lww` (nor poison `seen` with its hash so a subsequent
+/// blob pass is skipped).
+#[test]
+fn large_file_concurrent_write_never_emits_over_threshold_lww_or_skips_blob() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let d = dir("large-file-toctou");
+    let path = d.join("payload.bin");
+    let threshold: u64 = 64 * 1024;
+    let payload_len = 512 * 1024;
+    let make_payload = move |seed: u8| -> Vec<u8> {
+        (0..payload_len)
+            .map(|i| seed.wrapping_add((i as u8).wrapping_mul(31)))
+            .collect()
+    };
+
+    let mut peer = TreePeer::new();
+    peer.set_large_file_threshold(threshold);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop);
+    let path_w = path.clone();
+    let writer = std::thread::spawn(move || {
+        let mut last = Vec::new();
+        for round in 1u8..=40 {
+            last = make_payload(round);
+            std::fs::write(&path_w, &last).unwrap();
+        }
+        stop_w.store(true, Ordering::Release);
+        last
+    });
+
+    while !stop.load(Ordering::Acquire) {
+        for msg in peer.local_changes(&path, &d) {
+            if let SyncMsg::Lww { bytes, .. } = msg {
+                assert!(
+                    bytes.len() as u64 <= threshold,
+                    "emitted over-threshold inline Lww ({} bytes > {threshold})",
+                    bytes.len()
+                );
+            }
+        }
+    }
+    let final_bytes = writer.join().unwrap();
+
+    for msg in peer.local_changes(&path, &d) {
+        if let SyncMsg::Lww { bytes, .. } = msg {
+            assert!(
+                bytes.len() as u64 <= threshold,
+                "final pass emitted over-threshold inline Lww ({} bytes > {threshold})",
+                bytes.len()
+            );
+        }
+    }
+
+    let expected_hash = *blake3::hash(&final_bytes).as_bytes();
+    let (_, manifest) = peer
+        .active_blob_manifests()
+        .get("payload.bin")
+        .expect("final over-threshold file must be tracked as a BlobManifest");
+    assert_eq!(manifest.total_len, final_bytes.len() as u64);
+    assert_eq!(manifest.file_hash, expected_hash);
+
+    std::fs::remove_dir_all(&d).ok();
+}

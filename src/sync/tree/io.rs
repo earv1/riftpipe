@@ -127,38 +127,20 @@ impl TreePeer {
                 }
             }
         }
-        if !is_wal_path(&rel)
+        let blob_eligible = !is_wal_path(&rel)
             && !is_record_path(&rel)
-            && !riftpipe_core::sync::is_image_path(&rel)
-            && meta.len() > self.syncer.large_file_threshold()
-        {
-            let Ok(manifest) = hash_file_streaming(path, DEFAULT_CHUNK_SIZE) else {
-                return Vec::new();
-            };
-            let hash = manifest.file_hash;
-            if self.seen.get(&rel) == Some(&hash) {
-                if meta.len() == manifest.total_len {
-                    self.set_seen_stat(&rel, Some(&meta));
-                } else {
-                    self.seen_stat.remove(&rel);
-                }
-                return Vec::new();
-            }
-            self.failed_removes.remove(&rel);
-            self.failed_writes.remove(&rel);
-            let total_len = manifest.total_len;
-            let msgs: Vec<SyncMsg> =
-                self.syncer.record_local_blob(&rel, manifest, now_ms()).into_iter().collect();
-            self.seen.insert(rel.clone(), hash);
-            if meta.len() == total_len {
-                self.set_seen_stat(&rel, Some(&meta));
-            } else {
-                self.seen_stat.remove(&rel);
-            }
-            self.save_record(dir, &rel);
-            return msgs;
+            && !riftpipe_core::sync::is_image_path(&rel);
+        if blob_eligible && meta.len() > self.syncer.large_file_threshold() {
+            return self.local_blob_change(path, dir, rel, Some(&meta));
         }
         let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+        // Guard against TOCTOU when a concurrent non-atomic write (e.g. `std::fs::write`)
+        // grows past `large_file_threshold()` between `metadata()` and `read()`: never emit
+        // an inline `SyncMsg::Lww` (or poison `self.seen` with its hash) for an over-threshold
+        // file.
+        if blob_eligible && bytes.len() as u64 > self.syncer.large_file_threshold() {
+            return self.local_blob_change(path, dir, rel, None);
+        }
         let hash = *blake3::hash(&bytes).as_bytes();
         // Same content we last pushed or persisted (remote-write echo / no-op event).
         if self.seen.get(&rel) == Some(&hash) {
@@ -237,6 +219,40 @@ impl TreePeer {
             eprintln!("[tree] {rel}: kept tiles merged from peers over an older copy");
             self.write_merged(dir, rel.clone(), merged);
         }
+        msgs
+    }
+
+    fn local_blob_change(
+        &mut self,
+        path: &Path,
+        dir: &Path,
+        rel: String,
+        meta: Option<&std::fs::Metadata>,
+    ) -> Vec<SyncMsg> {
+        let Ok(manifest) = hash_file_streaming(path, DEFAULT_CHUNK_SIZE) else {
+            return Vec::new();
+        };
+        let hash = manifest.file_hash;
+        if self.seen.get(&rel) == Some(&hash) {
+            if meta.is_some_and(|m| m.len() == manifest.total_len) {
+                self.set_seen_stat(&rel, meta);
+            } else {
+                self.seen_stat.remove(&rel);
+            }
+            return Vec::new();
+        }
+        self.failed_removes.remove(&rel);
+        self.failed_writes.remove(&rel);
+        let total_len = manifest.total_len;
+        let msgs: Vec<SyncMsg> =
+            self.syncer.record_local_blob(&rel, manifest, now_ms()).into_iter().collect();
+        self.seen.insert(rel.clone(), hash);
+        if meta.is_some_and(|m| m.len() == total_len) {
+            self.set_seen_stat(&rel, meta);
+        } else {
+            self.seen_stat.remove(&rel);
+        }
+        self.save_record(dir, &rel);
         msgs
     }
 
@@ -980,12 +996,23 @@ impl TreePeer {
                 continue;
             }
             let meta = std::fs::metadata(&p).ok();
-            let is_large_lww = meta
-                .as_ref()
-                .is_some_and(|m| m.is_file() && m.len() > self.syncer.large_file_threshold())
-                && !is_record_path(&rel)
-                && !riftpipe_core::sync::is_image_path(&rel);
-            if is_large_lww {
+            let blob_eligible =
+                !is_record_path(&rel) && !riftpipe_core::sync::is_image_path(&rel);
+            let is_large_lww = blob_eligible
+                && meta
+                    .as_ref()
+                    .is_some_and(|m| m.is_file() && m.len() > self.syncer.large_file_threshold());
+            let small_bytes = if is_large_lww {
+                None
+            } else {
+                let Ok(b) = std::fs::read(&p) else { continue };
+                if blob_eligible && b.len() as u64 > self.syncer.large_file_threshold() {
+                    None
+                } else {
+                    Some(b)
+                }
+            };
+            let Some(bytes) = small_bytes else {
                 let Ok(manifest) = hash_file_streaming(&p, DEFAULT_CHUNK_SIZE) else { continue };
                 let valid_meta = meta.as_ref().filter(|m| m.len() == manifest.total_len);
                 let hash = manifest.file_hash;
@@ -1029,8 +1056,7 @@ impl TreePeer {
                     }
                 }
                 continue;
-            }
-            let Ok(bytes) = std::fs::read(&p) else { continue };
+            };
             let valid_meta = verified_read_meta(meta.as_ref(), bytes.len());
             let hash = *blake3::hash(&bytes).as_bytes();
             if self.mode.allows_outbound_path(&rel) {
